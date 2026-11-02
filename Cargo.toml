@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 # ===== 密码学（全部权威库，禁止自实现任何原语）=====
-bip39 = { version = "=1.2.0", features = ["zeroize"] }   # BIP39（rust-bitcoin 生态；启用助记词 drop 擦除）
+bip39 = { version = "=1.2.0", features = ["zeroize"] }   # BIP39（rust-bitcoin 生态；zeroize 特性：助记词/种子 drop 擦除）
 rand = "=0.9.5"                                     # default 含 std/std_rng/os_rng
 rand_core = { version = "=0.9.5", features = ["os_rng"] }  # 0.9 起特性名为 os_rng（getrandom 门控）
 k256 = { version = "=0.13.4", features = ["ecdsa", "arithmetic"] }  # NCC Group 审计通过
@@ -28,7 +28,7 @@ tiny-keccak = { version = "=2.0.2", features = ["keccak"] }
 # 同时去掉 bzip2 的 C 依赖 → 全依赖树纯 Rust，任意目标可交叉编译。
 # 如需切换为 sequoia 默认的 nettle（C 库，动态链接），改回 default 特性即可。
 sequoia-openpgp = { version = "=1.21.2", default-features = false, features = ["crypto-rust", "allow-experimental-crypto", "allow-variable-time-crypto"] }
-bip32 = { version = "=0.5.3", default-features = false, features = ["secp256k1", "std", "alloc"] }
+bip32 = { version = "=0.5.3", default-features = false, features = ["secp256k1", "std", "alloc"] }  # XPrv 擦除分三层：私钥 32B 由 ecdsa::SigningKey 的 Drop 无条件擦；链码 32B + CKD 64B 中间值由 vendor 本地补丁擦（上游无 zeroize feature，见 vendor/bip32/src/extended_key/private_key.rs 注释）
 
 # ===== 并行与性能 =====
 memchr = "=2.7.6"

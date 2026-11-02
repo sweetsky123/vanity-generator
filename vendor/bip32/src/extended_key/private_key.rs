@@ -75,6 +75,25 @@ pub struct ExtendedPrivateKey<K: PrivateKey> {
     attrs: ExtendedKeyAttrs,
 }
 
+/// 本地安全补丁：BIP32 扩展私钥 drop 时擦除链码。
+///
+/// 背景：上游 bip32 0.5.3 无 zeroize feature（cargo 实测：unknown
+/// feature）。私钥字段 K（k256::ecdsa::SigningKey）的擦除已由 ecdsa
+/// crate **无条件**的 `impl Drop for SigningKey` 覆盖（drop →
+/// `secret_scalar.zeroize()`，volatile 写 32B 私钥标量并回写 ONE 保持
+/// NonZero 不变量）；而 `attrs.chain_code`（[u8; 32]）是普通字段，无
+/// 任何 Drop 路径——批量派生场景（如 Vec<XPrv> 每批重新分配）中链码
+/// 会残留在堆上，swap / core dump / 同机进程内存扫描可复原派生树。
+///
+/// 此 impl 补齐链码擦除；`impl Drop` 在字段自动 drop 之前运行，与
+/// SigningKey 自身的 Drop 互不冲突。attrs 其余字段（depth /
+/// parent_fingerprint / child_number）非机密，不额外处理。
+impl<K: PrivateKey> Drop for ExtendedPrivateKey<K> {
+    fn drop(&mut self) {
+        self.attrs.chain_code.zeroize();
+    }
+}
+
 impl<K> ExtendedPrivateKey<K>
 where
     K: PrivateKey,
@@ -214,12 +233,14 @@ where
             }
             hmac.update(&child_number.to_bytes());
 
-            let result = hmac.finalize().into_bytes();
+            let mut result = hmac.finalize().into_bytes();
             let (tweak_bytes, chain_code_bytes) = result.split_at(KEY_SIZE);
             let tweak = PrivateKeyBytes::try_from(tweak_bytes)?;
             let chain_code = chain_code_bytes.try_into()?;
 
             let private_key = self.private_key.derive_child(tweak)?;
+            // 本地安全补丁：擦除 64B HMAC 中间值（IL=tweak || IR=chain_code）
+            result.zeroize();
             derived.push(ExtendedPrivateKey {
                 private_key,
                 attrs: ExtendedKeyAttrs {
@@ -271,12 +292,14 @@ where
             }
             hmac.update(&child_number.to_bytes());
 
-            let result = hmac.finalize().into_bytes();
+            let mut result = hmac.finalize().into_bytes();
             let (tweak_bytes, chain_code_bytes) = result.split_at(KEY_SIZE);
             let tweak = PrivateKeyBytes::try_from(tweak_bytes)?;
             let chain_code = chain_code_bytes.try_into()?;
 
             let private_key = self.private_key.derive_child(tweak)?;
+            // 本地安全补丁：擦除 64B HMAC 中间值（IL=tweak || IR=chain_code）
+            result.zeroize();
             derived.push(ExtendedPrivateKey {
                 private_key,
                 attrs: ExtendedKeyAttrs {
@@ -311,11 +334,13 @@ where
         }
         hmac.update(&child_number.to_bytes());
 
-        let result = hmac.finalize().into_bytes();
+        let mut result = hmac.finalize().into_bytes();
         let (tweak_bytes, chain_code_bytes) = result.split_at(KEY_SIZE);
         let tweak = PrivateKeyBytes::try_from(tweak_bytes)?;
         let chain_code = chain_code_bytes.try_into()?;
         let private_key = self.private_key.derive_child(tweak)?;
+        // 本地安全补丁：擦除 64B HMAC 中间值（IL=tweak || IR=chain_code）
+        result.zeroize();
         Ok(ExtendedPrivateKey {
             private_key,
             attrs: ExtendedKeyAttrs {
