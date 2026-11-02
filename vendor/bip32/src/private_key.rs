@@ -2,6 +2,7 @@
 
 use crate::{ChainCode, ChildNumber, Error, HmacSha512, PublicKey, Result, KEY_SIZE};
 use hmac::Mac;
+use zeroize::Zeroize;
 
 #[cfg(feature = "secp256k1")]
 use crate::XPrv;
@@ -53,7 +54,7 @@ pub trait PrivateKey: Sized {
 
         hmac.update(&child_number.to_bytes());
 
-        let result = hmac.finalize().into_bytes();
+        let mut result = hmac.finalize().into_bytes();
         let (tweak_bytes, chain_code_bytes) = result.split_at(KEY_SIZE);
 
         // Note that at this point we are only asserting that `tweak_bytes` have the expected size.
@@ -61,6 +62,10 @@ pub trait PrivateKey: Sized {
         let tweak = tweak_bytes.try_into()?;
 
         let chain_code = chain_code_bytes.try_into()?;
+
+        // 本地安全补丁：擦除 64B HMAC 中间值（IL=tweak || IR=chain_code）。
+        // split_at 借用在上方拷贝完成后结束，此处 volatile 覆写栈上残留。
+        result.zeroize();
 
         Ok((tweak, chain_code))
     }
