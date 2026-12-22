@@ -2,20 +2,22 @@
 
 pub(crate) mod affine;
 mod field;
-#[cfg(feature = "hash2curve")]
-mod hash2curve;
 mod mul;
 pub(crate) mod projective;
 pub(crate) mod scalar;
 
 #[cfg(test)]
 mod dev;
+#[cfg(feature = "hash2curve")]
+mod hash2curve;
+#[cfg(feature = "precomputed-tables")]
+mod tables;
 
 pub use field::FieldElement;
 
 use self::{affine::AffinePoint, projective::ProjectivePoint, scalar::Scalar};
 use crate::Secp256k1;
-use elliptic_curve::CurveArithmetic;
+use elliptic_curve::{CurveArithmetic, hazmat::FieldArithmetic};
 
 impl CurveArithmetic for Secp256k1 {
     type AffinePoint = AffinePoint;
@@ -23,9 +25,14 @@ impl CurveArithmetic for Secp256k1 {
     type Scalar = Scalar;
 }
 
+impl FieldArithmetic for Secp256k1 {
+    type FieldElement = FieldElement;
+}
+
 const CURVE_EQUATION_B_SINGLE: u32 = 7u32;
 
 #[rustfmt::skip]
+#[allow(clippy::cast_possible_truncation)]
 pub(crate) const CURVE_EQUATION_B: FieldElement = FieldElement::from_bytes_unchecked(&[
     0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0,
@@ -43,16 +50,6 @@ mod tests {
 
     #[test]
     fn verify_constants() {
-        assert_eq!(CURVE_EQUATION_B.to_bytes(), CURVE_EQUATION_B_BYTES.into());
-    }
-
-    #[test]
-    fn generate_secret_key() {
-        use crate::SecretKey;
-        use elliptic_curve::rand_core::OsRng;
-        let key = SecretKey::random(&mut OsRng);
-
-        // Sanity check
-        assert!(!key.to_bytes().iter().all(|b| *b == 0))
+        assert_eq!(CURVE_EQUATION_B.to_bytes(), CURVE_EQUATION_B_BYTES);
     }
 }

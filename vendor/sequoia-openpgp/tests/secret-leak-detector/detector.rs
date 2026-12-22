@@ -5,12 +5,16 @@
 
 use std::{
     alloc::{GlobalAlloc, System, Layout},
+    backtrace::Backtrace,
     collections::HashMap,
     io::{Read, Write},
+    sync::Mutex,
+    sync::atomic::AtomicBool,
+    sync::atomic::Ordering,
 };
 
 use sequoia_openpgp::{
-    crypto::{mem, mpi::{MPI, ProtectedMPI}, Password, SessionKey, Signer},
+    crypto::{mem, mpi::ProtectedMPI, Password, SessionKey, Signer},
     fmt::hex,
     packet::{
         key::{Key4, PrimaryRole},
@@ -18,35 +22,73 @@ use sequoia_openpgp::{
         SKESK,
     },
     serialize::stream::{
-        Message, Encryptor2, LiteralWriter,
+        Message, Encryptor, LiteralWriter,
     },
     parse::{
         stream::*,
         Parse,
     },
+    policy::NullPolicy,
     policy::StandardPolicy,
     types::{
         HashAlgorithm,
         SymmetricAlgorithm,
     },
     Cert,
-    Fingerprint,
     KeyHandle,
     Result,
-
 };
+
+const NP: &NullPolicy = unsafe { &NullPolicy::new() };
 
 /// An allocator that leaks all allocations making it easier to spot
 /// secret leaks.
 struct LeakingAllocator;
+
+/// A leak detected at deallocation time.
+struct Leak {
+    addr: usize,
+    size: usize,
+    offset: usize,
+    backtrace: Backtrace,
+}
+
+static LEAKS: Mutex<Vec<Leak>> = Mutex::new(Vec::new());
+
+thread_local!(static IN_DEALLOC: AtomicBool = const { AtomicBool::new(false) });
 
 unsafe impl GlobalAlloc for LeakingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         System.alloc(layout)
     }
 
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {
-        // Leaking.
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // Don't do anything that may result in a deallocation as
+        // otherwise we'll recurse.
+
+        if IN_DEALLOC.with(|in_dealloc| in_dealloc.swap(true, Ordering::SeqCst)) {
+            // The deallocator is freeing something, which we don't
+            // need to scan.  Also, don't risk infinite recursion.
+            return;
+        }
+
+        let mem = std::slice::from_raw_parts(ptr, layout.size());
+        if mem.len() >= NEEDLE.len() {
+            for offset in 0..=mem.len() - NEEDLE.len() {
+                if &mem[offset..offset+NEEDLE.len()] == NEEDLE {
+                    let mut leaks = LEAKS.lock().unwrap();
+                    leaks.push(Leak {
+                        addr: ptr as usize,
+                        size: layout.size(),
+                        offset,
+                        backtrace: std::backtrace::Backtrace::force_capture(),
+                    });
+                    break;
+                }
+            }
+        }
+
+        IN_DEALLOC.with(|in_dealloc| in_dealloc.store(false, Ordering::SeqCst));
     }
 }
 
@@ -81,9 +123,9 @@ fn check_secret(v: &[u8]) {
                NEEDLE.len() * N0 as usize);
     std::hint::black_box(v); // Avoid optimizing away.
     unsafe {                 // Likewise.
-        assert_eq!(libc::memcmp(v.as_ptr() as *const _,
-                                NEEDLE.as_ptr() as *const _,
-                                NEEDLE.len()), 0);
+        assert_eq!(memsec::memcmp(v.as_ptr() as *const _,
+                                  NEEDLE.as_ptr() as *const _,
+                                  NEEDLE.len()), 0);
     }
 }
 
@@ -106,6 +148,7 @@ fn test_memzero() {
 
 /// A test case that allocates a Vector and securely overwrites it
 /// using [`libc::memset`].
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 fn test_libc_memset() {
     let mut v = careful_to_vec(NEEDLE);
     check_secret(&v);
@@ -132,8 +175,6 @@ fn test_protected_mpi() {
     check_secret(v.value());
     let v: ProtectedMPI = mem::Protected::from(NEEDLE).into();
     check_secret(v.value());
-    let v: ProtectedMPI = MPI::new(NEEDLE).into();
-    check_secret(v.value());
 }
 
 /// A test case that allocates a SessionKey and drops it.
@@ -147,7 +188,7 @@ fn test_session_key() {
 /// A test case that allocates a mem::Encrypted, uses it once, then
 /// drops it.
 fn test_encrypted() {
-    let m = mem::Encrypted::new(NEEDLE.into());
+    let m = mem::Encrypted::new(NEEDLE.into()).unwrap();
     m.map(|v| check_secret(&v));
 }
 
@@ -175,7 +216,7 @@ fn test_aes_256_encryption() {
 fn aes_256_encryption() -> Result<Vec<u8>> {
     let mut sink = Vec::new();
     let message = Message::new(&mut sink);
-    let message = Encryptor2::with_session_key(
+    let message = Encryptor::with_session_key(
         message, SymmetricAlgorithm::AES256, NEEDLE.into())?
         .add_passwords(Some(Password::from(NEEDLE)))
         .build()?;
@@ -203,12 +244,12 @@ fn aes_256_decryption(ciphertext: &[u8]) -> Result<()> {
         }
     }
     impl DecryptionHelper for Helper {
-        fn decrypt<D>(&mut self, _: &[PKESK], skesks: &[SKESK],
-                      _sym_algo: Option<SymmetricAlgorithm>,
-                      mut decrypt: D) -> Result<Option<Fingerprint>>
-        where D: FnMut(SymmetricAlgorithm, &SessionKey) -> bool
+        fn decrypt(&mut self, _: &[PKESK], skesks: &[SKESK],
+                   _sym_algo: Option<SymmetricAlgorithm>,
+                   decrypt: &mut dyn FnMut(Option<SymmetricAlgorithm>, &SessionKey) -> bool)
+                   -> Result<Option<Cert>>
         {
-            skesks[0].decrypt(&Password::from(NEEDLE))
+            skesks[0].decrypt_with_policy(&Password::from(NEEDLE), NP)
                 .map(|(algo, session_key)| decrypt(algo, &session_key))?;
             Ok(None)
         }
@@ -224,6 +265,42 @@ fn aes_256_decryption(ciphertext: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// A test case that encrypts a message using Blowfish.
+fn test_blowfish_encryption() {
+    blowfish_encryption().unwrap()
+}
+fn blowfish_encryption() -> Result<()> {
+    use sequoia_openpgp::crypto::symmetric::BlockCipherMode;
+    use sequoia_openpgp::crypto::symmetric::Encryptor;
+    use sequoia_openpgp::crypto::symmetric::PaddingMode;
+
+    if ! SymmetricAlgorithm::Blowfish.is_supported() {
+        return Ok(());
+    }
+
+    let sk: SessionKey = NEEDLE.into();
+
+    let iv_len = SymmetricAlgorithm::Blowfish.block_size()?;
+    let iv = vec![0u8; iv_len];
+
+    let mut sink = Vec::<u8>::new();
+    let mut enc = Encryptor::new(
+        SymmetricAlgorithm::Blowfish,
+        BlockCipherMode::CFB,
+        PaddingMode::None,
+        &sk,
+        Some(&iv),
+        &mut sink,
+    )?;
+
+    // Write at least something to ensure the context is actually used.
+    enc.write_all(b"x")?;
+    // Consumes enc and returns sink.
+    enc.finalize()?;
+
+    Ok(())
+}
+
 type Test = fn() -> ();
 
 fn main() {
@@ -231,6 +308,7 @@ fn main() {
         ("clean_basecase", clean_basecase as Test),
         ("leak_basecase", leak_basecase as Test),
         ("test_memzero", test_memzero as Test),
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         ("test_libc_memset", test_libc_memset as Test),
         ("test_protected", test_protected as Test),
         ("test_protected_mpi", test_protected_mpi as Test),
@@ -240,6 +318,7 @@ fn main() {
         ("test_ed25519", test_ed25519 as Test),
         ("test_aes_256_encryption", test_aes_256_encryption as Test),
         ("test_aes_256_decryption", test_aes_256_decryption as Test),
+        ("test_blowfish_encryption", test_blowfish_encryption as Test),
     ].into_iter().collect();
 
     let test = if let Some(t) = std::env::args().nth(1) {
@@ -267,6 +346,25 @@ fn main() {
 
 fn scan(name: &str) -> Result<()> {
     let mut found_secret = false;
+
+    let leaks = {
+        let mut leaks = LEAKS.lock().unwrap();
+        std::mem::replace(&mut *leaks, Vec::new())
+    };
+    let leak_count = leaks.len();
+    eprintln!("{} deallocations contained leaked secrets:",
+              leak_count);
+    for (i, leak) in leaks.into_iter().enumerate() {
+        found_secret = true;
+        eprintln!("Deallocation record #{}/{}. Secret leak in allocation \
+                   at {:x} (size: {} bytes), offset: {}",
+                  i + 1, leak_count, leak.addr, leak.size, leak.offset);
+        eprintln!("Backtrace of deallocation:\n{}", leak.backtrace);
+    }
+
+    eprintln!("Scanning all memory for leaked secrets \
+               (not only deallocated memory).");
+
     let mut sink = std::io::stderr();
     for map in Map::iter()? {
         let map = map?;
@@ -334,7 +432,7 @@ impl Map {
     fn iter() -> Result<impl Iterator<Item = Result<Map>>> {
         let f = File::open("/proc/self/maps")?;
         let f = BufReader::new(f);
-        Ok(f.lines().filter_map(|l| l.ok()).map(Self::parse_line))
+        Ok(f.lines().map_while(|l| l.ok()).map(Self::parse_line))
     }
 
     fn parse_line(l: String) -> Result<Self> {

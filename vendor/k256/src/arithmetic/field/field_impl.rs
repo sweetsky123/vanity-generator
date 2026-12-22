@@ -4,15 +4,15 @@
 
 use crate::FieldBytes;
 use elliptic_curve::{
+    bigint::U256,
     subtle::{Choice, ConditionallySelectable, ConstantTimeEq, CtOption},
     zeroize::Zeroize,
 };
 
-#[cfg(target_pointer_width = "32")]
-use super::field_10x26::FieldElement10x26 as FieldElementUnsafeImpl;
-
-#[cfg(target_pointer_width = "64")]
-use super::field_5x52::FieldElement5x52 as FieldElementUnsafeImpl;
+cpubits::cpubits! {
+    32 => { use super::field_10x26::FieldElement10x26 as FieldElementUnsafeImpl; }
+    64 => { use super::field_5x52::FieldElement5x52 as FieldElementUnsafeImpl; }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct FieldElementImpl {
@@ -75,9 +75,23 @@ impl FieldElementImpl {
         CtOption::map(value, |x| Self::new_normalized(&x))
     }
 
+    pub const fn from_u256_unchecked(value: U256) -> Self {
+        Self {
+            value: FieldElementUnsafeImpl::from_u256_unchecked(value),
+            magnitude: 1,
+            normalized: true,
+        }
+    }
+
     pub fn to_bytes(self) -> FieldBytes {
         debug_assert!(self.normalized);
         self.value.to_bytes()
+    }
+
+    #[inline]
+    pub const fn to_u256(self) -> U256 {
+        debug_assert!(self.normalized);
+        self.value.to_u256()
     }
 
     pub fn normalize_weak(&self) -> Self {
@@ -165,7 +179,7 @@ impl ConstantTimeEq for FieldElementImpl {
         self.value.ct_eq(&(other.value))
             & self.magnitude.ct_eq(&(other.magnitude))
             // See the comment in `conditional_select()`
-            & Choice::from((self.normalized == other.normalized) as u8)
+            & Choice::from(u8::from(self.normalized == other.normalized))
     }
 }
 

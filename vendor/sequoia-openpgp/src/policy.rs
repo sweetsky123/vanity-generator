@@ -10,7 +10,8 @@
 //! ignore signatures that rely on these algorithms even though [RFC
 //! 4880] says that "\[i\]mplementations MUST implement SHA-1."  When
 //! trying to decrypt old archives, however, users probably don't want
-//! to ignore keys using MD5, even though [RFC 4880] deprecates MD5.
+//! to ignore keys using MD5, even though [Section 9.5 of RFC 9580]
+//! deprecates MD5.
 //!
 //! Rather than not provide this mid-level functionality, the `Policy`
 //! trait allows callers to specify their preferred policy.  This can be
@@ -23,16 +24,17 @@
 //! to determine whether a given `Signature` is valid, it must always
 //! return the same value.
 //!
-//! [RFC 4880]: https://tools.ietf.org/html/rfc4880#section-9.4
+//! [Section 9.5 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-9.5
 //! [pure]: https://en.wikipedia.org/wiki/Pure_function
+use std::borrow::Cow;
 use std::fmt;
 use std::time::{SystemTime, Duration};
-use std::u32;
 
 use anyhow::Context;
 
 use crate::{
     cert::prelude::*,
+    crypto::S2K,
     Error,
     Packet,
     packet::{
@@ -150,6 +152,19 @@ pub trait Policy : fmt::Debug + Send + Sync {
     fn packet(&self, _packet: &Packet) -> Result<()> {
         Err(Error::PolicyViolation(
             "By default all packets are rejected.".into(), None).into())
+    }
+
+    /// Returns an error if an s2k specifier violates the policy.
+    ///
+    /// Unlike other policies, you don't want to reject s2k packets
+    /// that are too weak, but those that are too costly.
+    ///
+    /// An s2k packet makes it harder for a third party to brute force
+    /// a password, but an attacker can use this property to inflict a
+    /// denial of service on an unsuspecting receiver.
+    fn s2k(&self, _s2k: &S2K, _context: S2KContext) -> Result<()> {
+        Err(Error::PolicyViolation(
+            "By default all s2k packets are rejected.".into(), None).into())
     }
 }
 
@@ -291,8 +306,8 @@ pub trait Policy : fmt::Debug + Send + Sync {
 /// hash(public key || subkey || sig packet || 0x04 || sig packet len)
 /// ```
 ///
-///  [signature packet]: https://tools.ietf.org/html/rfc4880#section-5.2.3
-///  [the following is signed]: https://tools.ietf.org/html/rfc4880#section-5.2.4
+///  [signature packet]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3
+///  [the following is signed]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.4
 ///
 /// Since the signature packet is chosen by the victim's OpenPGP
 /// implementation, the attacker may be able to predict it, but they
@@ -310,7 +325,7 @@ pub trait Policy : fmt::Debug + Send + Sync {
 /// contains the signature packet's length, prevents hiding a
 /// signature in a signature.
 ///
-///   [signature type]: https://tools.ietf.org/html/rfc4880#section-5.2.1
+///   [signature type]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1
 ///
 /// Given this, if we know for a given signature type that an attacker
 /// cannot control any of the data that is signed, then that type of
@@ -321,7 +336,7 @@ pub trait Policy : fmt::Debug + Send + Sync {
 /// case for binding signatures, and direct key signatures.  But, it
 /// is not normally the case for documents (the attacker may be able
 /// to control the content of the document), certifications (the
-/// attacker may be able to control the the key packet, the User ID
+/// attacker may be able to control the key packet, the User ID
 /// packet, or the User Attribute packet), or certificate revocations
 /// (the attacker may be able to control the key packet).
 ///
@@ -378,7 +393,7 @@ pub trait Policy : fmt::Debug + Send + Sync {
 /// hidden to avoid making the victim suspicious.  This is
 /// straightforward for User Attributes, which are currently images,
 /// and have many places to hide this type of data.  However, User IDs
-/// are are normally [UTF-8 encoded RFC 2822 mailbox]es, which makes
+/// are normally [UTF-8 encoded RFC 2822 mailbox]es, which makes
 /// hiding half a kilobyte of binary data impractical.  The attacker
 /// does not control the victim's public key (in V).  But, they do
 /// control the malicious User ID or User Attribute that they want to
@@ -408,7 +423,7 @@ pub trait Policy : fmt::Debug + Send + Sync {
 /// can dramatically increase the workfactor, which can extend the life
 /// of a hash algorithm whose collision resistance has been weakened.
 ///
-///   [UTF-8 encoded RFC 2822 mailbox]: https://tools.ietf.org/html/rfc4880#section-5.11
+///   [UTF-8 encoded RFC 2822 mailbox]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.11
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum HashAlgoSecurity {
     /// The signed data only requires second pre-image resistance.
@@ -449,6 +464,26 @@ impl Default for HashAlgoSecurity {
         HashAlgoSecurity::CollisionResistance
     }
 }
+
+/// The context in which an S2K is used.
+///
+/// This is passed to [`Policy::s2k`] to indicate the context in which
+/// the S2K is being used.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum S2KContext {
+    /// The S2K is used to derive a key for an [`SKESK`].
+    ///
+    /// [`SKESK`]: crate::packet::SKESK
+    SKESK,
+
+    /// The S2K is used to derive a key to unlock secret key material
+    /// in a [`Key`].
+    ///
+    /// [`Key`]: crate::packet::Key
+    Key,
+}
+
 
 /// The standard policy.
 ///
@@ -607,6 +642,13 @@ pub struct StandardPolicy<'a> {
 
     // Asymmetric algorithms.
     asymmetric_algos: AsymmetricAlgorithmCutoffList,
+
+    /// Argon2 parameters.
+    ///
+    /// An S2K argon parameter set is accepted if all of its
+    /// parameters are less than or equal to at least one of the
+    /// limits, or there are no limits.
+    argon2: Cow<'static, [Argon2Limit]>,
 }
 
 assert_send_and_sync!(StandardPolicy<'_>);
@@ -626,7 +668,7 @@ impl<'a> From<&'a StandardPolicy<'a>> for Option<&'a dyn Policy> {
 // Signatures that require a hash with collision Resistance and second
 // Pre-image Resistance.  See the documentation for HashAlgoSecurity
 // for more details.
-a_cutoff_list!(CollisionResistantHashCutoffList, HashAlgorithm, 12,
+a_cutoff_list!(CollisionResistantHashCutoffList, HashAlgorithm, 15,
                [
                    REJECT,                   // 0. Not assigned.
                    Some(Timestamp::Y1997M2), // 1. MD5
@@ -640,11 +682,14 @@ a_cutoff_list!(CollisionResistantHashCutoffList, HashAlgorithm, 12,
                    ACCEPT,                   // 9. SHA384
                    ACCEPT,                   // 10. SHA512
                    ACCEPT,                   // 11. SHA224
+                   ACCEPT,                   // 12. SHA3-256
+                   REJECT,                   // 13. Reserved.
+                   ACCEPT,                   // 14. SHA3-512
                ]);
 // Signatures that *only* require a hash with Second Pre-image
 // Resistance.  See the documentation for HashAlgoSecurity for more
 // details.
-a_cutoff_list!(SecondPreImageResistantHashCutoffList, HashAlgorithm, 12,
+a_cutoff_list!(SecondPreImageResistantHashCutoffList, HashAlgorithm, 15,
                [
                    REJECT,                   // 0. Not assigned.
                    Some(Timestamp::Y2004M2), // 1. MD5
@@ -658,9 +703,12 @@ a_cutoff_list!(SecondPreImageResistantHashCutoffList, HashAlgorithm, 12,
                    ACCEPT,                   // 9. SHA384
                    ACCEPT,                   // 10. SHA512
                    ACCEPT,                   // 11. SHA224
+                   ACCEPT,                   // 12. SHA3-256
+                   REJECT,                   // 13. Reserved.
+                   ACCEPT,                   // 14. SHA3-512
                ]);
 
-a_cutoff_list!(SubpacketTagCutoffList, SubpacketTag, 38,
+a_cutoff_list!(SubpacketTagCutoffList, SubpacketTag, 40,
                [
                    REJECT,                 // 0. Reserved.
                    REJECT,                 // 1. Reserved.
@@ -699,41 +747,55 @@ a_cutoff_list!(SubpacketTagCutoffList, SubpacketTag, 38,
                    REJECT,                 // 31. SignatureTarget.
                    ACCEPT,                 // 32. EmbeddedSignature.
                    ACCEPT,                 // 33. IssuerFingerprint.
-                   ACCEPT,                 // 34. PreferredAEADAlgorithms.
+                   REJECT,                 // 34. Reserved (PreferredAEADAlgorithms).
                    ACCEPT,                 // 35. IntendedRecipient.
                    REJECT,                 // 36. Reserved.
-                   ACCEPT,                 // 37. AttestedCertifications.
+                   ACCEPT,                 // 37. ApprovedCertifications.
+                   REJECT,                 // 38. Reserved.
+                   ACCEPT,                 // 39. PreferredAEADCiphersuites.
                ]);
 
-a_cutoff_list!(AsymmetricAlgorithmCutoffList, AsymmetricAlgorithm, 19,
+a_cutoff_list!(AsymmetricAlgorithmCutoffList, AsymmetricAlgorithm, 31,
                [
                    Some(Timestamp::Y2014M2), // 0. RSA1024.
                    ACCEPT,                   // 1. RSA2048.
                    ACCEPT,                   // 2. RSA3072.
                    ACCEPT,                   // 3. RSA4096.
                    Some(Timestamp::Y2014M2), // 4. ElGamal1024.
-                   ACCEPT,                   // 5. ElGamal2048.
-                   ACCEPT,                   // 6. ElGamal3072.
-                   ACCEPT,                   // 7. ElGamal4096.
+                   Some(Timestamp::Y2025M2), // 5. ElGamal2048.
+                   Some(Timestamp::Y2025M2), // 6. ElGamal3072.
+                   Some(Timestamp::Y2025M2), // 7. ElGamal4096.
                    Some(Timestamp::Y2014M2), // 8. DSA1024.
-                   ACCEPT,                   // 9. DSA2048.
-                   ACCEPT,                   // 10. DSA3072.
-                   ACCEPT,                   // 11. DSA4096.
+                   Some(Timestamp::Y2030M2), // 9. DSA2048.
+                   Some(Timestamp::Y2030M2), // 10. DSA3072.
+                   Some(Timestamp::Y2030M2), // 11. DSA4096.
                    ACCEPT,                   // 12. NistP256.
                    ACCEPT,                   // 13. NistP384.
                    ACCEPT,                   // 14. NistP521.
                    ACCEPT,                   // 15. BrainpoolP256.
-                   ACCEPT,                   // 16. BrainpoolP512.
-                   ACCEPT,                   // 17. Cv25519.
                    ACCEPT,                   // 16. BrainpoolP384.
+                   ACCEPT,                   // 17. BrainpoolP512.
+                   ACCEPT,                   // 18. Cv25519.
+                   ACCEPT,                   // 19. X25519.
+                   ACCEPT,                   // 20. X448.
+                   ACCEPT,                   // 21. Ed25519.
+                   ACCEPT,                   // 22. Ed448.
+                   ACCEPT,                   // 23. EdDSA (i.e., Legacy Ed25519).
+                   ACCEPT,                   // 24. MLDSA65_Ed25519.
+                   ACCEPT,                   // 25. MLDSA87_Ed448.
+                   ACCEPT,                   // 26. SLHDSA128s.
+                   ACCEPT,                   // 27. SLHDSA128f.
+                   ACCEPT,                   // 28. SLHDSA256s.
+                   ACCEPT,                   // 29. MLKEM768_X25519.
+                   ACCEPT,                   // 30. MLKEM1024_X448.
                ]);
 
 a_cutoff_list!(SymmetricAlgorithmCutoffList, SymmetricAlgorithm, 14,
                [
                    REJECT,                   // 0. Unencrypted.
-                   ACCEPT,                   // 1. IDEA.
+                   Some(Timestamp::Y2025M2), // 1. IDEA.
                    Some(Timestamp::Y2017M2), // 2. TripleDES.
-                   ACCEPT,                   // 3. CAST5.
+                   Some(Timestamp::Y2025M2), // 3. CAST5.
                    ACCEPT,                   // 4. Blowfish.
                    REJECT,                   // 5. Reserved.
                    REJECT,                   // 6. Reserved.
@@ -754,7 +816,7 @@ a_cutoff_list!(AEADAlgorithmCutoffList, AEADAlgorithm, 4,
                    ACCEPT,                 // 3. GCM.
                ]);
 
-a_versioned_cutoff_list!(PacketTagCutoffList, Tag, 21,
+a_versioned_cutoff_list!(PacketTagCutoffList, Tag, 22,
     [
         REJECT,                   // 0. Reserved.
         ACCEPT,                   // 1. PKESK.
@@ -777,6 +839,7 @@ a_versioned_cutoff_list!(PacketTagCutoffList, Tag, 21,
         ACCEPT,                   // 18. SEIP.
         ACCEPT,                   // 19. MDC.
         REJECT,                   // 20. "v5" AED.
+        ACCEPT,                   // 21. Padding.
     ],
     // The versioned list overrides the unversioned list.  So we only
     // need to tweak the above.
@@ -813,6 +876,102 @@ fn system_time_cutoff_to_timestamp(t: SystemTime) -> Option<Timestamp> {
     }
 }
 
+/// Description of an Argon2 limit.
+///
+/// An S2K argon parameter set is accepted if all of its
+/// parameters are less than or equal to at least one of the
+/// limits, or there are no limits.
+///
+/// If `context` is `Some`, then the limit only applies in the
+/// specified context.  Otherwise, the limit is applied in all
+/// contexts.
+///
+/// `t_passes`, `p_parallelism`, and `m_log2_memory` are limits on the
+/// corresponding Argon2 parameters.  If a parameter is `None`, then
+/// that parameter is not limited.
+///
+/// Use [`StandardPolicy::limit_argon2`] to set a limit.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct Argon2Limit {
+    context: Option<S2KContext>,
+    t_passes: Option<u8>,
+    p_parallelism: Option<u8>,
+    m_log2_memory: Option<u8>,
+}
+
+impl Argon2Limit {
+    /// Returns a new `Argon2Limit`.
+    pub fn new<T, P, M>(context: Option<S2KContext>,
+                        t_passes: T,
+                        p_parallelism: P,
+                        m_log2_memory: M)
+        -> Self
+    where
+        T: Into<Option<u8>>,
+        P: Into<Option<u8>>,
+        M: Into<Option<u8>>,
+    {
+        Self {
+            context,
+            t_passes: t_passes.into(),
+            p_parallelism: p_parallelism.into(),
+            m_log2_memory: m_log2_memory.into(),
+        }
+    }
+
+    /// Returns the context parameter.
+    pub fn context(&self) -> Option<S2KContext> {
+        self.context.clone()
+    }
+
+    /// Returns the `t_passes` parameter.
+    fn t_passes(&self) -> Option<u8> {
+        self.t_passes.clone()
+    }
+
+    /// Returns the `t_parallelism` parameter.
+    fn p_parallelism(&self) -> Option<u8> {
+        self.p_parallelism.clone()
+    }
+
+    /// Returns the `m_log2_memory` parameter.
+    fn m_log2_memory(&self) -> Option<u8> {
+        self.m_log2_memory.clone()
+    }
+}
+
+/// The [`StandardPolicy`]'s default argon2 limits.
+///
+/// See the documentation for [`StandardPolicy::limit_argon2`] for
+/// some details about how to set the limits.
+pub const ARGON2_LIMITS: &[Argon2Limit] = &[
+    Argon2Limit {
+        context: None,
+        t_passes: Some(32),
+        p_parallelism: None,
+        m_log2_memory: Some(21)
+    },
+    Argon2Limit {
+        context: None,
+        t_passes: Some(64),
+        p_parallelism: None,
+        m_log2_memory: Some(20)
+    },
+    Argon2Limit {
+        context: None,
+        t_passes: Some(128),
+        p_parallelism: None,
+        m_log2_memory: Some(19)
+    },
+    Argon2Limit {
+        context: None,
+        t_passes: None,
+        p_parallelism: None,
+        m_log2_memory: Some(18)
+    },
+];
+
 impl<'a> StandardPolicy<'a> {
     /// Instantiates a new `StandardPolicy` with the default parameters.
     pub const fn new() -> Self {
@@ -833,6 +992,7 @@ impl<'a> StandardPolicy<'a> {
             symmetric_algos: SymmetricAlgorithmCutoffList::Default(),
             aead_algos: AEADAlgorithmCutoffList::Default(),
             packet_tags: PacketTagCutoffList::Default(),
+            argon2: Cow::Borrowed(ARGON2_LIMITS),
         }
     }
 
@@ -1272,7 +1432,7 @@ impl<'a> StandardPolicy<'a> {
     /// in OpenPGP implementations is [excellent].  We chose 2017 as
     /// the cutoff year because [NIST deprecated 3DES] that year.
     ///
-    ///   ["MUST implement"]: https://tools.ietf.org/html/rfc4880#section-9.2
+    ///   ["MUST implement"]: https://www.rfc-editor.org/rfc/rfc9580.html#section-9.3
     ///   [excellent]: https://tests.sequoia-pgp.org/#Symmetric_Encryption_Algorithm_support
     ///   [NIST deprecated 3DES]: https://csrc.nist.gov/News/2017/Update-to-Current-Use-and-Deprecation-of-TDEA
     pub fn reject_symmetric_algo_at<C>(&mut self, s: SymmetricAlgorithm,
@@ -1394,7 +1554,7 @@ impl<'a> StandardPolicy<'a> {
     /// released on 2002-07-19, was the first release of Debian to
     /// ship a version of GnuPG that emitted SEIP packets by default.
     /// The first version that emitted SEIP packets was [GnuPG 1.0.3],
-    /// released on 2000-09-18.  Mid 2002 plus a 18 months grace
+    /// released on 2000-09-18.  Mid 2002 plus an 18 months grace
     /// period of people still using older versions is 2004.
     ///
     ///   [Debian 3.0]: https://www.debian.org/News/2002/20020719
@@ -1433,35 +1593,123 @@ impl<'a> StandardPolicy<'a> {
         self.packet_tags.cutoff(tag, version).map(|t| t.into())
     }
 
-    /// Returns the cutoff time for the specified packet tag.
+    /// Adds a limit to the argon2 parameters.
     ///
-    /// This function returns the maximum cutoff for all versions of
-    /// the packet.  That is, if one version has a cutoff of `t1`, and
-    /// another version has a cutoff of `t2`, this returns `max(t1,
-    /// t2)`.  These semantics answer the question: "Up to which point
-    /// can we use this packet?"
-    #[deprecated(note = "Since 1.11.  Use `packet_tag_version_cutoff`.")]
-    pub fn packet_tag_cutoff(&self, tag: Tag) -> Option<SystemTime> {
-        // Versioned policy.
-        self.packet_tags.versioned_cutoffs
-            .iter()
-            .filter_map(|(t, _v, cutoff)| {
-                if t == &tag {
-                    Some(cutoff)
-                } else {
-                    None
-                }
-            })
-            // Unversioned policy or default, if nont.
-            .chain(
-                std::iter::once(
-                    self.packet_tags.unversioned_cutoffs.get(
-                        u8::from(tag) as usize)
-                        .unwrap_or(&cutofflist::DEFAULT_POLICY)))
-            // Prefer None.
-            .max_by(|a, b| a.is_none().cmp(&b.is_none()).then(a.cmp(b)))
-            .expect("have one")
-            .map(Into::into)
+    /// The limit is only added if it is not already present.
+    ///
+    /// If `context` is `Some`, then the limit only applies in the
+    /// specified context.  Otherwise, the limit is applied in all
+    /// contexts.
+    ///
+    /// `t_passes`, `p_parallelism`, and `m_log2_memory` are limits on
+    /// the parameters to Argon2.  If a parameter is `None`, then that
+    /// means that parameter is not limited.
+    ///
+    /// Section 4 of [`RFC 9106`] contains advice on selecting the
+    /// parameters.  Sequoia defaults to the RFC's second recommended
+    /// option.
+    ///
+    /// [`RFC 9106`]: https://www.rfc-editor.org/info/rfc9106/#section-4
+    ///
+    /// Empirically on a desktop CPU (measured on an Intel i9-13900):
+    /// Going from t=1 to t=255 increases execution time by an order
+    /// of magnitude; p has almost no impact on execution time; and
+    /// each increase of m by 1 doubles the execution time.  The
+    /// following shows the execution time of some parameter sets.
+    /// See the [`argon2`] example to measure the execution time a set
+    /// of parameters on your machine.
+    ///
+    /// [`argon2`]: https://gitlab.com/sequoia-pgp/sequoia/-/blob/main/openpgp/examples/argon2.rs?ref_type=heads
+    ///
+    /// ```text
+    /// t=1, p=1, m=16: 296ms
+    /// t=1, p=1, m=18: 1.2s
+    /// t=1, p=1, m=20: 4.9s
+    /// t=1, p=1, m=22: 20s
+    ///
+    /// t=64, p=64, m=16: 1.5s
+    /// t=64, p=64, m=18: 7.1s
+    /// t=64, p=64, m=20: 30s
+    /// t=64, p=64, m=22: 132s
+    ///
+    /// t=255, p=255, m=16: 5.5s
+    /// t=255, p=255, m=18: 24s
+    /// t=255, p=255, m=20: 107s
+    /// t=255, p=255, m=22: 470s
+    ///
+    /// t=255, p=255, m=16: 5.5s
+    /// t=255, p=255, m=18: 24s
+    /// t=255, p=255, m=20: 108s
+    /// t=255, p=255, m=22: 470s
+    ///
+    /// t=1, p=255, m=16: 286ms
+    /// t=1, p=255, m=18: 1.2s
+    /// t=1, p=255, m=20: 4.9s
+    /// t=1, p=255, m=22: 19s
+    ///
+    /// t=255, p=1, m=16: 5s
+    /// t=255, p=1, m=18: 24s
+    /// t=255, p=1, m=20: 111s
+    /// t=255, p=1, m=22: 479s
+    /// ```
+    ///
+    /// Based on the above, the standard policy limits `t` to 32 for
+    /// `m = 21`, 64 for `m = 20`, or 128 for `m = 19`.  At `m <= 18`,
+    /// any valid `t` is allowed.  This limits the KDF to at most about
+    /// 30s (which is already extremely long) on this processor.
+    pub fn limit_argon2(&mut self, limit: Argon2Limit) {
+        if ! self.argon2.contains(&limit) {
+            let argon2 = std::mem::replace(
+                &mut self.argon2, Cow::Owned(Vec::new()));
+            let mut argon2 = argon2.into_owned();
+            argon2.push(limit);
+            self.argon2 = Cow::Owned(argon2);
+        }
+    }
+
+    /// Returns the current limits on the argon2 parameters.
+    pub fn argon2_limits(&self) -> impl Iterator<Item=&Argon2Limit> {
+        self.argon2.iter()
+    }
+
+    /// Removes a limit on the argon2 parameters.
+    ///
+    /// Returns `true` if the parameter was present and removed.
+    /// Returns `false` if the parameter set was not present.
+    pub fn remove_argon2_limit<L>(&mut self, limit: L)
+        -> bool
+    where
+        L: std::borrow::Borrow<Argon2Limit>
+    {
+        let limit = limit.borrow();
+
+        let i = self.argon2.iter().enumerate().find_map(|(i, l)| {
+            if l == limit {
+                Some(i)
+            } else {
+                None
+            }
+        });
+
+        if let Some(i) = i {
+            let argon2 = std::mem::replace(
+                &mut self.argon2, Cow::Owned(Vec::new()));
+            let mut argon2 = argon2.into_owned();
+            argon2.remove(i);
+            self.argon2 = Cow::Owned(argon2);
+
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes all limits on argon2 parameters.
+    ///
+    /// You might want to do this before you set your own limits using
+    /// [`StandardPolicy::limit_argon2`].
+    pub fn clear_argon2_limits(&mut self) {
+        self.argon2 = Cow::Owned(Vec::new());
     }
 }
 
@@ -1530,51 +1778,62 @@ impl<'a> Policy for StandardPolicy<'a> {
     fn key(&self, ka: &ValidErasedKeyAmalgamation<key::PublicParts>)
         -> Result<()>
     {
-        use self::AsymmetricAlgorithm::{*, Unknown};
-        use crate::types::PublicKeyAlgorithm::*;
+        use crate::types::PublicKeyAlgorithm::{self, *};
         use crate::crypto::mpi::PublicKey;
 
         #[allow(deprecated)]
-        let a = match (ka.pk_algo(), ka.mpis().bits()) {
+        let a = match (ka.key().pk_algo(), ka.key().mpis().bits()) {
             // RSA.
             (RSAEncryptSign, Some(b))
                 | (RSAEncrypt, Some(b))
-                | (RSASign, Some(b)) if b < 2048 => RSA1024,
+                | (RSASign, Some(b))
+                if b < 2048 => AsymmetricAlgorithm::RSA1024,
             (RSAEncryptSign, Some(b))
                 | (RSAEncrypt, Some(b))
-                | (RSASign, Some(b)) if b < 3072 => RSA2048,
+                | (RSASign, Some(b))
+                if b < 3072 => AsymmetricAlgorithm::RSA2048,
             (RSAEncryptSign, Some(b))
                 | (RSAEncrypt, Some(b))
-                | (RSASign, Some(b)) if b < 4096 => RSA3072,
+                | (RSASign, Some(b))
+                if b < 4096 => AsymmetricAlgorithm::RSA3072,
             (RSAEncryptSign, Some(_))
                 | (RSAEncrypt, Some(_))
-                | (RSASign, Some(_)) => RSA4096,
+                | (RSASign, Some(_))
+                => AsymmetricAlgorithm::RSA4096,
             (RSAEncryptSign, None)
                 | (RSAEncrypt, None)
                 | (RSASign, None) => unreachable!(),
 
             // ElGamal.
             (ElGamalEncryptSign, Some(b))
-                | (ElGamalEncrypt, Some(b)) if b < 2048 => ElGamal1024,
+                | (ElGamalEncrypt, Some(b))
+                if b < 2048 => AsymmetricAlgorithm::ElGamal1024,
             (ElGamalEncryptSign, Some(b))
-                | (ElGamalEncrypt, Some(b)) if b < 3072 => ElGamal2048,
+                | (ElGamalEncrypt, Some(b))
+                if b < 3072 => AsymmetricAlgorithm::ElGamal2048,
             (ElGamalEncryptSign, Some(b))
-                | (ElGamalEncrypt, Some(b)) if b < 4096 => ElGamal3072,
+                | (ElGamalEncrypt, Some(b))
+                if b < 4096 => AsymmetricAlgorithm::ElGamal3072,
             (ElGamalEncryptSign, Some(_))
-                | (ElGamalEncrypt, Some(_)) => ElGamal4096,
+                | (ElGamalEncrypt, Some(_))
+                => AsymmetricAlgorithm::ElGamal4096,
             (ElGamalEncryptSign, None)
                 | (ElGamalEncrypt, None) => unreachable!(),
 
             // DSA.
-            (DSA, Some(b)) if b < 2048 => DSA1024,
-            (DSA, Some(b)) if b < 3072 => DSA2048,
-            (DSA, Some(b)) if b < 4096 => DSA3072,
-            (DSA, Some(_)) => DSA4096,
+            (DSA, Some(b))
+                if b < 2048 => AsymmetricAlgorithm::DSA1024,
+            (DSA, Some(b))
+                if b < 3072 => AsymmetricAlgorithm::DSA2048,
+            (DSA, Some(b))
+                if b < 4096 => AsymmetricAlgorithm::DSA3072,
+            (DSA, Some(_))
+                => AsymmetricAlgorithm::DSA4096,
             (DSA, None) => unreachable!(),
 
             // ECC.
             (ECDH, _) | (ECDSA, _) | (EdDSA, _) => {
-                let curve = match ka.mpis() {
+                let curve = match ka.key().mpis() {
                     PublicKey::EdDSA { curve, .. } => curve,
                     PublicKey::ECDSA { curve, .. } => curve,
                     PublicKey::ECDH { curve, .. } => curve,
@@ -1582,20 +1841,43 @@ impl<'a> Policy for StandardPolicy<'a> {
                 };
                 use crate::types::Curve;
                 match curve {
-                    Curve::NistP256 => NistP256,
-                    Curve::NistP384 => NistP384,
-                    Curve::NistP521 => NistP521,
-                    Curve::BrainpoolP256 => BrainpoolP256,
-                    Curve::Unknown(_) if curve.is_brainpoolp384()
-                        => BrainpoolP384,
-                    Curve::BrainpoolP512 => BrainpoolP512,
-                    Curve::Ed25519 => Cv25519,
-                    Curve::Cv25519 => Cv25519,
-                    Curve::Unknown(_) => Unknown,
+                    Curve::NistP256 => AsymmetricAlgorithm::NistP256,
+                    Curve::NistP384 => AsymmetricAlgorithm::NistP384,
+                    Curve::NistP521 => AsymmetricAlgorithm::NistP521,
+                    Curve::BrainpoolP256 => AsymmetricAlgorithm::BrainpoolP256,
+                    Curve::BrainpoolP384 => AsymmetricAlgorithm::BrainpoolP384,
+                    Curve::BrainpoolP512 => AsymmetricAlgorithm::BrainpoolP512,
+                    Curve::Ed25519 => AsymmetricAlgorithm::EdDSA,
+                    Curve::Cv25519 => AsymmetricAlgorithm::Cv25519,
+                    Curve::Unknown(_) => AsymmetricAlgorithm::Unknown,
                 }
             },
 
-            _ => Unknown,
+            (PublicKeyAlgorithm::X25519, _) => AsymmetricAlgorithm::X25519,
+            (PublicKeyAlgorithm::X448, _) => AsymmetricAlgorithm::X448,
+            (PublicKeyAlgorithm::Ed25519, _) => AsymmetricAlgorithm::Ed25519,
+            (PublicKeyAlgorithm::Ed448, _) => AsymmetricAlgorithm::Ed448,
+
+            (PublicKeyAlgorithm::MLDSA65_Ed25519, _) =>
+                AsymmetricAlgorithm::MLDSA65_Ed25519,
+            (PublicKeyAlgorithm::MLDSA87_Ed448, _) =>
+                AsymmetricAlgorithm::MLDSA87_Ed448,
+
+            (PublicKeyAlgorithm::SLHDSA128s, _) =>
+                AsymmetricAlgorithm::SLHDSA128s,
+            (PublicKeyAlgorithm::SLHDSA128f, _) =>
+                AsymmetricAlgorithm::SLHDSA128f,
+            (PublicKeyAlgorithm::SLHDSA256s, _) =>
+                AsymmetricAlgorithm::SLHDSA256s,
+
+            (PublicKeyAlgorithm::MLKEM768_X25519, _) =>
+                AsymmetricAlgorithm::MLKEM768_X25519,
+            (PublicKeyAlgorithm::MLKEM1024_X448, _) =>
+                AsymmetricAlgorithm::MLKEM1024_X448,
+
+            (PublicKeyAlgorithm::Private(_), _)
+                | (PublicKeyAlgorithm::Unknown(_), _)
+                => AsymmetricAlgorithm::Unknown,
         };
 
         let time = self.time.unwrap_or_else(Timestamp::now);
@@ -1603,7 +1885,7 @@ impl<'a> Policy for StandardPolicy<'a> {
             .context("Policy rejected asymmetric algorithm")?;
 
         // Check ECDH KDF and KEK parameters.
-        if let PublicKey::ECDH { hash, sym, .. } = ka.mpis() {
+        if let PublicKey::ECDH { hash, sym, .. } = ka.key().mpis() {
             self.symmetric_algorithm(*sym)
                 .context("Policy rejected ECDH \
                           key encapsulation algorithm")?;
@@ -1664,6 +1946,39 @@ impl<'a> Policy for StandardPolicy<'a> {
         self.aead_algos.check(algo, time, None)
             .context("Policy rejected authenticated encryption algorithm")
     }
+
+    fn s2k(&self, s2k: &S2K, context: S2KContext) -> Result<()> {
+        match s2k {
+            S2K::Argon2 { t, p, m, .. } => {
+                if self.argon2.is_empty() {
+                    // No restrictions.
+                    Ok(())
+                } else {
+                    // The parameters must be less than at least one
+                    // of the ceilings.
+                    for l in self.argon2.iter() {
+                        if (l.context().is_none() || l.context() == Some(context))
+                            && *t <= l.t_passes().unwrap_or(u8::MAX)
+                            && *p <= l.p_parallelism().unwrap_or(u8::MAX)
+                            && *m <= l.m_log2_memory().unwrap_or(u8::MAX)
+                        {
+                            return Ok(());
+                        }
+                    }
+
+                    return Err(Error::PolicyViolation(
+                        format!(
+                            "Policy rejected argon2 parameters \
+                             (t: {}, p: {}, m: {})",
+                            t, p, m),
+                        None).into());
+                }
+            }
+            _ => {
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Asymmetric encryption algorithms.
@@ -1678,10 +1993,8 @@ impl<'a> Policy for StandardPolicy<'a> {
 /// Key sizes put into are buckets, rounding down to the nearest
 /// bucket.  For example, a 3253-bit RSA key is categorized as
 /// `RSA3072`.
-///
-/// Note: This enum cannot be exhaustively matched to allow future
-/// extensions.
 #[non_exhaustive]
+#[allow(non_camel_case_types)]
 #[derive(Clone, Debug, PartialEq, Eq, Copy)]
 pub enum AsymmetricAlgorithm {
     /// RSA with key sizes up to 2048-1 bit.
@@ -1722,12 +2035,56 @@ pub enum AsymmetricAlgorithm {
     BrainpoolP512,
     /// D.J. Bernstein's Curve25519.
     Cv25519,
+    /// X25519 (RFC 7748).
+    X25519,
+    /// X448 (RFC 7748).
+    X448,
+    /// Ed25519 (RFC 8032).
+    Ed25519,
+    /// Ed448 (RFC 8032).
+    Ed448,
+    /// EdDSA (v4 Ed25519Legacy)
+    EdDSA,
+
+    /// Composite signature algorithm using ML-DSA-65 and Ed25519.
+    MLDSA65_Ed25519,
+
+    /// Composite signature algorithm using ML-DSA-87 and Ed448.
+    MLDSA87_Ed448,
+
+    /// SLH-DSA signature algorithm SHAKE 128 bit, small signatures.
+    ///
+    /// Note: [RFC 9980 only specifies the SHAKE variant of the
+    /// SLH-DSA
+    /// algorithm](https://www.rfc-editor.org/rfc/rfc9980.html#name-supported-public-key-algori).
+    SLHDSA128s,
+
+    /// SLH-DSA signature algorithm SHAKE 128 bit, fast signatures.
+    ///
+    /// Note: [RFC 9980 only specifies the SHAKE variant of the
+    /// SLH-DSA
+    /// algorithm](https://www.rfc-editor.org/rfc/rfc9980.html#name-supported-public-key-algori).
+    SLHDSA128f,
+
+    /// SLH-DSA signature algorithm SHAKE 256 bit, small signatures.
+    ///
+    /// Note: [RFC 9980 only specifies the SHAKE variant of the
+    /// SLH-DSA
+    /// algorithm](https://www.rfc-editor.org/rfc/rfc9980.html#name-supported-public-key-algori).
+    SLHDSA256s,
+
+    /// Composite KEM using ML-KEM-768 and X25519.
+    MLKEM768_X25519,
+
+    /// Composite KEM using ML-KEM-1024 and X448.
+    MLKEM1024_X448,
+
     /// Unknown algorithm.
     Unknown,
 }
 assert_send_and_sync!(AsymmetricAlgorithm);
 
-const ASYMMETRIC_ALGORITHM_VARIANTS: [AsymmetricAlgorithm; 19] = [
+const ASYMMETRIC_ALGORITHM_VARIANTS: [AsymmetricAlgorithm; 31] = [
     AsymmetricAlgorithm::RSA1024,
     AsymmetricAlgorithm::RSA2048,
     AsymmetricAlgorithm::RSA3072,
@@ -1747,6 +2104,18 @@ const ASYMMETRIC_ALGORITHM_VARIANTS: [AsymmetricAlgorithm; 19] = [
     AsymmetricAlgorithm::BrainpoolP384,
     AsymmetricAlgorithm::BrainpoolP512,
     AsymmetricAlgorithm::Cv25519,
+    AsymmetricAlgorithm::X25519,
+    AsymmetricAlgorithm::X448,
+    AsymmetricAlgorithm::Ed25519,
+    AsymmetricAlgorithm::Ed448,
+    AsymmetricAlgorithm::EdDSA,
+    AsymmetricAlgorithm::MLDSA65_Ed25519,
+    AsymmetricAlgorithm::MLDSA87_Ed448,
+    AsymmetricAlgorithm::SLHDSA128s,
+    AsymmetricAlgorithm::SLHDSA128f,
+    AsymmetricAlgorithm::SLHDSA256s,
+    AsymmetricAlgorithm::MLKEM768_X25519,
+    AsymmetricAlgorithm::MLKEM1024_X448,
 ];
 
 impl AsymmetricAlgorithm {
@@ -1785,9 +2154,21 @@ impl From<AsymmetricAlgorithm> for u8 {
             NistP384 => 13,
             NistP521 => 14,
             BrainpoolP256 => 15,
-            BrainpoolP384 => 18,
-            BrainpoolP512 => 16,
-            Cv25519 => 17,
+            BrainpoolP384 => 16,
+            BrainpoolP512 => 17,
+            Cv25519 => 18,
+            X25519 => 19,
+            X448 => 20,
+            Ed25519 => 21,
+            Ed448 => 22,
+            EdDSA => 23,
+            MLDSA65_Ed25519 => 24,
+            MLDSA87_Ed448 => 25,
+            SLHDSA128s => 26,
+            SLHDSA128f => 27,
+            SLHDSA256s => 28,
+            MLKEM768_X25519 => 29,
+            MLKEM1024_X448 => 30,
             Unknown => 255,
         }
     }
@@ -1814,11 +2195,13 @@ impl From<AsymmetricAlgorithm> for u8 {
 pub struct NullPolicy {
 }
 
+pub(crate) const NP: &NullPolicy = unsafe { &NullPolicy::new() };
+
 assert_send_and_sync!(NullPolicy);
 
 impl NullPolicy {
     /// Instantiates a new `NullPolicy`.
-    pub const fn new() -> Self {
+    pub const unsafe fn new() -> Self {
         NullPolicy {}
     }
 }
@@ -1846,6 +2229,9 @@ impl Policy for NullPolicy {
         Ok(())
     }
 
+    fn s2k(&self, _s2k: &S2K, _context: S2KContext) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1855,7 +2241,6 @@ mod test {
 
     use super::*;
     use crate::Error;
-    use crate::Fingerprint;
     use crate::crypto::SessionKey;
     use crate::packet::key::Key4;
     use crate::packet::signature;
@@ -2034,7 +2419,7 @@ mod test {
         assert_eq!(revocation.typ(), SignatureType::CertificationRevocation);
 
         // Now merge the revocation signature into the Cert.
-        let cert = cert.insert_packets(revocation.clone())?;
+        let cert = cert.insert_packets(revocation.clone())?.0;
 
         // Check that it is revoked.
         assert_eq!(cert.userids().with_policy(p, None).revoked(false).count(), 0);
@@ -2090,7 +2475,7 @@ mod test {
 
         // Now merge the revocation signature into the Cert.
         assert_eq!(cert.keys().with_policy(p, None).revoked(false).count(), 3);
-        let cert = cert.insert_packets(revocation.clone())?;
+        let cert = cert.insert_packets(revocation.clone())?.0;
         assert_eq!(cert.keys().with_policy(p, None).revoked(false).count(), 2);
 
         // Reject all subkey revocations.
@@ -2183,10 +2568,10 @@ mod test {
         }
 
         impl DecryptionHelper for VHelper {
-            fn decrypt<D>(&mut self, _: &[PKESK], _: &[SKESK],
-                          _: Option<SymmetricAlgorithm>,_: D)
-                          -> Result<Option<Fingerprint>>
-                where D: FnMut(SymmetricAlgorithm, &SessionKey) -> bool
+            fn decrypt(&mut self, _: &[PKESK], _: &[SKESK],
+                       _: Option<SymmetricAlgorithm>,
+                       _: &mut dyn FnMut(Option<SymmetricAlgorithm>, &SessionKey) -> bool)
+                       -> Result<Option<Cert>>
             {
                 unreachable!();
             }
@@ -2270,7 +2655,7 @@ mod test {
         ].iter()
             .map(|f| Cert::from_bytes(crate::tests::key(f)).unwrap())
             .collect::<Vec<_>>();
-        let data = "messages/signed-1.gpg";
+        let data = "messages/signed-1.pgp";
 
         let reference = crate::tests::manifesto();
 
@@ -2394,7 +2779,7 @@ mod test {
             &mut keypair,
             ReasonForRevocation::KeyCompromised,
             b"It was the maid :/")?;
-        let cert_revoked = cert.clone().insert_packets(rev)?;
+        let cert_revoked = cert.clone().insert_packets(rev)?.0;
 
         match cert_revoked.revocation_status(&DEFAULT, None) {
             RevocationStatus::Revoked(sigs) => {
@@ -2494,16 +2879,18 @@ mod test {
         let p = &P::new();
 
         #[derive(Debug)]
-        struct NoRsa;
-        impl Policy for NoRsa {
+        struct NoP256;
+        impl Policy for NoP256 {
             fn key(&self, ka: &ValidErasedKeyAmalgamation<key::PublicParts>)
                    -> Result<()>
             {
-                use crate::types::PublicKeyAlgorithm::*;
+                use crate::crypto::mpi::PublicKey::{ECDH, ECDSA};
 
                 eprintln!("algo: {}", ka.key().pk_algo());
-                if ka.key().pk_algo() == RSAEncryptSign {
-                    Err(anyhow::anyhow!("RSA!"))
+                if matches!(ka.key().mpis(),
+                            ECDSA { curve: Curve::NistP256, .. }
+                            | ECDH { curve: Curve::NistP256, .. }) {
+                    Err(anyhow::anyhow!("P-256!"))
                 } else {
                     Ok(())
                 }
@@ -2525,22 +2912,22 @@ mod test {
                 Ok(())
             }
         }
-        let norsa = &NoRsa {};
+        let nop256 = &NoP256 {};
 
-        // Generate a certificate with an RSA primary and two RSA
+        // Generate a certificate with a P-256 primary and two P-256
         // subkeys.
         let (cert,_) = CertBuilder::new()
-            .set_cipher_suite(CipherSuite::RSA2k)
+            .set_cipher_suite(CipherSuite::P256)
             .add_signing_subkey()
             .add_signing_subkey()
             .generate()?;
         assert_eq!(cert.keys().with_policy(p, None).count(), 3);
-        assert_eq!(cert.keys().with_policy(norsa, None).count(), 0);
+        assert_eq!(cert.keys().with_policy(nop256, None).count(), 0);
         assert!(cert.primary_key().with_policy(p, None).is_ok());
-        assert!(cert.primary_key().with_policy(norsa, None).is_err());
+        assert!(cert.primary_key().with_policy(nop256, None).is_err());
 
-        // Generate a certificate with an ECC primary, an ECC subkey,
-        // and an RSA subkey.
+        // Generate a certificate with a Cv25519 primary, a Cv25519 subkey,
+        // and a P-256 subkey.
         let (cert,_) = CertBuilder::new()
             .set_cipher_suite(CipherSuite::Cv25519)
             .add_signing_subkey()
@@ -2548,44 +2935,44 @@ mod test {
 
         let pk = cert.primary_key().key().parts_as_secret()?;
         let subkey: key::SecretSubkey
-            = Key4::generate_rsa(2048)?.into();
+            = Key4::generate_ecc(false, Curve::NistP256)?.into();
         let binding = signature::SignatureBuilder::new(SignatureType::SubkeyBinding)
             .set_key_flags(KeyFlags::empty().set_transport_encryption())?
             .sign_subkey_binding(&mut pk.clone().into_keypair()?,
                                  pk.parts_as_public(), &subkey)?;
 
         let cert = cert.insert_packets(
-            vec![ Packet::from(subkey), binding.into() ])?;
+            vec![ Packet::from(subkey), binding.into() ])?.0;
 
         assert_eq!(cert.keys().with_policy(p, None).count(), 3);
-        assert_eq!(cert.keys().with_policy(norsa, None).count(), 2);
+        assert_eq!(cert.keys().with_policy(nop256, None).count(), 2);
         assert!(cert.primary_key().with_policy(p, None).is_ok());
-        assert!(cert.primary_key().with_policy(norsa, None).is_ok());
+        assert!(cert.primary_key().with_policy(nop256, None).is_ok());
 
-        // Generate a certificate with an RSA primary, an RSA subkey,
-        // and an ECC subkey.
+        // Generate a certificate with a P-256 primary, a P-256 subkey,
+        // and a Cv25519 subkey.
         let (cert,_) = CertBuilder::new()
-            .set_cipher_suite(CipherSuite::RSA2k)
+            .set_cipher_suite(CipherSuite::P256)
             .add_signing_subkey()
             .generate()?;
 
         let pk = cert.primary_key().key().parts_as_secret()?;
         let subkey: key::SecretSubkey
-            = key::Key4::generate_ecc(true, Curve::Ed25519)?.into();
+            = key::Key6::generate_ecc(true, Curve::Ed25519)?.into();
         let binding = signature::SignatureBuilder::new(SignatureType::SubkeyBinding)
             .set_key_flags(KeyFlags::empty().set_transport_encryption())?
             .sign_subkey_binding(&mut pk.clone().into_keypair()?,
                                  pk.parts_as_public(), &subkey)?;
 
         let cert = cert.insert_packets(
-            vec![ Packet::from(subkey), binding.into() ])?;
+            vec![ Packet::from(subkey), binding.into() ])?.0;
 
         assert_eq!(cert.keys().with_policy(p, None).count(), 3);
-        assert_eq!(cert.keys().with_policy(norsa, None).count(), 0);
+        assert_eq!(cert.keys().with_policy(nop256, None).count(), 0);
         assert!(cert.primary_key().with_policy(p, None).is_ok());
-        assert!(cert.primary_key().with_policy(norsa, None).is_err());
+        assert!(cert.primary_key().with_policy(nop256, None).is_err());
 
-        // Generate a certificate with an ECC primary and two ECC
+        // Generate a certificate with a Cv25519 primary and two Cv25519
         // subkeys.
         let (cert,_) = CertBuilder::new()
             .set_cipher_suite(CipherSuite::Cv25519)
@@ -2593,9 +2980,9 @@ mod test {
             .add_signing_subkey()
             .generate()?;
         assert_eq!(cert.keys().with_policy(p, None).count(), 3);
-        assert_eq!(cert.keys().with_policy(norsa, None).count(), 3);
+        assert_eq!(cert.keys().with_policy(nop256, None).count(), 3);
         assert!(cert.primary_key().with_policy(p, None).is_ok());
-        assert!(cert.primary_key().with_policy(norsa, None).is_ok());
+        assert!(cert.primary_key().with_policy(nop256, None).is_ok());
 
         Ok(())
     }
@@ -2603,24 +2990,26 @@ mod test {
     #[test]
     fn key_verify_binary_signature() -> Result<()> {
         use crate::packet::signature;
-        use crate::serialize::Serialize;
+        use crate::serialize::SerializeInto;
         use crate::Packet;
         use crate::types::KeyFlags;
 
         let p = &P::new();
 
         #[derive(Debug)]
-        struct NoRsa;
-        impl Policy for NoRsa {
+        struct NoP256;
+        impl Policy for NoP256 {
             fn key(&self, ka: &ValidErasedKeyAmalgamation<key::PublicParts>)
                    -> Result<()>
             {
-                use crate::types::PublicKeyAlgorithm::*;
+                use crate::crypto::mpi::PublicKey::{ECDH, ECDSA};
 
                 eprintln!("algo: {} is {}",
-                          ka.fingerprint(), ka.key().pk_algo());
-                if ka.key().pk_algo() == RSAEncryptSign {
-                    Err(anyhow::anyhow!("RSA!"))
+                          ka.key().fingerprint(), ka.key().pk_algo());
+                if matches!(ka.key().mpis(),
+                            ECDSA { curve: Curve::NistP256, .. }
+                            | ECDH { curve: Curve::NistP256, .. }) {
+                    Err(anyhow::anyhow!("P-256!"))
                 } else {
                     Ok(())
                 }
@@ -2642,7 +3031,7 @@ mod test {
                 Ok(())
             }
         }
-        let norsa = &NoRsa {};
+        let nop256 = &NoP256 {};
 
         #[derive(PartialEq, Debug)]
         struct VHelper {
@@ -2676,7 +3065,10 @@ mod test {
                             for result in results {
                                 match result {
                                     Ok(_) => self.good += 1,
-                                    Err(_) => self.errors += 1,
+                                    Err(e) => {
+                                        eprintln!("{}", e);
+                                        self.errors += 1
+                                    },
                                 }
                             }
                         MessageLayer::Compression { .. } => (),
@@ -2689,10 +3081,10 @@ mod test {
         }
 
         impl DecryptionHelper for VHelper {
-            fn decrypt<D>(&mut self, _: &[PKESK], _: &[SKESK],
-                          _: Option<SymmetricAlgorithm>,_: D)
-                          -> Result<Option<Fingerprint>>
-                where D: FnMut(SymmetricAlgorithm, &SessionKey) -> bool
+            fn decrypt(&mut self, _: &[PKESK], _: &[SKESK],
+                       _: Option<SymmetricAlgorithm>,
+                       _: &mut dyn FnMut(Option<SymmetricAlgorithm>, &SessionKey) -> bool)
+                       -> Result<Option<Cert>>
             {
                 unreachable!();
             }
@@ -2703,7 +3095,7 @@ mod test {
             eprintln!("Expect verification to be {}",
                       if good { "good" } else { "bad" });
             for (i, k) in cert.keys().enumerate() {
-                eprintln!("  {}. {}", i, k.fingerprint());
+                eprintln!("  {}. {}", i, k.key().fingerprint());
             }
 
             let msg = b"Hello, World";
@@ -2723,12 +3115,7 @@ mod test {
             sig.verify_message(key, msg).unwrap();
 
             // Turn it into a detached signature.
-            let sig = {
-                let mut v = Vec::new();
-                let sig : Packet = sig.into();
-                sig.serialize(&mut v).unwrap();
-                v
-            };
+            let sig = Packet::from(sig).to_vec().unwrap();
 
             let h = VHelper::new(vec![ cert.clone() ]);
             let mut v = DetachedVerifierBuilder::from_bytes(&sig).unwrap()
@@ -2739,9 +3126,9 @@ mod test {
         }
 
 
-        // A certificate with an ECC primary and an ECC signing
+        // A certificate with a Cv25519 primary and a Cv25519 signing
         // subkey.
-        eprintln!("Trying ECC primary, ECC sub:");
+        eprintln!("Trying Cv25519 primary, Cv25519 sub:");
         let (cert,_) = CertBuilder::new()
             .set_cipher_suite(CipherSuite::Cv25519)
             .add_subkey(KeyFlags::empty().set_signing(), None,
@@ -2749,46 +3136,46 @@ mod test {
             .generate()?;
 
         assert_eq!(cert.keys().with_policy(p, None).count(), 2);
-        assert_eq!(cert.keys().with_policy(norsa, None).count(), 2);
+        assert_eq!(cert.keys().with_policy(nop256, None).count(), 2);
         assert!(cert.primary_key().with_policy(p, None).is_ok());
-        assert!(cert.primary_key().with_policy(norsa, None).is_ok());
+        assert!(cert.primary_key().with_policy(nop256, None).is_ok());
 
         sign_and_verify(p, &cert, true);
-        sign_and_verify(norsa, &cert, true);
+        sign_and_verify(nop256, &cert, true);
 
-        // A certificate with an RSA primary and an RCC signing
+        // A certificate with a P-256 primary and a Cv25519 signing
         // subkey.
-        eprintln!("Trying RSA primary, ECC sub:");
+        eprintln!("Trying P-256 primary, Cv25519 sub:");
         let (cert,_) = CertBuilder::new()
-            .set_cipher_suite(CipherSuite::RSA2k)
+            .set_cipher_suite(CipherSuite::P256)
             .add_subkey(KeyFlags::empty().set_signing(), None,
                         CipherSuite::Cv25519)
             .generate()?;
 
         assert_eq!(cert.keys().with_policy(p, None).count(), 2);
-        assert_eq!(cert.keys().with_policy(norsa, None).count(), 0);
+        assert_eq!(cert.keys().with_policy(nop256, None).count(), 0);
         assert!(cert.primary_key().with_policy(p, None).is_ok());
-        assert!(cert.primary_key().with_policy(norsa, None).is_err());
+        assert!(cert.primary_key().with_policy(nop256, None).is_err());
 
         sign_and_verify(p, &cert, true);
-        sign_and_verify(norsa, &cert, false);
+        sign_and_verify(nop256, &cert, false);
 
-        // A certificate with an ECC primary and an RSA signing
+        // A certificate with a Cv25519 primary and a P-256 signing
         // subkey.
-        eprintln!("Trying ECC primary, RSA sub:");
+        eprintln!("Trying Cv25519 primary, P-256 sub:");
         let (cert,_) = CertBuilder::new()
             .set_cipher_suite(CipherSuite::Cv25519)
             .add_subkey(KeyFlags::empty().set_signing(), None,
-                        CipherSuite::RSA2k)
+                        CipherSuite::P256)
             .generate()?;
 
         assert_eq!(cert.keys().with_policy(p, None).count(), 2);
-        assert_eq!(cert.keys().with_policy(norsa, None).count(), 1);
+        assert_eq!(cert.keys().with_policy(nop256, None).count(), 1);
         assert!(cert.primary_key().with_policy(p, None).is_ok());
-        assert!(cert.primary_key().with_policy(norsa, None).is_ok());
+        assert!(cert.primary_key().with_policy(nop256, None).is_ok());
 
         sign_and_verify(p, &cert, true);
-        sign_and_verify(norsa, &cert, false);
+        sign_and_verify(nop256, &cert, false);
 
         Ok(())
     }
@@ -2809,17 +3196,18 @@ mod test {
         }
 
         impl DecryptionHelper for Helper {
-            fn decrypt<D>(&mut self, _: &[PKESK], _: &[SKESK],
-                          _: Option<SymmetricAlgorithm>, _: D)
-                          -> Result<Option<Fingerprint>>
-                where D: FnMut(SymmetricAlgorithm, &SessionKey) -> bool {
+            fn decrypt(&mut self, _: &[PKESK], _: &[SKESK],
+                       _: Option<SymmetricAlgorithm>,
+                       _: &mut dyn FnMut(Option<SymmetricAlgorithm>, &SessionKey) -> bool)
+                       -> Result<Option<Cert>>
+            {
                 Ok(None)
             }
         }
 
         let p = &P::new();
         let r = DecryptorBuilder::from_bytes(crate::tests::message(
-                "encrypted-to-testy.gpg"))?
+                "encrypted-to-testy.pgp"))?
             .with_policy(p, crate::frozen_time(), Helper {});
         match r {
             Ok(_) => panic!(),
@@ -2831,7 +3219,7 @@ mod test {
         let p = &mut P::new();
         p.reject_packet_tag(Tag::SEIP);
         let r = DecryptorBuilder::from_bytes(crate::tests::message(
-                "encrypted-to-testy.gpg"))?
+                "encrypted-to-testy.pgp"))?
             .with_policy(p, crate::frozen_time(), Helper {});
         match r {
             Ok(_) => panic!(),
@@ -2856,10 +3244,10 @@ mod test {
         }
 
         impl DecryptionHelper for Helper {
-            fn decrypt<D>(&mut self, pkesks: &[PKESK], _: &[SKESK],
-                          algo: Option<SymmetricAlgorithm>, mut decrypt: D)
-                          -> Result<Option<Fingerprint>>
-                where D: FnMut(SymmetricAlgorithm, &SessionKey) -> bool
+            fn decrypt(&mut self, pkesks: &[PKESK], _: &[SKESK],
+                       algo: Option<SymmetricAlgorithm>,
+                       decrypt: &mut dyn FnMut(Option<SymmetricAlgorithm>, &SessionKey) -> bool)
+                       -> Result<Option<Cert>>
             {
                 let p = &P::new();
                 let mut pair = Cert::from_bytes(
@@ -2875,14 +3263,14 @@ mod test {
 
         let p = &P::new();
         DecryptorBuilder::from_bytes(crate::tests::message(
-                "encrypted-to-testy-no-compression.gpg"))?
+                "encrypted-to-testy-no-compression.pgp"))?
             .with_policy(p, crate::frozen_time(), Helper {})?;
 
         // Reject the AES256.
         let p = &mut P::new();
         p.reject_symmetric_algo(SymmetricAlgorithm::AES256);
         let r = DecryptorBuilder::from_bytes(crate::tests::message(
-                "encrypted-to-testy-no-compression.gpg"))?
+                "encrypted-to-testy-no-compression.pgp"))?
             .with_policy(p, crate::frozen_time(), Helper {});
         match r {
             Ok(_) => panic!(),
@@ -3073,7 +3461,7 @@ mod test {
         }
 
         use rand::seq::SliceRandom;
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
 
         let mut all_versions = (0..=u8::MAX).collect::<Vec<_>>();
         all_versions.shuffle(&mut rng);
@@ -3150,35 +3538,84 @@ mod test {
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn packet_tag_cutoff() {
-        // The semantics of packet_tag_cutoff are: max of all
-        // versioned cutoffs and the unversioned cutoff.
+    fn argon2() {
+        let s2k_0 = S2K::argon2( 0, 0, 0).expect("Can construct s2k");
+        let s2k_1 = S2K::argon2(1, 1, 1).expect("Can construct s2k");
+        let s2k_god_mode = S2K::argon2(255, 255, 255).expect("Can construct s2k");
 
-        let p = &mut StandardPolicy::new();
-        p.reject_all_packet_tags();
+        let limit_0 = Argon2Limit::new(None, 0, 0, 0);
+        let limit_1 = Argon2Limit::new(None, 1, 1, 1);
+        let limit_god_mode = Argon2Limit::new(None, None, None, None);
+        let limit_key_god_mode
+            = Argon2Limit::new(Some(S2KContext::Key), 255, 255, 255);
+        let limit_skesk_god_mode
+            = Argon2Limit::new(Some(S2KContext::SKESK), 255, 255, 255);
 
-        assert_eq!(p.packet_tag_cutoff(Tag::Signature),
-                   REJECT.map(Into::into));
+        let mut p = StandardPolicy::new();
 
-        p.reject_packet_tag_version_at(Tag::Signature, 5,
-                                       Timestamp::Y2007M2);
-        assert_eq!(p.packet_tag_cutoff(Tag::Signature),
-                   Some(Timestamp::Y2007M2.into()));
+        // The default limits should be present.  Make sure we can
+        // remove them one by one.
+        let limits = p.argon2_limits().cloned().collect::<Vec<_>>();
+        for limit in limits.into_iter() {
+            assert!(ARGON2_LIMITS.contains(&limit));
 
-        p.reject_packet_tag_version_at(Tag::Signature, 3,
-                                       Timestamp::Y2005M2);
-        assert_eq!(p.packet_tag_cutoff(Tag::Signature),
-                   Some(Timestamp::Y2007M2.into()));
+            // The trivial s2k should be accepted.
+            assert!(p.s2k(&s2k_0, S2KContext::Key).is_ok());
+            assert!(p.s2k(&s2k_0, S2KContext::SKESK).is_ok());
 
-        p.reject_packet_tag_version_at(Tag::Signature, 6,
-                                       ACCEPT.map(Into::into));
-        assert_eq!(p.packet_tag_cutoff(Tag::Signature),
-                   ACCEPT.map(Into::into));
+            // The hardest should not.
+            assert!(p.s2k(&s2k_god_mode, S2KContext::Key).is_err());
+            assert!(p.s2k(&s2k_god_mode, S2KContext::SKESK).is_err());
 
-        p.reject_packet_tag_version_at(Tag::Signature, 6,
-                                       Timestamp::Y2005M2);
-        assert_eq!(p.packet_tag_cutoff(Tag::Signature),
-                   Some(Timestamp::Y2007M2.into()));
+            assert!(p.remove_argon2_limit(limit));
+        }
+        assert_eq!(p.argon2_limits().count(), 0);
+
+        // No limits.
+        assert!(p.s2k(&s2k_god_mode, S2KContext::Key).is_ok());
+        assert!(p.s2k(&s2k_god_mode, S2KContext::SKESK).is_ok());
+
+        // Set different limits trivial limit.
+        p.limit_argon2(limit_0.clone());
+        assert!(p.s2k(&s2k_0, S2KContext::Key).is_ok());
+        assert!(p.s2k(&s2k_0, S2KContext::SKESK).is_ok());
+        assert!(p.s2k(&s2k_1, S2KContext::Key).is_err());
+        assert!(p.s2k(&s2k_1, S2KContext::SKESK).is_err());
+        assert!(p.s2k(&s2k_god_mode, S2KContext::Key).is_err());
+        assert!(p.s2k(&s2k_god_mode, S2KContext::SKESK).is_err());
+
+        p.limit_argon2(limit_1.clone());
+        assert!(p.s2k(&s2k_0, S2KContext::Key).is_ok());
+        assert!(p.s2k(&s2k_0, S2KContext::SKESK).is_ok());
+        assert!(p.s2k(&s2k_1, S2KContext::Key).is_ok());
+        assert!(p.s2k(&s2k_1, S2KContext::SKESK).is_ok());
+        assert!(p.s2k(&s2k_god_mode, S2KContext::Key).is_err());
+        assert!(p.s2k(&s2k_god_mode, S2KContext::SKESK).is_err());
+
+        p.limit_argon2(limit_god_mode.clone());
+        assert!(p.s2k(&s2k_0, S2KContext::Key).is_ok());
+        assert!(p.s2k(&s2k_0, S2KContext::SKESK).is_ok());
+        assert!(p.s2k(&s2k_1, S2KContext::Key).is_ok());
+        assert!(p.s2k(&s2k_1, S2KContext::SKESK).is_ok());
+        assert!(p.s2k(&s2k_god_mode, S2KContext::Key).is_ok());
+        assert!(p.s2k(&s2k_god_mode, S2KContext::SKESK).is_ok());
+
+        p.clear_argon2_limits();
+        p.limit_argon2(limit_key_god_mode.clone());
+        assert!(p.s2k(&s2k_0, S2KContext::Key).is_ok());
+        assert!(p.s2k(&s2k_0, S2KContext::SKESK).is_err());
+        assert!(p.s2k(&s2k_1, S2KContext::Key).is_ok());
+        assert!(p.s2k(&s2k_1, S2KContext::SKESK).is_err());
+        assert!(p.s2k(&s2k_god_mode, S2KContext::Key).is_ok());
+        assert!(p.s2k(&s2k_god_mode, S2KContext::SKESK).is_err());
+
+        p.clear_argon2_limits();
+        p.limit_argon2(limit_skesk_god_mode.clone());
+        assert!(p.s2k(&s2k_0, S2KContext::Key).is_err());
+        assert!(p.s2k(&s2k_0, S2KContext::SKESK).is_ok());
+        assert!(p.s2k(&s2k_1, S2KContext::Key).is_err());
+        assert!(p.s2k(&s2k_1, S2KContext::SKESK).is_ok());
+        assert!(p.s2k(&s2k_god_mode, S2KContext::Key).is_err());
+        assert!(p.s2k(&s2k_god_mode, S2KContext::SKESK).is_ok());
     }
 }

@@ -68,10 +68,8 @@
 use std::borrow::Cow;
 use std::convert::TryFrom;
 use std::fmt;
-use std::io::Read;
-use std::path::Path;
 
-use buffered_reader::{BufferedReader, Dup, EOF, File, Generic, Memory};
+use buffered_reader::{BufferedReader, Dup, EOF, Memory};
 
 use crate::Fingerprint;
 use crate::KeyID;
@@ -146,7 +144,7 @@ pub use iter::KeyIter;
 /// #     Ok(())
 /// # }
 /// ```
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RawPacket<'a> {
     tag: Tag,
     header_len: usize,
@@ -207,14 +205,14 @@ impl<'a> crate::serialize::Marshal for RawPacket<'a> {
 /// A mostly unparsed `Cert`.
 ///
 /// This data structure contains the unparsed packets for a
-/// certificate or key.  The packet sequence is well formed in the
+/// certificate or key.  The packet sequence is well-formed in the
 /// sense that the sequence of tags conforms to the [Transferable
 /// Public Key grammar] or [Transferable Secret Key grammar], and that
 /// it can extract the primary key's fingerprint.  Beyond that, the
 /// packets are not guaranteed to be valid.
 ///
-/// [Transferable Public Key grammar]: https://www.rfc-editor.org/rfc/rfc4880#section-11.1
-/// [Transferable Secret Key grammar]: https://www.rfc-editor.org/rfc/rfc4880#section-11.2
+/// [Transferable Public Key grammar]: https://www.rfc-editor.org/rfc/rfc9580.html#section-10.1
+/// [Transferable Secret Key grammar]: https://www.rfc-editor.org/rfc/rfc9580.html#section-10.2
 ///
 /// This data structure exists to quickly split a large keyring, and
 /// only parse those certificates that appear to be relevant.
@@ -275,7 +273,7 @@ impl<'a> RawCert<'a> {
     }
 
     /// Returns the ith packet.
-    pub fn packet(&self, i: usize) -> Option<RawPacket> {
+    pub fn packet(&self, i: usize) -> Option<RawPacket<'_>> {
         let data: &[u8] = self.data.as_ref();
 
         let &(tag, header_len, start) = self.packets.get(i)?;
@@ -288,7 +286,7 @@ impl<'a> RawCert<'a> {
     }
 
     /// Returns an iterator over each raw packet.
-    pub fn packets(&self) -> impl Iterator<Item=RawPacket> {
+    pub fn packets(&self) -> impl Iterator<Item=RawPacket<'_>> {
         let data: &[u8] = self.data.as_ref();
 
         let count = self.packets.len();
@@ -372,7 +370,7 @@ impl<'a> RawCert<'a> {
     /// #     Ok(())
     /// # }
     /// ```
-    pub fn keys(&self) -> KeyIter<key::PublicParts, key::UnspecifiedRole> {
+    pub fn keys(&self) -> KeyIter<'_, key::PublicParts, key::UnspecifiedRole> {
         KeyIter::new(self)
     }
 
@@ -430,6 +428,62 @@ impl<'a> RawCert<'a> {
                 }
             })
     }
+
+    /// Changes the `RawCert`'s lifetime to the static lifetime.
+    ///
+    /// Returns a `RawCert` with a static lifetime by copying any
+    /// referenced data.
+    ///
+    /// [`RawCertParser::next`] returns a `RawCert` with the same
+    /// lifetime as its reader.  In certain situations,
+    /// `RawCertParser::next` can take advantage of this to avoid
+    /// copying data.  Tying the `RawCert`'s lifetime to the reader is
+    /// inconvenient when the `RawCert` needs to outlive the reader,
+    /// however.  This function copies any referenced data thereby
+    /// breaking the dependency.
+    ///
+    /// ```
+    /// # use sequoia_openpgp::Result;
+    /// # use sequoia_openpgp::cert::raw::RawCert;
+    /// # use sequoia_openpgp::cert::raw::RawCertParser;
+    /// # use sequoia_openpgp::parse::Parse;
+    ///
+    /// # fn main() -> Result<()> {
+    /// fn read_certs<'a>() -> Result<Vec<RawCert<'static>>> {
+    ///     let input = // ...
+    ///     # Vec::new();
+    ///
+    ///     // The lifetime of the returned certs is tied to input.
+    ///     // We use into_owned to break the dependency.
+    ///     let parser = RawCertParser::from_bytes(&input)?;
+    ///     let certs = parser
+    ///         .map(|r| r.map(|c| c.into_owned()))
+    ///         .collect::<Result<Vec<_>>>()?;
+    ///     Ok(certs)
+    /// }
+    ///
+    /// let cert = read_certs()?;
+    /// # assert_eq!(cert.len(), 0);
+    /// # Ok(()) }
+    /// ```
+    pub fn into_owned(self) -> RawCert<'static> {
+        match self.data {
+            Cow::Owned(data) => {
+                RawCert {
+                    data: Cow::Owned(data),
+                    primary_key: self.primary_key,
+                    packets: self.packets,
+                }
+            }
+            Cow::Borrowed(data) => {
+                RawCert {
+                    data: Cow::Owned(data.to_vec()),
+                    primary_key: self.primary_key,
+                    packets: self.packets,
+                }
+            }
+        }
+    }
 }
 
 impl<'a> TryFrom<&RawCert<'a>> for Cert {
@@ -456,26 +510,22 @@ impl<'a> Parse<'a, RawCert<'a>> for RawCert<'a> {
     where
         R: BufferedReader<Cookie> + 'a
     {
-        let mut parser = RawCertParser::from_buffered_reader(reader)?;
-        if let Some(cert_result) = parser.next() {
-            if parser.next().is_some() {
-                Err(crate::Error::MalformedCert(
-                    "Additional packets found, is this a keyring?".into()
-                ).into())
+        fn parse<'a>(reader: Box<dyn BufferedReader<Cookie> + 'a>) -> Result<RawCert<'a>> {
+            let mut parser = RawCertParser::from_buffered_reader(reader)?;
+            if let Some(cert_result) = parser.next() {
+                if parser.next().is_some() {
+                    Err(crate::Error::MalformedCert(
+                        "Additional packets found, is this a keyring?".into()
+                    ).into())
+                } else {
+                    cert_result
+                }
             } else {
-                cert_result
+                Err(crate::Error::MalformedCert("No data".into()).into())
             }
-        } else {
-            Err(crate::Error::MalformedCert("No data".into()).into())
         }
-    }
 
-    /// Returns the first RawCert encountered in the reader.
-    ///
-    /// Returns an error if there are multiple certificates.
-    fn from_reader<R: 'a + Read + Send + Sync>(reader: R) -> Result<Self> {
-        let br = Generic::with_cookie(reader, None, Cookie::default());
-        Self::from_buffered_reader(br)
+        parse(reader.into_boxed())
     }
 }
 
@@ -501,14 +551,14 @@ impl<'a> crate::serialize::Marshal for RawCert<'a> {
 ///
 /// [`CertParser`]: crate::cert::CertParser
 ///
-/// `RawCertParser` checks that the packet sequence is well formed in
+/// `RawCertParser` checks that the packet sequence is well-formed in
 /// the sense that the sequence of tags conforms to the [Transferable
 /// Public Key grammar] or [Transferable Secret Key grammar], and it
 /// performs a few basic checks.  See the documentation for
 /// [`RawCert`] for details.
 ///
-/// [Transferable Public Key grammar]: https://www.rfc-editor.org/rfc/rfc4880#section-11.1
-/// [Transferable Secret Key grammar]: https://www.rfc-editor.org/rfc/rfc4880#section-11.2
+/// [Transferable Public Key grammar]: https://www.rfc-editor.org/rfc/rfc9580.html#section-10.1
+/// [Transferable Secret Key grammar]: https://www.rfc-editor.org/rfc/rfc9580.html#section-10.2
 ///
 /// Because a `RawCertParser` doesn't parse the contents of the
 /// packets, it is significantly faster than a [`CertParser`] when
@@ -587,8 +637,7 @@ pub struct RawCertParser<'a>
 assert_send_and_sync!(RawCertParser<'_>);
 
 impl<'a> RawCertParser<'a> {
-    fn new<R>(reader: R) -> Result<Self>
-    where R: 'a + BufferedReader<Cookie>
+    fn new(reader: Box<dyn BufferedReader<Cookie> + 'a>) -> Result<Self>
     {
         // Check that we can read the first header and that it is
         // reasonable.  Note: an empty keyring is not an error; we're
@@ -664,23 +713,14 @@ impl<'a> Parse<'a, RawCertParser<'a>> for RawCertParser<'a>
     where
         R: BufferedReader<Cookie> + 'a
     {
-        RawCertParser::new(reader)
-    }
-
-    /// Initializes a `RawCertParser` from a `Read`er.
-    fn from_reader<R: 'a + Read + Send + Sync>(reader: R) -> Result<Self> {
-        RawCertParser::new(Generic::with_cookie(reader, None, Default::default()))
-    }
-
-    /// Initializes a `RawCertParser` from a `File`.
-    fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
-        RawCertParser::new(File::with_cookie(path, Default::default())?)
+        RawCertParser::new(reader.into_boxed())
     }
 
     /// Initializes a `RawCertParser` from a byte string.
     fn from_bytes<D: AsRef<[u8]> + ?Sized + Send + Sync>(data: &'a D) -> Result<Self> {
         let data = data.as_ref();
-        let mut p = RawCertParser::new(Memory::with_cookie(data, Default::default()))?;
+        let mut p = RawCertParser::new(
+            Memory::with_cookie(data, Default::default()).into_boxed())?;
 
         // If we are dearmoring the input, then the slice doesn't
         // reflect the raw packets.
@@ -690,6 +730,8 @@ impl<'a> Parse<'a, RawCertParser<'a>> for RawCertParser<'a>
         Ok(p)
     }
 }
+
+impl<'a> crate::seal::Sealed for RawCertParser<'a> {}
 
 impl<'a> Iterator for RawCertParser<'a>
 {
@@ -786,7 +828,6 @@ impl<'a> Iterator for RawCertParser<'a>
                             break 'packet_parser;
                         } else if reader.eof() {
                             t!("EOF while trying to recover");
-                            skip += 1;
                             break Header::new(CTB::new(Tag::Reserved),
                                               BodyLength::Full(skip as u32));
                         } else {
@@ -1009,9 +1050,6 @@ impl<'a> Iterator for RawCertParser<'a>
 }
 
 /// Errors used in this module.
-///
-/// Note: This enum cannot be exhaustively matched to allow future
-/// extensions.
 #[non_exhaustive]
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
@@ -1044,8 +1082,8 @@ mod test {
             return;
         }
 
-        let a: Vec<Packet> = a.into();
-        let b: Vec<Packet> = b.into();
+        let a = a.into_tsk().into_packets().collect::<Vec<_>>();
+        let b = b.into_tsk().into_packets().collect::<Vec<_>>();
 
         for (i, (a, b)) in a.iter().zip(b.iter()).enumerate() {
             if a != b {
@@ -1073,7 +1111,7 @@ mod test {
 
     // Compares the result of a RawCertParser with the results of a
     // CertParser on a particular byte stream.
-    fn compare_parse(bytes: &[u8]) -> Vec<RawCert> {
+    fn compare_parse(bytes: &[u8]) -> Vec<RawCert<'_>> {
         let mut result = Vec::new();
 
         // We do the comparison two times: once with a byte stream
@@ -1128,13 +1166,13 @@ mod test {
                 assert_eq!(c.fingerprint(), r.fingerprint());
 
                 eprintln!("CertParser says:");
-                for (i, p) in c.clone().into_iter().enumerate() {
+                for (i, p) in c.clone().into_tsk().into_packets().enumerate() {
                     eprintln!("  - {}. {}", i, p.tag());
                 }
 
                 let rp = Cert::from_bytes(r.as_bytes()).unwrap();
                 eprintln!("RawCertParser says:");
-                for (i, p) in rp.clone().into_iter().enumerate() {
+                for (i, p) in rp.clone().into_tsk().into_packets().enumerate() {
                     eprintln!("  - {}. {}", i, p.tag());
                 }
 
@@ -1239,9 +1277,9 @@ mod test {
         tracer!(TRACE, "invalid_packets", 0);
 
         let (cert, _) =
-            CertBuilder::general_purpose(None, Some("alice@example.org"))
+            CertBuilder::general_purpose(Some("alice@example.org"))
             .generate()?;
-        let cert : Vec<Packet> = cert.into();
+        let cert = cert.into_packets().collect::<Vec<_>>();
 
         // A userid packet.
         let userid : Packet = cert.clone()
@@ -1257,7 +1295,7 @@ mod test {
             .into();
 
         // A literal packet.  (This is a valid OpenPGP Message.)
-        let mut lit = Literal::new(DataFormat::Text);
+        let mut lit = Literal::new(DataFormat::Unicode);
         lit.set_body(b"test".to_vec());
         let lit = Packet::from(lit);
 
@@ -1419,14 +1457,14 @@ mod test {
         for i in 0..n {
             let (cert, _) =
                 CertBuilder::general_purpose(
-                    None, Some(format!("{}@example.org", i)))
+                    Some(format!("{}@example.org", i)))
                 .generate()?;
 
             cert.as_tsk().serialize(&mut data)?;
             certs_orig.push(cert);
 
             if literal {
-                let mut lit = Literal::new(DataFormat::Text);
+                let mut lit = Literal::new(DataFormat::Unicode);
                 lit.set_body(b"data".to_vec());
 
                 Packet::from(lit).serialize(&mut data)?;
@@ -1527,14 +1565,14 @@ mod test {
 
         let (cert_1, _) =
             CertBuilder::general_purpose(
-                None, Some("a@example.org"))
+                Some("a@example.org"))
             .generate()?;
         let cert_1_packets: Vec<Packet>
-            = cert_1.into_packets2().collect();
+            = cert_1.into_packets().collect();
 
         let (cert_2, _) =
             CertBuilder::general_purpose(
-                None, Some("b@example.org"))
+                Some("b@example.org"))
             .generate()?;
 
         for n in 1..cert_1_packets.len() {
@@ -1585,7 +1623,7 @@ mod test {
         assert_eq!(
             cert.userids()
                 .map(|u| {
-                    String::from_utf8_lossy(u.value()).into_owned()
+                    u.to_string()
                 })
                 .collect::<Vec<_>>(),
             vec![ "Testy McTestface <testy@example.org>" ]);
@@ -1602,7 +1640,7 @@ mod test {
 
         assert_eq!(
             raw.keys().map(|k| k.fingerprint()).collect::<Vec<_>>(),
-            cert.keys().map(|k| k.fingerprint()).collect::<Vec<_>>());
+            cert.keys().map(|k| k.key().fingerprint()).collect::<Vec<_>>());
 
         assert_eq!(
             raw.userids().collect::<Vec<_>>(),
@@ -1654,6 +1692,43 @@ mod test {
         assert!(
             matches!(raw.map_err(|e| e.downcast::<crate::Error>()),
                      Err(Ok(crate::Error::MalformedCert(_)))));
+    }
+
+    #[test]
+    fn issue_1244() {
+        // Regression test for malformed prefix-plus-junk input that used to
+        // panic while iterating RawCertParser after successful initialization.
+        let input = &[
+            0xc6, 0x02, 0x2b, 0x6d, 0x71, 0x8d, 0xa7, 0x01,
+            0xfd, 0xfc, 0x01, 0x5c, 0x89, 0x10, 0x0e, 0x53,
+            0xb4, 0x7a, 0xdc, 0xa3, 0x5a, 0xa7, 0xbb, 0x3b,
+            0xed, 0x89, 0x94, 0x24, 0x81, 0xcd, 0x73, 0xa8,
+            0xab,
+        ];
+
+        eprintln!("Testing malformed certificate");
+        let mut parser = RawCertParser::from_bytes(input)
+            .expect("parser initializes on this malformed input");
+
+        // We expect: an unsupported certificate error, junk, nothing.
+        parser.next().expect("result").expect_err("Unsupported certificate");
+        parser.next().expect("result").expect_err("Malformed packet");
+        assert!(parser.next().is_none());
+
+        eprintln!("Testing malformed certificate followed by valid certificate");
+        let testy = crate::tests::key("testy.pgp");
+        let mut input = input.to_vec();
+        input.extend(testy);
+
+        let mut parser = RawCertParser::from_bytes(&input)
+            .expect("parser initializes on this malformed input");
+
+        // We expect: an unsupported certificate error, junk, a valid
+        // certificate, nothing.
+        parser.next().expect("result").expect_err("Unsupported certificate");
+        parser.next().expect("result").expect_err("Malformed packet");
+        parser.next().expect("result").expect("certificate");
+        assert!(parser.next().is_none());
     }
 
     #[test]

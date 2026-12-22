@@ -1,57 +1,19 @@
-use crate::crypto::symmetric::Mode;
+use std::borrow::Cow;
 
 use crate::{Error, Result};
-use crate::types::SymmetricAlgorithm;
 
-struct Ecb(botan::BlockCipher, usize);
+use crate::crypto::{
+    SymmetricAlgorithm,
+    self,
+    mem::Protected,
+    symmetric::{BlockCipherMode, Context},
+};
 
-impl Mode for Ecb {
-    fn block_size(&self) -> usize {
-        self.1
-    }
-
-    fn encrypt(&mut self, dst: &mut [u8], src: &[u8]) -> Result<()> {
-        debug_assert_eq!(dst.len(), src.len());
-        let l = dst.len().min(src.len());
-        dst[..l].copy_from_slice(&src[..l]);
-        self.0.encrypt_in_place(dst)?;
-        Ok(())
-    }
-
-    fn decrypt(&mut self, dst: &mut [u8], src: &[u8]) -> Result<()> {
-        debug_assert_eq!(dst.len(), src.len());
-        let l = dst.len().min(src.len());
-        dst[..l].copy_from_slice(&src[..l]);
-        self.0.decrypt_in_place(dst)?;
-        Ok(())
-    }
-}
-
-struct Cfb(botan::Cipher, usize);
-
-impl Mode for Cfb {
-    fn block_size(&self) -> usize {
-        self.1
-    }
-
-    fn encrypt(&mut self, dst: &mut [u8], src: &[u8]) -> Result<()> {
-        debug_assert_eq!(dst.len(), src.len());
-        self.0.finish_into(src, dst)?;
-        Ok(())
-    }
-
-    fn decrypt(&mut self, dst: &mut [u8], src: &[u8]) -> Result<()> {
-        debug_assert_eq!(dst.len(), src.len());
-        self.0.finish_into(src, dst)?;
-        Ok(())
-    }
-}
-
-impl SymmetricAlgorithm {
-    /// Returns whether this algorithm is supported by the crypto backend.
-    pub(crate) fn is_supported_by_backend(&self) -> bool {
+impl crypto::backend::interface::Symmetric for super::Backend {
+    fn supports_algo(algo: SymmetricAlgorithm) -> bool {
         use self::SymmetricAlgorithm::*;
-        match &self {
+        #[allow(deprecated)]
+        match algo {
             TripleDES | IDEA | CAST5 | Blowfish |
             AES128 | AES192 | AES256 | Twofish |
             Camellia128 | Camellia192 | Camellia256
@@ -61,9 +23,114 @@ impl SymmetricAlgorithm {
         }
     }
 
+    fn encryptor_impl(algo: SymmetricAlgorithm, mode: BlockCipherMode,
+		      key: &Protected, iv: Cow<'_, [u8]>)
+                      -> Result<Box<dyn Context>>
+    {
+        match mode {
+            BlockCipherMode::CFB => {
+                let mut cipher = botan::Cipher::new(
+                    &format!("{}/CFB", algo.botan_name()?),
+                    botan::CipherDirection::Encrypt)?;
+
+                cipher.set_key(key)?;
+                cipher.start(&iv)?;
+
+                Ok(Box::new(cipher))
+            },
+
+            BlockCipherMode::CBC => {
+                let mut cipher = botan::Cipher::new(
+                    &format!("{}/CBC/NoPadding", algo.botan_name()?),
+                    botan::CipherDirection::Encrypt)?;
+
+                cipher.set_key(key)?;
+                cipher.start(&iv)?;
+
+                Ok(Box::new(cipher))
+            },
+
+            BlockCipherMode::ECB => {
+                let mut cipher =
+                    botan::BlockCipher::new(algo.botan_name()?)?;
+
+                cipher.set_key(key)?;
+
+                Ok(Box::new(cipher))
+            },
+        }
+    }
+
+    fn decryptor_impl(algo: SymmetricAlgorithm, mode: BlockCipherMode,
+		      key: &Protected, iv: Cow<'_, [u8]>)
+                      -> Result<Box<dyn Context>>
+    {
+        match mode {
+            BlockCipherMode::CFB => {
+                let mut cipher = botan::Cipher::new(
+                    &format!("{}/CFB", algo.botan_name()?),
+                    botan::CipherDirection::Decrypt)?;
+
+                cipher.set_key(key)?;
+                cipher.start(&iv)?;
+
+                Ok(Box::new(cipher))
+            },
+
+            BlockCipherMode::CBC => {
+                let mut cipher = botan::Cipher::new(
+                    &format!("{}/CBC/NoPadding", algo.botan_name()?),
+                    botan::CipherDirection::Decrypt)?;
+
+                cipher.set_key(key)?;
+                cipher.start(&iv)?;
+
+                Ok(Box::new(cipher))
+            },
+
+            BlockCipherMode::ECB =>
+                Self::encryptor_impl(algo, mode, key, iv),
+        }
+    }
+}
+
+impl Context for botan::BlockCipher {
+    fn encrypt(&mut self, dst: &mut [u8], src: &[u8]) -> Result<()> {
+        debug_assert_eq!(dst.len(), src.len());
+        let l = dst.len().min(src.len());
+        dst[..l].copy_from_slice(&src[..l]);
+        self.encrypt_in_place(dst)?;
+        Ok(())
+    }
+
+    fn decrypt(&mut self, dst: &mut [u8], src: &[u8]) -> Result<()> {
+        debug_assert_eq!(dst.len(), src.len());
+        let l = dst.len().min(src.len());
+        dst[..l].copy_from_slice(&src[..l]);
+        self.decrypt_in_place(dst)?;
+        Ok(())
+    }
+}
+
+impl Context for botan::Cipher {
+    fn encrypt(&mut self, dst: &mut [u8], src: &[u8]) -> Result<()> {
+        debug_assert_eq!(dst.len(), src.len());
+        self.finish_into(src, dst)?;
+        Ok(())
+    }
+
+    fn decrypt(&mut self, dst: &mut [u8], src: &[u8]) -> Result<()> {
+        debug_assert_eq!(dst.len(), src.len());
+        self.finish_into(src, dst)?;
+        Ok(())
+    }
+}
+
+impl SymmetricAlgorithm {
     /// Returns the name of the algorithm for use with Botan's
     /// constructor.
     pub(crate) fn botan_name(self) -> Result<&'static str> {
+        #[allow(deprecated)]
         match self {
             SymmetricAlgorithm::IDEA => Ok("IDEA"),
             SymmetricAlgorithm::TripleDES => Ok("3DES"),
@@ -81,43 +148,5 @@ impl SymmetricAlgorithm {
             SymmetricAlgorithm::Private(_) =>
                 Err(Error::UnsupportedSymmetricAlgorithm(self).into()),
         }
-    }
-
-    /// Creates a context for encrypting in CFB mode.
-    pub(crate) fn make_encrypt_cfb(self, key: &[u8], iv: Vec<u8>) -> Result<Box<dyn Mode>> {
-        let mut cipher = botan::Cipher::new(
-            &format!("{}/CFB", self.botan_name()?),
-            botan::CipherDirection::Encrypt)?;
-
-        cipher.set_key(key)?;
-        cipher.start(&iv)?;
-
-        Ok(Box::new(Cfb(cipher, self.block_size()?)))
-    }
-
-    /// Creates a context for decrypting in CFB mode.
-    pub(crate) fn make_decrypt_cfb(self, key: &[u8], iv: Vec<u8>) -> Result<Box<dyn Mode>> {
-        let mut cipher = botan::Cipher::new(
-            &format!("{}/CFB", self.botan_name()?),
-            botan::CipherDirection::Decrypt)?;
-
-        cipher.set_key(key)?;
-        cipher.start(&iv)?;
-
-        Ok(Box::new(Cfb(cipher, self.block_size()?)))
-    }
-
-    /// Creates a context for encrypting in ECB mode.
-    pub(crate) fn make_encrypt_ecb(self, key: &[u8]) -> Result<Box<dyn Mode>> {
-        let mut cipher = botan::BlockCipher::new(self.botan_name()?)?;
-
-        cipher.set_key(key)?;
-
-        Ok(Box::new(Ecb(cipher, self.block_size()?)))
-    }
-
-    /// Creates a context for decrypting in ECB mode.
-    pub(crate) fn make_decrypt_ecb(self, key: &[u8]) -> Result<Box<dyn Mode>> {
-        self.make_encrypt_ecb(key)
     }
 }

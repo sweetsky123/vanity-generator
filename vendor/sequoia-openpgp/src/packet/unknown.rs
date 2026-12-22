@@ -170,7 +170,7 @@ impl Unknown {
     }
 }
 
-impl_body_forwards!(Unknown);
+impl_unprocessed_body_forwards!(Unknown);
 
 impl From<Unknown> for Packet {
     fn from(s: Unknown) -> Self {
@@ -185,7 +185,6 @@ impl std::convert::TryFrom<Packet> for Unknown {
     /// if the given packet is a container packet (i.e. a compressed
     /// data packet or an encrypted data packet of any kind).
     fn try_from(p: Packet) -> std::result::Result<Self, Self::Error> {
-        use std::ops::Deref;
         use packet::{Any, Body, Common, Container};
         use crate::serialize::MarshalInto;
 
@@ -204,8 +203,7 @@ impl std::convert::TryFrom<Packet> for Unknown {
             // cannot recreate that from processed or structured
             // bodies.
             Packet::CompressedData(_)
-                | Packet::SEIP(_)
-                | Packet::AED(_) =>
+                | Packet::SEIP(_) =>
                 return Err(Self::Error::InvalidOperation(
                     format!("Cannot convert {} to unknown packets", tag))),
 
@@ -213,7 +211,7 @@ impl std::convert::TryFrom<Packet> for Unknown {
         }
 
         // Now we copy the common bits that we'll need.
-        let common = p.deref().clone();
+        let common = p.common().clone();
 
         fn convert<V>(tag: Tag, common: Common, body: V)
                       -> Result<Unknown, crate::Error>
@@ -256,6 +254,7 @@ impl std::convert::TryFrom<Packet> for Unknown {
             Packet::SKESK(v) => convert(tag, common, v),
             #[allow(deprecated)]
             Packet::MDC(v) => convert(tag, common, v),
+            Packet::Padding(v) => convert(tag, common, v), // XXX: can we do better like for the Literal?
 
             // Here we can avoid copying the body.
             Packet::Literal(mut v) => {
@@ -283,8 +282,7 @@ impl std::convert::TryFrom<Packet> for Unknown {
             // cannot recreate that from processed or structured
             // bodies.
             Packet::CompressedData(_)
-                | Packet::SEIP(_)
-                | Packet::AED(_) => unreachable!("handled above"),
+                | Packet::SEIP(_) => unreachable!("handled above"),
         }
     }
 }

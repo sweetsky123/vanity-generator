@@ -1,102 +1,95 @@
-// Bitcoin secp256k1 bindings
-// Written in 2014 by
-//   Dawid Ciężarkiewicz
-//   Andrew Poelstra
-//
-// To the extent possible under law, the author(s) have dedicated all
-// copyright and related and neighboring rights to this software to
-// the public domain worldwide. This software is distributed without
-// any warranty.
-//
-// You should have received a copy of the CC0 Public Domain Dedication
-// along with this software.
-// If not, see <http://creativecommons.org/publicdomain/zero/1.0/>.
-//
+// SPDX-License-Identifier: CC0-1.0
 
 //! Rust bindings for Pieter Wuille's secp256k1 library, which is used for
-//! fast and accurate manipulation of ECDSA signatures on the secp256k1
+//! fast and accurate manipulation of ECDSA and Schnorr signatures on the secp256k1
 //! curve. Such signatures are used extensively by the Bitcoin network
 //! and its derivatives.
 //!
 //! To minimize dependencies, some functions are feature-gated. To generate
-//! random keys or to re-randomize a context object, compile with the
-//! `rand-std` feature. If you are willing to use the `rand-std` feature, we
+//! random keys or to re-randomize the internal context, compile with the
+//! `rand` and `std` features. If you are willing to use these features, we
 //! have enabled an additional defense-in-depth sidechannel protection for
 //! our context objects, which re-blinds certain operations on secret key
 //! data. To de/serialize objects with serde, compile with "serde".
 //! **Important**: `serde` encoding is **not** the same as consensus
 //! encoding!
 //!
-//! Where possible, the bindings use the Rust type system to ensure that
-//! API usage errors are impossible. For example, the library uses context
-//! objects that contain precomputation tables which are created on object
-//! construction. Since this is a slow operation (10+ milliseconds, vs ~50
-//! microseconds for typical crypto operations, on a 2.70 Ghz i7-6820HQ)
-//! the tables are optional, giving a performance boost for users who only
-//! care about signing, only care about verification, or only care about
-//! parsing. In the upstream library, if you attempt to sign a message using
-//! a context that does not support this, it will trigger an assertion
-//! failure and terminate the program. In `rust-secp256k1`, this is caught
-//! at compile-time; in fact, it is impossible to compile code that will
-//! trigger any assertion failures in the upstream library.
+//! The library handles the underlying `libsecp256k1` context object for
+//! you, with signing, verification and key generation as plain functions
+//! (or methods on the key and signature types). These use a
+//! lazily-initialized global context internally. That context holds
+//! precomputation tables which are built at most once per program run, since
+//! building them is a slow operation (10+ milliseconds, vs ~50 microseconds
+//! for typical crypto operations, on a 2.70 Ghz i7-6820HQ).
 //!
 //! ```rust
-//! # #[cfg(all(feature = "rand-std", feature = "bitcoin-hashes-std"))] {
-//! use secp256k1::rand::rngs::OsRng;
-//! use secp256k1::{Secp256k1, Message};
-//! use secp256k1::hashes::sha256;
+//! # #[cfg(all(feature = "rand", feature = "std"))] {
+//! use secp256k1::rand;
+//! use secp256k1::{ecdsa, Message};
 //!
-//! let secp = Secp256k1::new();
-//! let (secret_key, public_key) = secp.generate_keypair(&mut OsRng);
-//! let message = Message::from_hashed_data::<sha256::Hash>("Hello World!".as_bytes());
+//! // Our message to sign. We explicitly obtain a hash and convert it to a
+//! // `Message`. In a real application, we would produce a signature hash
+//! // type, e.g. `bitcoin::LegacySigHash`, which is convertible to `Message`
+//! // and can be passed directly to `sign_ecdsa`.
+//! const HELLO_WORLD_SHA2: [u8; 32] = [
+//!     0x31, 0x5f, 0x5b, 0xdb, 0x76, 0xd0, 0x78, 0xc4, 0x3b, 0x8a, 0xc0, 0x06, 0x4e, 0x4a, 0x01, 0x64,
+//!     0x61, 0x2b, 0x1f, 0xce, 0x77, 0xc8, 0x69, 0x34, 0x5b, 0xfc, 0x94, 0xc7, 0x58, 0x94, 0xed, 0xd3,
+//! ];
 //!
-//! let sig = secp.sign_ecdsa(&message, &secret_key);
-//! assert!(secp.verify_ecdsa(&message, &sig, &public_key).is_ok());
+//! let (secret_key, public_key) = secp256k1::generate_keypair(&mut rand::rng());
+//! let message = Message::from_digest(HELLO_WORLD_SHA2);
+//!
+//! let sig = ecdsa::sign(message, &secret_key);
+//! assert!(ecdsa::verify(&sig, message, &public_key).is_ok());
 //! # }
 //! ```
 //!
-//! If the "global-context" feature is enabled you have access to an alternate API.
+//! The same operations are also available as methods on the key and signature
+//! types.
 //!
 //! ```rust
-//! # #[cfg(all(feature = "global-context", feature = "bitcoin-hashes-std", feature = "rand-std"))] {
-//! use secp256k1::{generate_keypair, Message};
-//! use secp256k1::hashes::sha256;
+//! # #[cfg(all(feature = "rand", feature = "std"))] {
+//! use secp256k1::{rand, Message};
 //!
-//! let (secret_key, public_key) = generate_keypair(&mut rand::thread_rng());
-//! let message = Message::from_hashed_data::<sha256::Hash>("Hello World!".as_bytes());
+//! // See previous example regarding this constant.
+//! const HELLO_WORLD_SHA2: [u8; 32] = [
+//!     0x31, 0x5f, 0x5b, 0xdb, 0x76, 0xd0, 0x78, 0xc4, 0x3b, 0x8a, 0xc0, 0x06, 0x4e, 0x4a, 0x01, 0x64,
+//!     0x61, 0x2b, 0x1f, 0xce, 0x77, 0xc8, 0x69, 0x34, 0x5b, 0xfc, 0x94, 0xc7, 0x58, 0x94, 0xed, 0xd3,
+//! ];
+//!
+//! let (secret_key, public_key) = secp256k1::generate_keypair(&mut rand::rng());
+//! let message = Message::from_digest(HELLO_WORLD_SHA2);
 //!
 //! let sig = secret_key.sign_ecdsa(message);
-//! assert!(sig.verify(&message, &public_key).is_ok());
+//! assert!(sig.verify(message, &public_key).is_ok());
 //! # }
 //! ```
 //!
-//! The above code requires `rust-secp256k1` to be compiled with the `rand-std` and `bitcoin-hashes-std`
-//! feature enabled, to get access to [`generate_keypair`](struct.Secp256k1.html#method.generate_keypair)
+//! The above code requires `rust-secp256k1` to be compiled with the `rand` and `std` features
+//! enabled, to get access to [`generate_keypair`].
 //! Alternately, keys and messages can be parsed from slices, like
 //!
 //! ```rust
 //! # #[cfg(feature = "alloc")] {
-//! use secp256k1::{Secp256k1, Message, SecretKey, PublicKey};
+//! use secp256k1::{ecdsa, Message, SecretKey, PublicKey};
+//! # fn compute_hash(_: &[u8]) -> [u8; 32] { [0xab; 32] }
 //!
-//! let secp = Secp256k1::new();
-//! let secret_key = SecretKey::from_slice(&[0xcd; 32]).expect("32 bytes, within curve order");
-//! let public_key = PublicKey::from_secret_key(&secp, &secret_key);
-//! // This is unsafe unless the supplied byte slice is the output of a cryptographic hash function.
-//! // See the above example for how to use this library together with `bitcoin-hashes-std`.
-//! let message = Message::from_slice(&[0xab; 32]).expect("32 bytes");
+//! let secret_key = SecretKey::from_secret_bytes([0xcd; 32]).expect("32 bytes, within curve order");
+//! let public_key = PublicKey::from_secret_key(&secret_key);
+//! // If the supplied byte slice was *not* the output of a cryptographic hash function this would
+//! // be cryptographically broken. It has been trivially used in the past to execute attacks.
+//! let message = Message::from_digest(compute_hash(b"CSW is not Satoshi"));
 //!
-//! let sig = secp.sign_ecdsa(&message, &secret_key);
-//! assert!(secp.verify_ecdsa(&message, &sig, &public_key).is_ok());
+//! let sig = ecdsa::sign(message, &secret_key);
+//! assert!(ecdsa::verify(&sig, message, &public_key).is_ok());
 //! # }
 //! ```
 //!
-//! Users who only want to verify signatures can use a cheaper context, like so:
+//! Users who only want to verify signatures can do so:
 //!
 //! ```rust
 //! # #[cfg(feature = "alloc")] {
-//! use secp256k1::{Secp256k1, Message, ecdsa, PublicKey};
-//!
-//! let secp = Secp256k1::verification_only();
+//! use secp256k1::{ecdsa, Message, PublicKey};
 //!
 //! let public_key = PublicKey::from_slice(&[
 //!     0x02,
@@ -106,12 +99,12 @@
 //!     0x3a, 0x17, 0x10, 0xc9, 0x62, 0x67, 0x90, 0x63,
 //! ]).expect("public keys must be 33 or 65 bytes, serialized according to SEC 2");
 //!
-//! let message = Message::from_slice(&[
+//! let message = Message::from_digest([
 //!     0xaa, 0xdf, 0x7d, 0xe7, 0x82, 0x03, 0x4f, 0xbe,
 //!     0x3d, 0x3d, 0xb2, 0xcb, 0x13, 0xc0, 0xcd, 0x91,
 //!     0xbf, 0x41, 0xcb, 0x08, 0xfa, 0xc7, 0xbd, 0x61,
 //!     0xd5, 0x44, 0x53, 0xcf, 0x6e, 0x82, 0xb4, 0x50,
-//! ]).expect("messages must be 32 bytes and are expected to be hashes");
+//! ]);
 //!
 //! let sig = ecdsa::Signature::from_compact(&[
 //!     0xdc, 0x4d, 0xc2, 0x64, 0xa9, 0xfe, 0xf1, 0x7a,
@@ -124,13 +117,10 @@
 //!     0xc9, 0x42, 0x8f, 0xca, 0x69, 0xc1, 0x32, 0xa2,
 //! ]).expect("compact signatures are 64 bytes; DER signatures are 68-72 bytes");
 //!
-//! # #[cfg(not(fuzzing))]
-//! assert!(secp.verify_ecdsa(&message, &sig, &public_key).is_ok());
+//! # #[cfg(not(secp256k1_fuzz))]
+//! assert!(ecdsa::verify(&sig, message, &public_key).is_ok());
 //! # }
 //! ```
-//!
-//! Observe that the same code using, say [`signing_only`](struct.Secp256k1.html#method.signing_only)
-//! to generate a context would simply not compile.
 //!
 //! ## Crate features/optional dependencies
 //!
@@ -139,14 +129,11 @@
 //! * `std` - use standard Rust library, enabled by default.
 //! * `alloc` - use the `alloc` standard Rust library to provide heap allocations.
 //! * `rand` - use `rand` library to provide random generator (e.g. to generate keys).
-//! * `rand-std` - use `rand` library with its `std` feature enabled. (Implies `rand`.)
-//! * `bitcoin-hashes` - use the `bitcoin_hashes` library.
-//! * `bitcoin-hashes-std` - use the `bitcoin_hashes` library with its `std` feature enabled (implies `bitcoin-hashes`).
 //! * `recovery` - enable functions that can compute the public key from signature.
 //! * `lowmemory` - optimize the library for low-memory environments.
 //! * `global-context` - enable use of global secp256k1 context (implies `std`).
 //! * `serde` - implements serialization and deserialization for types in this crate using `serde`.
-//!           **Important**: `serde` encoding is **not** the same as consensus encoding!
+//!   **Important**: `serde` encoding is **not** the same as consensus encoding!
 //!
 
 // Coding conventions
@@ -154,7 +141,6 @@
 #![warn(missing_docs, missing_copy_implementations, missing_debug_implementations)]
 #![cfg_attr(all(not(test), not(feature = "std")), no_std)]
 // Experimental features we need.
-#![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(bench, feature(test))]
 
 #[cfg(feature = "alloc")]
@@ -164,126 +150,91 @@ extern crate core;
 #[cfg(bench)]
 extern crate test;
 
+#[cfg(feature = "rand")]
+pub extern crate rand;
+#[cfg(feature = "serde")]
+pub extern crate serde;
+
 #[macro_use]
 mod macros;
 #[macro_use]
 mod secret;
 mod context;
 mod key;
+#[cfg(feature = "serde")]
+mod serde_util;
 
 pub mod constants;
 pub mod ecdh;
 pub mod ecdsa;
+pub mod ellswift;
+pub mod musig;
 pub mod scalar;
 pub mod schnorr;
-#[cfg(feature = "serde")]
-mod serde_util;
 
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::{fmt, mem, str};
 
-#[cfg(feature = "bitcoin_hashes")]
-#[cfg_attr(docsrs, doc(cfg(feature = "bitcoin-hashes")))]
-pub use bitcoin_hashes as hashes;
-#[cfg(feature = "global-context")]
-#[cfg_attr(docsrs, doc(cfg(feature = "global-context")))]
-pub use context::global::SECP256K1;
-#[cfg(feature = "rand")]
-#[cfg_attr(docsrs, doc(cfg(feature = "rand")))]
-pub use rand;
-pub use secp256k1_sys as ffi;
-#[cfg(feature = "serde")]
-#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
-pub use serde;
-
-pub use crate::context::*;
 use crate::ffi::types::AlignedType;
 use crate::ffi::CPtr;
-#[cfg(feature = "bitcoin_hashes")]
-use crate::hashes::Hash;
-pub use crate::key::{PublicKey, SecretKey, *};
-pub use crate::scalar::Scalar;
 
-/// Trait describing something that promises to be a 32-byte random number; in particular,
-/// it has negligible probability of being zero or overflowing the group order. Such objects
-/// may be converted to `Message`s without any error paths.
-pub trait ThirtyTwoByteHash {
-    /// Converts the object into a 32-byte array
-    fn into_32(self) -> [u8; 32];
-}
+#[rustfmt::skip]                // Keep public re-exports separate.
+pub use secp256k1_sys as ffi;
 
-#[cfg(feature = "bitcoin_hashes")]
-#[cfg_attr(docsrs, doc(cfg(feature = "bitcoin-hashes")))]
-impl ThirtyTwoByteHash for hashes::sha256::Hash {
-    fn into_32(self) -> [u8; 32] { self.to_byte_array() }
-}
-
-#[cfg(feature = "bitcoin_hashes")]
-#[cfg_attr(docsrs, doc(cfg(feature = "bitcoin-hashes")))]
-impl ThirtyTwoByteHash for hashes::sha256d::Hash {
-    fn into_32(self) -> [u8; 32] { self.to_byte_array() }
-}
-
-#[cfg(feature = "bitcoin_hashes")]
-#[cfg_attr(docsrs, doc(cfg(feature = "bitcoin-hashes")))]
-impl<T: hashes::sha256t::Tag> ThirtyTwoByteHash for hashes::sha256t::Hash<T> {
-    fn into_32(self) -> [u8; 32] { self.to_byte_array() }
-}
+#[cfg(all(feature = "global-context", feature = "std"))]
+pub use crate::context::global::{self, SECP256K1};
+#[cfg(feature = "alloc")]
+pub use crate::context::{All, SignOnly, VerifyOnly};
+#[doc(inline)]
+pub use crate::{
+    context::{
+        rerandomize_global_context, with_global_context, with_raw_global_context, AllPreallocated,
+        Context, PreallocatedContext, SignOnlyPreallocated, Signing, Verification,
+        VerifyOnlyPreallocated,
+    },
+    key::{
+        sort_pubkeys, InvalidParityValue, Keypair, Parity, PublicKey, SecretKey, XOnlyPublicKey,
+    },
+    scalar::Scalar,
+};
 
 /// A (hashed) message input to an ECDSA signature.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Message([u8; constants::MESSAGE_SIZE]);
 impl_array_newtype!(Message, u8, constants::MESSAGE_SIZE);
 impl_pretty_debug!(Message);
 
 impl Message {
-    /// **If you just want to sign an arbitrary message use `Message::from_hashed_data` instead.**
+    /// Creates a [`Message`] from a `digest`.
     ///
-    /// Converts a `MESSAGE_SIZE`-byte slice to a message object. **WARNING:** the slice has to be a
-    /// cryptographically secure hash of the actual message that's going to be signed. Otherwise
-    /// the result of signing isn't a
-    /// [secure signature](https://twitter.com/pwuille/status/1063582706288586752).
+    /// The `digest` array has to be a cryptographically secure hash of the actual message that's
+    /// going to be signed. Otherwise the result of signing isn't a [secure signature].
+    ///
+    /// [secure signature]: https://twitter.com/pwuille/status/1063582706288586752
     #[inline]
-    pub fn from_slice(data: &[u8]) -> Result<Message, Error> {
-        match data.len() {
-            constants::MESSAGE_SIZE => {
-                let mut ret = [0u8; constants::MESSAGE_SIZE];
-                ret[..].copy_from_slice(data);
-                Ok(Message(ret))
-            }
-            _ => Err(Error::InvalidMessage),
-        }
-    }
+    pub fn from_digest(digest: [u8; 32]) -> Message { Message(digest) }
 
-    /// Constructs a [`Message`] by hashing `data` with hash algorithm `H`.
+    /// Creates a [`Message`] from a 32 byte slice `digest`.
     ///
-    /// Requires the feature `bitcoin-hashes` to be enabled.
+    /// The slice has to be 32 bytes long and be a cryptographically secure hash of the actual
+    /// message that's going to be signed. Otherwise the result of signing isn't a [secure
+    /// signature].
     ///
-    /// # Examples
+    /// This method is deprecated. It's best to use [`Message::from_digest`] directly with an
+    /// array. If your hash engine doesn't return an array for some reason use `.try_into()` on its
+    /// output.
     ///
-    /// ```
-    /// # #[cfg(feature = "bitcoin_hashes")] {
-    /// use secp256k1::hashes::{sha256, Hash};
-    /// use secp256k1::Message;
+    /// # Errors
     ///
-    /// let m1 = Message::from_hashed_data::<sha256::Hash>("Hello world!".as_bytes());
-    /// // is equivalent to
-    /// let m2 = Message::from(sha256::Hash::hash("Hello world!".as_bytes()));
+    /// If `digest` is not exactly 32 bytes long.
     ///
-    /// assert_eq!(m1, m2);
-    /// # }
-    /// ```
-    #[cfg(feature = "bitcoin_hashes")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "bitcoin-hashes")))]
-    pub fn from_hashed_data<H: ThirtyTwoByteHash + hashes::Hash>(data: &[u8]) -> Self {
-        <H as hashes::Hash>::hash(data).into()
+    /// [secure signature]: https://twitter.com/pwuille/status/1063582706288586752
+    #[inline]
+    #[deprecated(since = "0.31.0", note = "use from_digest instead")]
+    pub fn from_digest_slice(digest: &[u8]) -> Result<Message, Error> {
+        Ok(Message::from_digest(digest.try_into().map_err(|_| Error::InvalidMessage)?))
     }
-}
-
-impl<T: ThirtyTwoByteHash> From<T> for Message {
-    /// Converts a 32-byte hash directly to a message without error paths.
-    fn from(t: T) -> Message { Message(t.into_32()) }
 }
 
 impl fmt::LowerHex for Message {
@@ -324,6 +275,8 @@ pub enum Error {
     InvalidPublicKeySum,
     /// The only valid parity values are 0 or 1.
     InvalidParityValue(key::InvalidParityValue),
+    /// Bad EllSwift value
+    InvalidEllSwift,
 }
 
 impl fmt::Display for Error {
@@ -344,12 +297,12 @@ impl fmt::Display for Error {
                 "the sum of public keys was invalid or the input vector lengths was less than 1",
             ),
             InvalidParityValue(e) => write_err!(f, "couldn't create parity"; e),
+            InvalidEllSwift => f.write_str("malformed EllSwift value"),
         }
     }
 }
 
 #[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -364,6 +317,7 @@ impl std::error::Error for Error {
             Error::NotEnoughMemory => None,
             Error::InvalidPublicKeySum => None,
             Error::InvalidParityValue(error) => Some(error),
+            Error::InvalidEllSwift => None,
         }
     }
 }
@@ -422,7 +376,6 @@ impl<C: Context> Secp256k1<C> {
     /// Requires compilation with "rand" feature. See comment by Gregory Maxwell in
     /// [libsecp256k1](https://github.com/bitcoin-core/secp256k1/commit/d2275795ff22a6f4738869f5528fbbb61738aa48).
     #[cfg(feature = "rand")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "rand")))]
     pub fn randomize<R: rand::Rng + ?Sized>(&mut self, rng: &mut R) {
         let mut seed = [0u8; 32];
         rng.fill_bytes(&mut seed);
@@ -453,23 +406,38 @@ impl<C: Signing> Secp256k1<C> {
     /// [`PublicKey::from_secret_key`].
     #[inline]
     #[cfg(feature = "rand")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "rand")))]
+    #[deprecated(since = "0.33.0", note = "use secp256k1::generate_keypair instead")]
     pub fn generate_keypair<R: rand::Rng + ?Sized>(
         &self,
         rng: &mut R,
     ) -> (key::SecretKey, key::PublicKey) {
-        let sk = key::SecretKey::new(rng);
-        let pk = key::PublicKey::from_secret_key(self, &sk);
-        (sk, pk)
+        generate_keypair(rng)
     }
 }
 
-/// Generates a random keypair using the global [`SECP256K1`] context.
+/// Generates a random keypair. Convenience function for [`SecretKey::new`] and
+/// [`PublicKey::from_secret_key`].
 #[inline]
-#[cfg(all(feature = "global-context", feature = "rand"))]
-#[cfg_attr(docsrs, doc(cfg(all(feature = "global-context", feature = "rand"))))]
+#[cfg(feature = "rand")]
 pub fn generate_keypair<R: rand::Rng + ?Sized>(rng: &mut R) -> (key::SecretKey, key::PublicKey) {
-    SECP256K1.generate_keypair(rng)
+    let sk = key::SecretKey::new(rng);
+    let pk = key::PublicKey::from_secret_key(&sk);
+    (sk, pk)
+}
+
+/// Constructor for unit testing. (Calls `generate_keypair` if all
+/// the relevant features are on to get coverage of that functoin.)
+#[cfg(test)]
+#[cfg(all(feature = "rand", feature = "std"))]
+fn test_random_keypair() -> (key::SecretKey, key::PublicKey) { generate_keypair(&mut rand::rng()) }
+
+/// Constructor for unit testing.
+#[cfg(test)]
+#[cfg(not(all(feature = "rand", feature = "std")))]
+fn test_random_keypair() -> (key::SecretKey, key::PublicKey) {
+    let sk = SecretKey::test_random();
+    let pk = key::PublicKey::from_secret_key(&sk);
+    (sk, pk)
 }
 
 /// Utility function used to parse hex into a target u8 buffer. Returns
@@ -518,7 +486,7 @@ fn to_hex<'a>(src: &[u8], target: &'a mut [u8]) -> Result<&'a str, ()> {
     }
     let result = &target[..hex_len];
     debug_assert!(str::from_utf8(result).is_ok());
-    return unsafe { Ok(str::from_utf8_unchecked(result)) };
+    unsafe { Ok(str::from_utf8_unchecked(result)) }
 }
 
 #[cfg(feature = "rand")]
@@ -528,92 +496,100 @@ pub(crate) fn random_32_bytes<R: rand::Rng + ?Sized>(rng: &mut R) -> [u8; 32] {
     ret
 }
 
+/// Generate "random" 32 bytes for unit testing purposes.
+#[cfg(test)]
+fn test_random_32_bytes() -> [u8; 32] {
+    // AtomicU64 not available on all platforms we support
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    const PRIME_1: u32 = 1021283;
+    const PRIME_2: u32 = 3348599;
+    static RNG: AtomicU32 = AtomicU32::new(0);
+
+    let mut ret = [0; 32];
+    for i in 0..8 {
+        #[allow(deprecated)]
+        let prev = RNG
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |rng| {
+                Some(rng.wrapping_mul(PRIME_1).wrapping_add(PRIME_2))
+            })
+            .unwrap();
+        let rng = prev.wrapping_mul(PRIME_1).wrapping_add(PRIME_2);
+        ret[i * 4..(i + 1) * 4].copy_from_slice(&rng.to_be_bytes());
+    }
+    ret
+}
+
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
 
+    use hex_lit::hex;
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test as test;
 
-    #[allow(unused_imports)] // When building with no default features.
     use super::*;
-    use crate::{constants, ecdsa, from_hex, Error, Message};
-    #[cfg(feature = "alloc")]
-    use crate::{ffi, PublicKey, Secp256k1, SecretKey};
-
-    macro_rules! hex {
-        ($hex:expr) => {{
-            let mut result = vec![0; $hex.len() / 2];
-            from_hex($hex, &mut result).expect("valid hex string");
-            result
-        }};
-    }
 
     #[test]
-    #[cfg(feature = "rand-std")]
-    fn test_manual_create_destroy() {
-        use std::marker::PhantomData;
-
-        let ctx_full = unsafe { ffi::secp256k1_context_create(AllPreallocated::FLAGS) };
-        let ctx_sign = unsafe { ffi::secp256k1_context_create(SignOnlyPreallocated::FLAGS) };
-        let ctx_vrfy = unsafe { ffi::secp256k1_context_create(VerifyOnlyPreallocated::FLAGS) };
-
-        let full: Secp256k1<AllPreallocated> = Secp256k1 { ctx: ctx_full, phantom: PhantomData };
-        let sign: Secp256k1<SignOnlyPreallocated> =
-            Secp256k1 { ctx: ctx_sign, phantom: PhantomData };
-        let vrfy: Secp256k1<VerifyOnlyPreallocated> =
-            Secp256k1 { ctx: ctx_vrfy, phantom: PhantomData };
-
-        let (sk, pk) = full.generate_keypair(&mut rand::thread_rng());
-        let msg = Message::from_slice(&[2u8; 32]).unwrap();
-        // Try signing
-        assert_eq!(sign.sign_ecdsa(&msg, &sk), full.sign_ecdsa(&msg, &sk));
-        let sig = full.sign_ecdsa(&msg, &sk);
-
-        // Try verifying
-        assert!(vrfy.verify_ecdsa(&msg, &sig, &pk).is_ok());
-        assert!(full.verify_ecdsa(&msg, &sig, &pk).is_ok());
-
-        drop(full);
-        drop(sign);
-        drop(vrfy);
-
-        unsafe { ffi::secp256k1_context_destroy(ctx_vrfy) };
-        unsafe { ffi::secp256k1_context_destroy(ctx_sign) };
-        unsafe { ffi::secp256k1_context_destroy(ctx_full) };
-    }
-
-    #[test]
-    #[cfg(feature = "rand-std")]
+    #[cfg(feature = "std")]
+    // In rustc 1.72 this Clippy lint was pulled out of clippy and into rustc, and
+    // was made deny-by-default, breaking compilation of this test. Aside from this
+    // breaking change, which there is no point in bugging, the rename was done so
+    // clumsily that you need four separate "allow"s to disable this wrong lint.
+    #[allow(unknown_lints)]
+    #[allow(renamed_and_removed_lints)]
+    #[allow(undropped_manually_drops)]
+    #[allow(clippy::unknown_manually_drops)]
     fn test_raw_ctx() {
-        use std::mem::ManuallyDrop;
+        use std::mem::{forget, ManuallyDrop};
 
         let ctx_full = Secp256k1::new();
         let ctx_sign = Secp256k1::signing_only();
         let ctx_vrfy = Secp256k1::verification_only();
 
-        let mut full = unsafe { Secp256k1::from_raw_all(ctx_full.ctx) };
-        let mut sign = unsafe { Secp256k1::from_raw_signing_only(ctx_sign.ctx) };
+        let full = unsafe { Secp256k1::from_raw_all(ctx_full.ctx) };
+        let sign = unsafe { Secp256k1::from_raw_signing_only(ctx_sign.ctx) };
         let mut vrfy = unsafe { Secp256k1::from_raw_verification_only(ctx_vrfy.ctx) };
 
-        let (sk, pk) = full.generate_keypair(&mut rand::thread_rng());
-        let msg = Message::from_slice(&[2u8; 32]).unwrap();
+        let (sk, pk) = crate::test_random_keypair();
+        let msg = Message::from_digest([2u8; 32]);
         // Try signing
-        assert_eq!(sign.sign_ecdsa(&msg, &sk), full.sign_ecdsa(&msg, &sk));
-        let sig = full.sign_ecdsa(&msg, &sk);
+        assert_eq!(ecdsa::sign(msg, &sk), ecdsa::sign(msg, &sk));
+        let sig = ecdsa::sign(msg, &sk);
 
         // Try verifying
-        assert!(vrfy.verify_ecdsa(&msg, &sig, &pk).is_ok());
-        assert!(full.verify_ecdsa(&msg, &sig, &pk).is_ok());
+        assert!(ecdsa::verify(&sig, msg, &pk).is_ok());
+        assert!(ecdsa::verify(&sig, msg, &pk).is_ok());
+
+        // The following drop will have no effect; in fact, they will trigger a compiler
+        // error because manually dropping a `ManuallyDrop` is almost certainly incorrect.
+        // If you want to drop the inner object you should called `ManuallyDrop::drop`.
+        drop(full);
+        // This will actually drop the context, though it will leave `full` accessible and
+        // in an invalid state. However, this is almost certainly what you want to do.
+        drop(ctx_full);
+        unsafe {
+            // Need to compute the allocation size, and need to do so *before* dropping
+            // anything.
+            let sz = ffi::secp256k1_context_preallocated_clone_size(ctx_sign.ctx.as_ptr());
+            // We can alternately drop the `ManuallyDrop` by unwrapping it and then letting
+            // it be dropped. This is actually a safe function, but it will destruct the
+            // underlying context without deallocating it...
+            ManuallyDrop::into_inner(sign);
+            // ...leaving us holding the bag to deallocate the context's memory without
+            // double-calling `secp256k1_context_destroy`, which cannot be done safely.
+            SignOnly::deallocate(ctx_sign.ctx.as_ptr() as *mut u8, sz);
+            forget(ctx_sign);
+        }
 
         unsafe {
-            ManuallyDrop::drop(&mut full);
-            ManuallyDrop::drop(&mut sign);
+            // Finally, we can call `ManuallyDrop::drop`, which has the same effect, but
+            let sz = ffi::secp256k1_context_preallocated_clone_size(ctx_vrfy.ctx.as_ptr());
+            // leaves the `ManuallyDrop` itself accessible. This is marked unsafe.
             ManuallyDrop::drop(&mut vrfy);
+            VerifyOnly::deallocate(ctx_vrfy.ctx.as_ptr() as *mut u8, sz);
+            forget(ctx_vrfy);
         }
-        drop(ctx_full);
-        drop(ctx_sign);
-        drop(ctx_vrfy);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -627,73 +603,56 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "rand-std")]
+    #[cfg(all(feature = "rand", feature = "std"))]
     fn test_preallocation() {
-        use crate::ffi::types::AlignedType;
-
-        let mut buf_ful = vec![AlignedType::zeroed(); Secp256k1::preallocate_size()];
-        let mut buf_sign = vec![AlignedType::zeroed(); Secp256k1::preallocate_signing_size()];
-        let mut buf_vfy = vec![AlignedType::zeroed(); Secp256k1::preallocate_verification_size()];
-
-        let full = Secp256k1::preallocated_new(&mut buf_ful).unwrap();
-        let sign = Secp256k1::preallocated_signing_only(&mut buf_sign).unwrap();
-        let vrfy = Secp256k1::preallocated_verification_only(&mut buf_vfy).unwrap();
-
-        //        drop(buf_vfy); // The buffer can't get dropped before the context.
-        //        println!("{:?}", buf_ful[5]); // Can't even read the data thanks to the borrow checker.
-
-        let (sk, pk) = full.generate_keypair(&mut rand::thread_rng());
-        let msg = Message::from_slice(&[2u8; 32]).unwrap();
+        let (sk, pk) = crate::generate_keypair(&mut rand::rng());
+        let msg = Message::from_digest([2u8; 32]);
         // Try signing
-        assert_eq!(sign.sign_ecdsa(&msg, &sk), full.sign_ecdsa(&msg, &sk));
-        let sig = full.sign_ecdsa(&msg, &sk);
+        assert_eq!(ecdsa::sign(msg, &sk), ecdsa::sign(msg, &sk));
+        let sig = ecdsa::sign(msg, &sk);
 
         // Try verifying
-        assert!(vrfy.verify_ecdsa(&msg, &sig, &pk).is_ok());
-        assert!(full.verify_ecdsa(&msg, &sig, &pk).is_ok());
+        assert!(ecdsa::verify(&sig, msg, &pk).is_ok());
+        assert!(ecdsa::verify(&sig, msg, &pk).is_ok());
     }
 
     #[test]
-    #[cfg(feature = "rand-std")]
+    #[cfg(all(feature = "rand", feature = "std"))]
     fn capabilities() {
-        let sign = Secp256k1::signing_only();
-        let vrfy = Secp256k1::verification_only();
-        let full = Secp256k1::new();
-
-        let msg = crate::random_32_bytes(&mut rand::thread_rng());
-        let msg = Message::from_slice(&msg).unwrap();
+        let msg = crate::random_32_bytes(&mut rand::rng());
+        let msg = Message::from_digest(msg);
 
         // Try key generation
-        let (sk, pk) = full.generate_keypair(&mut rand::thread_rng());
+        let (sk, pk) = crate::generate_keypair(&mut rand::rng());
 
         // Try signing
-        assert_eq!(sign.sign_ecdsa(&msg, &sk), full.sign_ecdsa(&msg, &sk));
-        let sig = full.sign_ecdsa(&msg, &sk);
+        assert_eq!(ecdsa::sign(msg, &sk), ecdsa::sign(msg, &sk));
+        let sig = ecdsa::sign(msg, &sk);
 
         // Try verifying
-        assert!(vrfy.verify_ecdsa(&msg, &sig, &pk).is_ok());
-        assert!(full.verify_ecdsa(&msg, &sig, &pk).is_ok());
+        assert!(ecdsa::verify(&sig, msg, &pk).is_ok());
+        assert!(ecdsa::verify(&sig, msg, &pk).is_ok());
 
         // Check that we can produce keys from slices with no precomputation
-        let (pk_slice, sk_slice) = (&pk.serialize(), &sk[..]);
+        let pk_slice = &pk.serialize();
         let new_pk = PublicKey::from_slice(pk_slice).unwrap();
-        let new_sk = SecretKey::from_slice(sk_slice).unwrap();
+        let new_sk = SecretKey::from_secret_bytes(sk.to_secret_bytes()).unwrap();
         assert_eq!(sk, new_sk);
         assert_eq!(pk, new_pk);
     }
 
     #[test]
-    #[cfg(feature = "rand-std")]
+    #[cfg(all(feature = "rand", feature = "std"))]
     fn signature_serialize_roundtrip() {
         let mut s = Secp256k1::new();
-        s.randomize(&mut rand::thread_rng());
+        s.randomize(&mut rand::rng());
 
         for _ in 0..100 {
-            let msg = crate::random_32_bytes(&mut rand::thread_rng());
-            let msg = Message::from_slice(&msg).unwrap();
+            let msg = crate::random_32_bytes(&mut rand::rng());
+            let msg = Message::from_digest(msg);
 
-            let (sk, _) = s.generate_keypair(&mut rand::thread_rng());
-            let sig1 = s.sign_ecdsa(&msg, &sk);
+            let (sk, _) = crate::generate_keypair(&mut rand::rng());
+            let sig1 = ecdsa::sign(msg, &sk);
             let der = sig1.serialize_der();
             let sig2 = ecdsa::Signature::from_der(&der[..]).unwrap();
             assert_eq!(sig1, sig2);
@@ -711,17 +670,17 @@ mod tests {
 
     #[test]
     fn signature_display() {
-        let hex_str = "3046022100839c1fbc5304de944f697c9f4b1d01d1faeba32d751c0f7acb21ac8a0f436a72022100e89bd46bb3a5a62adc679f659b7ce876d83ee297c7a5587b2011c4fcc72eab45";
-        let byte_str = hex!(hex_str);
+        const HEX_STR: &str = "3046022100839c1fbc5304de944f697c9f4b1d01d1faeba32d751c0f7acb21ac8a0f436a72022100e89bd46bb3a5a62adc679f659b7ce876d83ee297c7a5587b2011c4fcc72eab45";
+        let byte_str = hex!(HEX_STR);
 
         assert_eq!(
             ecdsa::Signature::from_der(&byte_str).expect("byte str decode"),
-            ecdsa::Signature::from_str(hex_str).expect("byte str decode")
+            ecdsa::Signature::from_str(HEX_STR).expect("byte str decode")
         );
 
-        let sig = ecdsa::Signature::from_str(hex_str).expect("byte str decode");
-        assert_eq!(&sig.to_string(), hex_str);
-        assert_eq!(&format!("{:?}", sig), hex_str);
+        let sig = ecdsa::Signature::from_str(HEX_STR).expect("byte str decode");
+        assert_eq!(&sig.to_string(), HEX_STR);
+        assert_eq!(&format!("{:?}", sig), HEX_STR);
 
         assert!(ecdsa::Signature::from_str(
             "3046022100839c1fbc5304de944f697c9f4b1d01d1faeba32d751c0f7acb21ac8a0f436a\
@@ -773,44 +732,44 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "rand-std")]
+    #[cfg(all(feature = "rand", feature = "std"))]
     fn sign_and_verify_ecdsa() {
         let mut s = Secp256k1::new();
-        s.randomize(&mut rand::thread_rng());
+        s.randomize(&mut rand::rng());
 
         let noncedata = [42u8; 32];
         for _ in 0..100 {
-            let msg = crate::random_32_bytes(&mut rand::thread_rng());
-            let msg = Message::from_slice(&msg).unwrap();
+            let msg = crate::random_32_bytes(&mut rand::rng());
+            let msg = Message::from_digest(msg);
 
-            let (sk, pk) = s.generate_keypair(&mut rand::thread_rng());
-            let sig = s.sign_ecdsa(&msg, &sk);
-            assert_eq!(s.verify_ecdsa(&msg, &sig, &pk), Ok(()));
-            let noncedata_sig = s.sign_ecdsa_with_noncedata(&msg, &sk, &noncedata);
-            assert_eq!(s.verify_ecdsa(&msg, &noncedata_sig, &pk), Ok(()));
-            let low_r_sig = s.sign_ecdsa_low_r(&msg, &sk);
-            assert_eq!(s.verify_ecdsa(&msg, &low_r_sig, &pk), Ok(()));
-            let grind_r_sig = s.sign_ecdsa_grind_r(&msg, &sk, 1);
-            assert_eq!(s.verify_ecdsa(&msg, &grind_r_sig, &pk), Ok(()));
+            let (sk, pk) = crate::generate_keypair(&mut rand::rng());
+            let sig = ecdsa::sign(msg, &sk);
+            assert_eq!(ecdsa::verify(&sig, msg, &pk), Ok(()));
+            let noncedata_sig = ecdsa::sign_with_noncedata(msg, &sk, &noncedata);
+            assert_eq!(ecdsa::verify(&noncedata_sig, msg, &pk), Ok(()));
+            let low_r_sig = ecdsa::sign_low_r(msg, &sk);
+            assert_eq!(ecdsa::verify(&low_r_sig, msg, &pk), Ok(()));
+            let grind_r_sig = ecdsa::sign_grind_r(msg, &sk, 1);
+            assert_eq!(ecdsa::verify(&grind_r_sig, msg, &pk), Ok(()));
             let compact = sig.serialize_compact();
             if compact[0] < 0x80 {
                 assert_eq!(sig, low_r_sig);
             } else {
-                #[cfg(not(fuzzing))] // mocked sig generation doesn't produce low-R sigs
+                #[cfg(not(secp256k1_fuzz))] // mocked sig generation doesn't produce low-R sigs
                 assert_ne!(sig, low_r_sig);
             }
-            #[cfg(not(fuzzing))] // mocked sig generation doesn't produce low-R sigs
+            #[cfg(not(secp256k1_fuzz))] // mocked sig generation doesn't produce low-R sigs
             assert!(ecdsa::compact_sig_has_zero_first_bit(&low_r_sig.0));
-            #[cfg(not(fuzzing))] // mocked sig generation doesn't produce low-R sigs
+            #[cfg(not(secp256k1_fuzz))] // mocked sig generation doesn't produce low-R sigs
             assert!(ecdsa::der_length_check(&grind_r_sig.0, 70));
         }
     }
 
     #[test]
-    #[cfg(feature = "rand-std")]
+    #[cfg(all(feature = "rand", feature = "std"))]
     fn sign_and_verify_extreme() {
         let mut s = Secp256k1::new();
-        s.randomize(&mut rand::thread_rng());
+        s.randomize(&mut rand::rng());
 
         // Wild keys: 1, CURVE_ORDER - 1
         // Wild msgs: 1, CURVE_ORDER - 1
@@ -827,38 +786,39 @@ mod tests {
         wild_keys[1][0] -= 1;
         wild_msgs[1][0] -= 1;
 
-        for key in wild_keys.iter().map(|k| SecretKey::from_slice(&k[..]).unwrap()) {
-            for msg in wild_msgs.iter().map(|m| Message::from_slice(&m[..]).unwrap()) {
-                let sig = s.sign_ecdsa(&msg, &key);
-                let low_r_sig = s.sign_ecdsa_low_r(&msg, &key);
-                let grind_r_sig = s.sign_ecdsa_grind_r(&msg, &key, 1);
-                let pk = PublicKey::from_secret_key(&s, &key);
-                assert_eq!(s.verify_ecdsa(&msg, &sig, &pk), Ok(()));
-                assert_eq!(s.verify_ecdsa(&msg, &low_r_sig, &pk), Ok(()));
-                assert_eq!(s.verify_ecdsa(&msg, &grind_r_sig, &pk), Ok(()));
+        for key in wild_keys.iter().copied().map(SecretKey::from_secret_bytes).map(Result::unwrap) {
+            for msg in wild_msgs.into_iter().map(Message::from_digest) {
+                let sig = ecdsa::sign(msg, &key);
+                let low_r_sig = ecdsa::sign_low_r(msg, &key);
+                let grind_r_sig = ecdsa::sign_grind_r(msg, &key, 1);
+                let pk = PublicKey::from_secret_key(&key);
+                assert_eq!(ecdsa::verify(&sig, msg, &pk), Ok(()));
+                assert_eq!(ecdsa::verify(&low_r_sig, msg, &pk), Ok(()));
+                assert_eq!(ecdsa::verify(&grind_r_sig, msg, &pk), Ok(()));
             }
         }
     }
 
     #[test]
-    #[cfg(feature = "rand-std")]
+    #[cfg(all(feature = "rand", feature = "std"))]
     fn sign_and_verify_fail() {
         let mut s = Secp256k1::new();
-        s.randomize(&mut rand::thread_rng());
+        s.randomize(&mut rand::rng());
 
-        let msg = crate::random_32_bytes(&mut rand::thread_rng());
-        let msg = Message::from_slice(&msg).unwrap();
+        let msg = crate::random_32_bytes(&mut rand::rng());
+        let msg = Message::from_digest(msg);
 
-        let (sk, pk) = s.generate_keypair(&mut rand::thread_rng());
+        let (sk, pk) = crate::generate_keypair(&mut rand::rng());
 
-        let sig = s.sign_ecdsa(&msg, &sk);
+        let sig = ecdsa::sign(msg, &sk);
 
-        let msg = crate::random_32_bytes(&mut rand::thread_rng());
-        let msg = Message::from_slice(&msg).unwrap();
-        assert_eq!(s.verify_ecdsa(&msg, &sig, &pk), Err(Error::IncorrectSignature));
+        let msg = crate::random_32_bytes(&mut rand::rng());
+        let msg = Message::from_digest(msg);
+        assert_eq!(ecdsa::verify(&sig, msg, &pk), Err(Error::IncorrectSignature));
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_bad_slice() {
         assert_eq!(
             ecdsa::Signature::from_der(&[0; constants::MAX_SIGNATURE_SIZE + 1]),
@@ -870,25 +830,25 @@ mod tests {
         );
 
         assert_eq!(
-            Message::from_slice(&[0; constants::MESSAGE_SIZE - 1]),
+            Message::from_digest_slice(&[0; constants::MESSAGE_SIZE - 1]),
             Err(Error::InvalidMessage)
         );
         assert_eq!(
-            Message::from_slice(&[0; constants::MESSAGE_SIZE + 1]),
+            Message::from_digest_slice(&[0; constants::MESSAGE_SIZE + 1]),
             Err(Error::InvalidMessage)
         );
-        assert!(Message::from_slice(&[0; constants::MESSAGE_SIZE]).is_ok());
-        assert!(Message::from_slice(&[1; constants::MESSAGE_SIZE]).is_ok());
+        assert!(Message::from_digest_slice(&[0; constants::MESSAGE_SIZE]).is_ok());
+        assert!(Message::from_digest_slice(&[1; constants::MESSAGE_SIZE]).is_ok());
     }
 
     #[test]
-    #[cfg(feature = "rand-std")]
+    #[cfg(all(feature = "rand", feature = "std"))]
     fn test_hex() {
         use rand::RngCore;
 
         use super::to_hex;
 
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         const AMOUNT: usize = 1024;
         for i in 0..AMOUNT {
             // 255 isn't a valid utf8 character.
@@ -912,12 +872,11 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(fuzzing))] // fuzz-sigs have fixed size/format
+    #[cfg(not(secp256k1_fuzz))] // fuzz-sigs have fixed size/format
     #[cfg(any(feature = "alloc", feature = "std"))]
     fn test_noncedata() {
-        let secp = Secp256k1::new();
         let msg = hex!("887d04bb1cf1b1554f1b268dfe62d13064ca67ae45348d50d1392ce2d13418ac");
-        let msg = Message::from_slice(&msg).unwrap();
+        let msg = Message::from_digest(msg);
         let noncedata = [42u8; 32];
         let sk =
             SecretKey::from_str("57f0148f94d13095cfda539d0da0d1541304b678d8b36e243980aab4e1b7cead")
@@ -925,13 +884,13 @@ mod tests {
         let expected_sig = hex!("24861b3edd4e7da43319c635091405feced6efa4ec99c3c3c35f6c3ba0ed8816116772e84994084db85a6c20589f6a85af569d42275c2a5dd900da5776b99d5d");
         let expected_sig = ecdsa::Signature::from_compact(&expected_sig).unwrap();
 
-        let sig = secp.sign_ecdsa_with_noncedata(&msg, &sk, &noncedata);
+        let sig = ecdsa::sign_with_noncedata(msg, &sk, &noncedata);
 
         assert_eq!(expected_sig, sig);
     }
 
     #[test]
-    #[cfg(not(fuzzing))] // fixed sig vectors can't work with fuzz-sigs
+    #[cfg(not(secp256k1_fuzz))] // fixed sig vectors can't work with fuzz-sigs
     #[cfg(any(feature = "alloc", feature = "std"))]
     fn test_low_s() {
         // nb this is a transaction on testnet
@@ -941,65 +900,60 @@ mod tests {
         let pk = hex!("031ee99d2b786ab3b0991325f2de8489246a6a3fdb700f6d0511b1d80cf5f4cd43");
         let msg = hex!("a4965ca63b7d8562736ceec36dfa5a11bf426eb65be8ea3f7a49ae363032da0d");
 
-        let secp = Secp256k1::new();
         let mut sig = ecdsa::Signature::from_der(&sig[..]).unwrap();
         let pk = PublicKey::from_slice(&pk[..]).unwrap();
-        let msg = Message::from_slice(&msg[..]).unwrap();
+        let msg = Message::from_digest(msg);
 
         // without normalization we expect this will fail
-        assert_eq!(secp.verify_ecdsa(&msg, &sig, &pk), Err(Error::IncorrectSignature));
+        assert_eq!(ecdsa::verify(&sig, msg, &pk), Err(Error::IncorrectSignature));
         // after normalization it should pass
         sig.normalize_s();
-        assert_eq!(secp.verify_ecdsa(&msg, &sig, &pk), Ok(()));
+        assert_eq!(ecdsa::verify(&sig, msg, &pk), Ok(()));
     }
 
     #[test]
-    #[cfg(not(fuzzing))] // fuzz-sigs have fixed size/format
+    #[cfg(not(secp256k1_fuzz))] // fuzz-sigs have fixed size/format
     #[cfg(any(feature = "alloc", feature = "std"))]
     fn test_low_r() {
-        let secp = Secp256k1::new();
         let msg = hex!("887d04bb1cf1b1554f1b268dfe62d13064ca67ae45348d50d1392ce2d13418ac");
-        let msg = Message::from_slice(&msg).unwrap();
+        let msg = Message::from_digest(msg);
         let sk =
             SecretKey::from_str("57f0148f94d13095cfda539d0da0d1541304b678d8b36e243980aab4e1b7cead")
                 .unwrap();
         let expected_sig = hex!("047dd4d049db02b430d24c41c7925b2725bcd5a85393513bdec04b4dc363632b1054d0180094122b380f4cfa391e6296244da773173e78fc745c1b9c79f7b713");
         let expected_sig = ecdsa::Signature::from_compact(&expected_sig).unwrap();
 
-        let sig = secp.sign_ecdsa_low_r(&msg, &sk);
+        let sig = ecdsa::sign_low_r(msg, &sk);
 
         assert_eq!(expected_sig, sig);
     }
 
     #[test]
-    #[cfg(not(fuzzing))] // fuzz-sigs have fixed size/format
+    #[cfg(not(secp256k1_fuzz))] // fuzz-sigs have fixed size/format
     #[cfg(any(feature = "alloc", feature = "std"))]
     fn test_grind_r() {
-        let secp = Secp256k1::new();
         let msg = hex!("ef2d5b9a7c61865a95941d0f04285420560df7e9d76890ac1b8867b12ce43167");
-        let msg = Message::from_slice(&msg).unwrap();
+        let msg = Message::from_digest(msg);
         let sk =
             SecretKey::from_str("848355d75fe1c354cf05539bb29b2015f1863065bcb6766b44d399ab95c3fa0b")
                 .unwrap();
         let expected_sig = ecdsa::Signature::from_str("304302202ffc447100d518c8ba643d11f3e6a83a8640488e7d2537b1954b942408be6ea3021f26e1248dd1e52160c3a38af9769d91a1a806cab5f9d508c103464d3c02d6e1").unwrap();
 
-        let sig = secp.sign_ecdsa_grind_r(&msg, &sk, 2);
+        let sig = ecdsa::sign_grind_r(msg, &sk, 2);
 
         assert_eq!(expected_sig, sig);
     }
 
     #[cfg(feature = "serde")]
-    #[cfg(not(fuzzing))] // fixed sig vectors can't work with fuzz-sigs
+    #[cfg(not(secp256k1_fuzz))] // fixed sig vectors can't work with fuzz-sigs
     #[cfg(any(feature = "alloc", feature = "std"))]
     #[test]
     fn test_serde() {
         use serde_test::{assert_tokens, Configure, Token};
 
-        let s = Secp256k1::new();
-
-        let msg = Message::from_slice(&[1; 32]).unwrap();
-        let sk = SecretKey::from_slice(&[2; 32]).unwrap();
-        let sig = s.sign_ecdsa(&msg, &sk);
+        let msg = Message::from_digest([1; 32]);
+        let sk = SecretKey::from_secret_bytes([2; 32]).unwrap();
+        let sig = ecdsa::sign(msg, &sk);
         static SIG_BYTES: [u8; 71] = [
             48, 69, 2, 33, 0, 157, 11, 173, 87, 103, 25, 211, 42, 231, 107, 237, 179, 76, 119, 72,
             102, 103, 60, 189, 227, 244, 225, 41, 81, 85, 92, 148, 8, 230, 206, 119, 75, 2, 32, 40,
@@ -1020,56 +974,36 @@ mod tests {
         assert_tokens(&sig.readable(), &[Token::String(SIG_STR)]);
     }
 
-    #[cfg(feature = "global-context")]
     #[test]
     fn test_global_context() {
-        use crate::SECP256K1;
         let sk_data = hex!("e6dd32f8761625f105c39a39f19370b3521d845a12456d60ce44debd0a362641");
-        let sk = SecretKey::from_slice(&sk_data).unwrap();
+        let sk = SecretKey::from_secret_bytes(sk_data).unwrap();
         let msg_data = hex!("a4965ca63b7d8562736ceec36dfa5a11bf426eb65be8ea3f7a49ae363032da0d");
-        let msg = Message::from_slice(&msg_data).unwrap();
+        let msg = Message::from_digest(msg_data);
 
         // Check usage as explicit parameter
-        let pk = PublicKey::from_secret_key(SECP256K1, &sk);
+        let pk = PublicKey::from_secret_key(&sk);
 
         // Check usage as self
-        let sig = SECP256K1.sign_ecdsa(&msg, &sk);
-        assert!(SECP256K1.verify_ecdsa(&msg, &sig, &pk).is_ok());
-    }
-
-    #[cfg(feature = "bitcoin_hashes")]
-    #[test]
-    fn test_from_hash() {
-        use crate::hashes::{self, Hash};
-
-        let test_bytes = "Hello world!".as_bytes();
-
-        let hash = hashes::sha256::Hash::hash(test_bytes);
-        let msg = Message::from(hash);
-        assert_eq!(msg.0, hash.to_byte_array());
-        assert_eq!(msg, Message::from_hashed_data::<hashes::sha256::Hash>(test_bytes));
-
-        let hash = hashes::sha256d::Hash::hash(test_bytes);
-        let msg = Message::from(hash);
-        assert_eq!(msg.0, hash.to_byte_array());
-        assert_eq!(msg, Message::from_hashed_data::<hashes::sha256d::Hash>(test_bytes));
+        let sig = ecdsa::sign(msg, &sk);
+        assert!(ecdsa::verify(&sig, msg, &pk).is_ok());
     }
 }
 
 #[cfg(bench)]
-#[cfg(feature = "rand-std")]
+#[cfg(all(feature = "rand", feature = "std"))]
 mod benches {
-    use rand::rngs::mock::StepRng;
+    use rand::rngs::SmallRng;
+    use rand::SeedableRng as _;
     use test::{black_box, Bencher};
 
-    use super::{Message, Secp256k1};
+    use super::*;
 
     #[bench]
     pub fn generate(bh: &mut Bencher) {
-        let s = Secp256k1::new();
-        let mut r = StepRng::new(1, 1);
+        let mut r = SmallRng::seed_from_u64(1);
         bh.iter(|| {
-            let (sk, pk) = s.generate_keypair(&mut r);
+            let (sk, pk) = crate::generate_keypair(&mut r);
             black_box(sk);
             black_box(pk);
         });
@@ -1077,27 +1011,25 @@ mod benches {
 
     #[bench]
     pub fn bench_sign_ecdsa(bh: &mut Bencher) {
-        let s = Secp256k1::new();
-        let msg = crate::random_32_bytes(&mut rand::thread_rng());
-        let msg = Message::from_slice(&msg).unwrap();
-        let (sk, _) = s.generate_keypair(&mut rand::thread_rng());
+        let msg = crate::random_32_bytes(&mut rand::rng());
+        let msg = Message::from_digest(msg);
+        let (sk, _) = crate::generate_keypair(&mut rand::rng());
 
         bh.iter(|| {
-            let sig = s.sign_ecdsa(&msg, &sk);
+            let sig = crate::ecdsa::sign(msg, &sk);
             black_box(sig);
         });
     }
 
     #[bench]
     pub fn bench_verify_ecdsa(bh: &mut Bencher) {
-        let s = Secp256k1::new();
-        let msg = crate::random_32_bytes(&mut rand::thread_rng());
-        let msg = Message::from_slice(&msg).unwrap();
-        let (sk, pk) = s.generate_keypair(&mut rand::thread_rng());
-        let sig = s.sign_ecdsa(&msg, &sk);
+        let msg = crate::random_32_bytes(&mut rand::rng());
+        let msg = Message::from_digest(msg);
+        let (sk, pk) = crate::generate_keypair(&mut rand::rng());
+        let sig = crate::ecdsa::sign(msg, &sk);
 
         bh.iter(|| {
-            let res = s.verify_ecdsa(&msg, &sig, &pk).unwrap();
+            let res = ecdsa::verify(&sig, msg, &pk).unwrap();
             black_box(res);
         });
     }

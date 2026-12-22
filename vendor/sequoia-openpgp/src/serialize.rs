@@ -2,10 +2,10 @@
 //!
 //! OpenPGP defines a binary representation suitable for storing and
 //! communicating OpenPGP data structures (see [Section 3 ff. of RFC
-//! 4880]).  Serialization is the process of creating the binary
+//! 9580]).  Serialization is the process of creating the binary
 //! representation.
 //!
-//!   [Section 3 ff. of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3
+//!   [Section 3 ff. of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3
 //!
 //! There are two interfaces to serialize OpenPGP data.  Which one is
 //! applicable depends on whether or not the packet structure is
@@ -21,17 +21,17 @@
 //! # Streaming serialization
 //!
 //! The [streaming serialization interface] is the preferred way to
-//! create OpenPGP messages (see [Section 11.3 of RFC 4880]).  It is
+//! create OpenPGP messages (see [Section 10.3 of RFC 9580]).  It is
 //! ergonomic, yet flexible enough to accommodate most use cases.  It
 //! requires little buffering, minimizing the memory footprint of the
 //! operation.
 //!
 //! This example demonstrates how to create the simplest possible
-//! OpenPGP message (see [Section 11.3 of RFC 4880]) containing just a
-//! literal data packet (see [Section 5.9 of RFC 4880]):
+//! OpenPGP message (see [Section 10.3 of RFC 9580]) containing just a
+//! literal data packet (see [Section 5.9 of RFC 9580]):
 //!
-//!   [Section 11.3 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-11.3
-//!   [Section 5.9 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-5.9
+//!   [Section 10.3 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-10.3
+//!   [Section 5.9 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.9
 //!
 //! ```
 //! # fn main() -> sequoia_openpgp::Result<()> {
@@ -77,7 +77,7 @@
 //!   [`Signature`]: crate::packet::Signature
 //!
 //! This example demonstrates how to serialize a literal data packet
-//! (see [Section 5.9 of RFC 4880]):
+//! (see [Section 5.9 of RFC 9580]):
 //!
 //! ```
 //! # fn main() -> sequoia_openpgp::Result<()> {
@@ -133,7 +133,6 @@
 use std::io::{self, Write};
 use std::cmp;
 use std::convert::{TryFrom, TryInto};
-use std::ops::Deref;
 
 use super::*;
 
@@ -161,7 +160,7 @@ use crate::types::{
 
 // Whether to trace the modules execution (on stderr).
 const TRACE : bool = false;
-
+
 /// Serializes OpenPGP data structures.
 ///
 /// This trait provides the same interface as the [`Marshal`] trait (in
@@ -194,7 +193,7 @@ const TRACE : bool = false;
 ///
 /// # fn main() -> Result<()> {
 /// let (_cert, rev) =
-///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+///     CertBuilder::general_purpose(Some("alice@example.org"))
 ///     .generate()?;
 /// let rev : Packet = rev.into();
 /// # let output = &mut Vec::new();
@@ -218,7 +217,7 @@ const TRACE : bool = false;
 /// #
 /// # fn main() -> Result<()> {
 /// # let (_cert, rev) =
-/// #     CertBuilder::general_purpose(None, Some("alice@example.org"))
+/// #     CertBuilder::general_purpose(Some("alice@example.org"))
 /// #     .generate()?;
 /// # let rev : Packet = rev.into();
 /// # let output = &mut Vec::new();
@@ -597,7 +596,7 @@ fn test_generic_export_into() {
     let e = u.export_into(&mut b[..]).unwrap_err();
     assert_match!(Some(Error::InvalidArgument(_)) = e.downcast_ref());
 }
-
+
 fn write_byte(o: &mut dyn std::io::Write, b: u8) -> io::Result<()> {
     o.write_all(&[b])
 }
@@ -609,7 +608,7 @@ fn write_be_u16(o: &mut dyn std::io::Write, n: u16) -> io::Result<()> {
 fn write_be_u32(o: &mut dyn std::io::Write, n: u32) -> io::Result<()> {
     o.write_all(&n.to_be_bytes())
 }
-
+
 // Compute the log2 of an integer.  (This is simply the most
 // significant bit.)  Note: log2(0) = -Inf, but this function returns
 // log2(0) as 0 (which is the closest number that we can represent).
@@ -632,7 +631,7 @@ fn log2_test() {
         }
     }
 }
-
+
 impl seal::Sealed for BodyLength {}
 impl Marshal for BodyLength {
     /// Emits the length encoded for use with new-style CTBs.
@@ -774,7 +773,7 @@ impl BodyLength {
         }
     }
 }
-
+
 impl seal::Sealed for CTBNew {}
 impl Marshal for CTBNew {
     fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
@@ -870,7 +869,7 @@ impl seal::Sealed for KeyID {}
 impl Marshal for KeyID {
     fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
         let raw = match self {
-            KeyID::V4(ref fp) => &fp[..],
+            KeyID::Long(ref fp) => &fp[..],
             KeyID::Invalid(ref fp) => &fp[..],
         };
         o.write_all(raw)?;
@@ -882,7 +881,7 @@ impl SerializeInto for KeyID {}
 impl MarshalInto for KeyID {
     fn serialized_len(&self) -> usize {
         match self {
-            KeyID::V4(_) => 8,
+            KeyID::Long(_) => 8,
             KeyID::Invalid(ref fp) => fp.len(),
         }
     }
@@ -915,7 +914,14 @@ impl MarshalInto for Fingerprint {
 impl seal::Sealed for crypto::mpi::MPI {}
 impl Marshal for crypto::mpi::MPI {
     fn serialize(&self, w: &mut dyn std::io::Write) -> Result<()> {
-        write_be_u16(w, self.bits() as u16)?;
+        write_be_u16(w, self.wire_bits() as u16)?;
+
+        // Restore leading zeros.
+        let wire_bytes = self.wire_bytes();
+        assert!(wire_bytes >= self.value().len());
+        for _ in self.value().len()..wire_bytes {
+            write_byte(w, 0)?;
+        }
         w.write_all(self.value())?;
         Ok(())
     }
@@ -923,7 +929,7 @@ impl Marshal for crypto::mpi::MPI {
 
 impl MarshalInto for crypto::mpi::MPI {
     fn serialized_len(&self) -> usize {
-        2 + self.value().len()
+        2 + self.wire_bytes()
     }
 
     fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
@@ -934,7 +940,14 @@ impl MarshalInto for crypto::mpi::MPI {
 impl seal::Sealed for crypto::mpi::ProtectedMPI {}
 impl Marshal for crypto::mpi::ProtectedMPI {
     fn serialize(&self, w: &mut dyn std::io::Write) -> Result<()> {
-        write_be_u16(w, self.bits() as u16)?;
+        write_be_u16(w, self.wire_bits() as u16)?;
+
+        // Restore leading zeros.
+        let wire_bytes = self.wire_bytes();
+        assert!(wire_bytes >= self.value().len());
+        for _ in self.value().len()..wire_bytes {
+            write_byte(w, 0)?;
+        }
         w.write_all(self.value())?;
         Ok(())
     }
@@ -942,7 +955,7 @@ impl Marshal for crypto::mpi::ProtectedMPI {
 
 impl MarshalInto for crypto::mpi::ProtectedMPI {
     fn serialized_len(&self) -> usize {
-        2 + self.value().len()
+        2 + self.wire_bytes()
     }
 
     fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
@@ -1003,6 +1016,43 @@ impl Marshal for crypto::mpi::PublicKey {
                 w.write_all(&[3u8, 1u8, u8::from(*hash), u8::from(*sym)])?;
             }
 
+            X25519 { u } => w.write_all(&u[..])?,
+            X448 { u } => w.write_all(&u[..])?,
+            Ed25519 { a } => w.write_all(&a[..])?,
+            Ed448 { a } => w.write_all(&a[..])?,
+
+            MLDSA65_Ed25519 { eddsa, mldsa } => {
+                w.write_all(eddsa.as_ref())?;
+                w.write_all(mldsa.as_ref())?;
+            },
+
+            MLDSA87_Ed448 { eddsa, mldsa } => {
+                w.write_all(eddsa.as_ref())?;
+                w.write_all(mldsa.as_ref())?;
+            },
+
+            SLHDSA128s { public } => {
+                w.write_all(public)?;
+            },
+
+            SLHDSA128f { public } => {
+                w.write_all(public)?;
+            },
+
+            SLHDSA256s { public } => {
+                w.write_all(public.as_ref())?;
+            },
+
+            MLKEM768_X25519 { ecdh, mlkem } => {
+                w.write_all(ecdh.as_ref())?;
+                w.write_all(mlkem.as_ref())?;
+            },
+
+            MLKEM1024_X448 { ecdh, mlkem } => {
+                w.write_all(ecdh.as_ref())?;
+                w.write_all(mlkem.as_ref())?;
+            },
+
             Unknown { ref mpis, ref rest } => {
                 for mpi in mpis.iter() {
                     mpi.serialize(w)?;
@@ -1043,6 +1093,21 @@ impl MarshalInto for crypto::mpi::PublicKey {
             ECDH { ref curve, ref q, hash: _, sym: _ } => {
                 1 + curve.oid().len() + q.serialized_len() + 4
             }
+
+            X25519 { .. } => 32,
+            X448 { .. } => 56,
+            Ed25519 { .. } => 32,
+            Ed448 { .. } => 57,
+
+            MLDSA65_Ed25519 { .. } => 32 + 1952,
+            MLDSA87_Ed448 { .. } => 57 + 2592,
+
+            SLHDSA128s { .. } => 32,
+            SLHDSA128f { .. } => 32,
+            SLHDSA256s { .. } => 64,
+
+            MLKEM768_X25519 { .. } => 32 + 1184,
+            MLKEM1024_X448 { .. } => 56 + 1568,
 
             Unknown { ref mpis, ref rest } => {
                 mpis.iter().map(|mpi| mpi.serialized_len()).sum::<usize>()
@@ -1089,6 +1154,43 @@ impl Marshal for crypto::mpi::SecretKeyMaterial {
                 scalar.serialize(w)?;
             }
 
+            X25519 { x } => w.write_all(x)?,
+            X448 { x } => w.write_all(x)?,
+            Ed25519 { x } => w.write_all(x)?,
+            Ed448 { x } => w.write_all(x)?,
+
+            MLDSA65_Ed25519 { eddsa, mldsa } => {
+                w.write_all(eddsa.as_ref())?;
+                w.write_all(mldsa.as_ref())?;
+            },
+
+            MLDSA87_Ed448 { eddsa, mldsa } => {
+                w.write_all(eddsa.as_ref())?;
+                w.write_all(mldsa.as_ref())?;
+            },
+
+            SLHDSA128s { secret } => {
+                w.write_all(secret.as_ref())?;
+            },
+
+            SLHDSA128f { secret } => {
+                w.write_all(secret.as_ref())?;
+            },
+
+            SLHDSA256s { secret } => {
+                w.write_all(secret.as_ref())?;
+            },
+
+            MLKEM768_X25519 { ecdh, mlkem } => {
+                w.write_all(ecdh.as_ref())?;
+                w.write_all(mlkem.as_ref())?;
+            },
+
+            MLKEM1024_X448 { ecdh, mlkem } => {
+                w.write_all(ecdh.as_ref())?;
+                w.write_all(mlkem.as_ref())?;
+            },
+
             Unknown { ref mpis, ref rest } => {
                 for mpi in mpis.iter() {
                     mpi.serialize(w)?;
@@ -1130,6 +1232,21 @@ impl MarshalInto for crypto::mpi::SecretKeyMaterial {
                 scalar.serialized_len()
             }
 
+            X25519 { .. } => 32,
+            X448 { .. } => 56,
+            Ed25519 { .. } => 32,
+            Ed448 { .. } => 57,
+
+            MLDSA65_Ed25519 { .. } => 32 + 32,
+            MLDSA87_Ed448 { .. } => 57 + 32,
+
+            SLHDSA128s { .. } => 64,
+            SLHDSA128f { .. } => 64,
+            SLHDSA256s { .. } => 128,
+
+            MLKEM768_X25519 { .. } => 32 + 64,
+            MLKEM1024_X448 { .. } => 56 + 64,
+
             Unknown { ref mpis, ref rest } => {
                 mpis.iter().map(|mpi| mpi.serialized_len()).sum::<usize>()
                     + rest.len()
@@ -1155,7 +1272,8 @@ impl crypto::mpi::SecretKeyMaterial {
         match checksum {
             crypto::mpi::SecretKeyChecksum::SHA1 => {
                 // The checksum is SHA1 over the serialized MPIs.
-                let mut hash = HashAlgorithm::SHA1.context().unwrap();
+                let mut hash =
+                    HashAlgorithm::SHA1.context().unwrap().for_digest();
                 self.serialize(&mut hash)?;
                 let mut digest = [0u8; 20];
                 let _ = hash.digest(&mut digest);
@@ -1192,6 +1310,28 @@ impl Marshal for crypto::mpi::Ciphertext {
                 write_field_with_u8_size(w, "Key", key)?;
             }
 
+            X25519 {  e, key } => {
+                w.write_all(&e[..])?;
+                write_field_with_u8_size(w, "Key", key)?;
+            }
+
+            X448 {  e, key } => {
+                w.write_all(&e[..])?;
+                write_field_with_u8_size(w, "Key", key)?;
+            }
+
+            MLKEM768_X25519 { ecdh, mlkem, esk } => {
+                w.write_all(ecdh.as_ref())?;
+                w.write_all(mlkem.as_ref())?;
+                write_field_with_u8_size(w, "ESK", esk)?;
+            },
+
+            MLKEM1024_X448 { ecdh, mlkem, esk } => {
+                w.write_all(ecdh.as_ref())?;
+                w.write_all(mlkem.as_ref())?;
+                write_field_with_u8_size(w, "ESK", esk)?;
+            },
+
             Unknown { ref mpis, ref rest } => {
                 for mpi in mpis.iter() {
                     mpi.serialize(w)?;
@@ -1219,6 +1359,20 @@ impl MarshalInto for crypto::mpi::Ciphertext {
             ECDH{ ref e, ref key } => {
                 e.serialized_len() + 1 + key.len()
             }
+
+            X25519 { key, .. } => {
+                32 + 1 + key.len()
+            }
+
+            X448 { key, .. } => {
+                56 + 1 + key.len()
+            }
+
+            MLKEM768_X25519 { esk, .. } =>
+                32 + 1088 + 1 + esk.len(),
+
+            MLKEM1024_X448 { esk, .. } =>
+                56 + 1568 + 1 + esk.len(),
 
             Unknown { ref mpis, ref rest } => {
                 mpis.iter().map(|mpi| mpi.serialized_len()).sum::<usize>()
@@ -1258,6 +1412,32 @@ impl Marshal for crypto::mpi::Signature {
                 s.serialize(w)?;
             }
 
+            Ed25519 { s } => w.write_all(&s[..])?,
+            Ed448 { s } => w.write_all(&s[..])?,
+
+            SLHDSA128s { sig } => {
+                w.write_all(sig.as_ref())?;
+            },
+
+            SLHDSA128f { sig } => {
+                w.write_all(sig.as_ref())?;
+            },
+
+            SLHDSA256s { sig } => {
+                w.write_all(sig.as_ref())?;
+            },
+
+
+            MLDSA65_Ed25519 { eddsa, mldsa } => {
+                w.write_all(&eddsa[..])?;
+                w.write_all(&mldsa[..])?;
+            },
+
+            MLDSA87_Ed448 { eddsa, mldsa } => {
+                w.write_all(&eddsa[..])?;
+                w.write_all(&mldsa[..])?;
+            },
+
             Unknown { ref mpis, ref rest } => {
                 for mpi in mpis.iter() {
                     mpi.serialize(w)?;
@@ -1290,6 +1470,16 @@ impl MarshalInto for crypto::mpi::Signature {
                 r.serialized_len() + s.serialized_len()
             }
 
+            Ed25519 { .. } => 64,
+            Ed448 { .. } => 114,
+
+            MLDSA65_Ed25519 { .. } => 64 + 3309,
+            MLDSA87_Ed448 { .. } => 114 + 4627,
+
+            SLHDSA128s { .. } => 7856,
+            SLHDSA128f { .. } => 17088,
+            SLHDSA256s { .. } => 29792,
+
             Unknown { ref mpis, ref rest } => {
                 mpis.iter().map(|mpi| mpi.serialized_len()).sum::<usize>()
                     + rest.len()
@@ -1301,7 +1491,7 @@ impl MarshalInto for crypto::mpi::Signature {
         generic_serialize_into(self, MarshalInto::serialized_len(self), buf)
     }
 }
-
+
 impl seal::Sealed for S2K {}
 impl Marshal for S2K {
     fn serialize(&self, w: &mut dyn std::io::Write) -> Result<()> {
@@ -1320,6 +1510,11 @@ impl Marshal for S2K {
                 w.write_all(&[S2K::encode_count(hash_bytes)?])?;
             }
             S2K::Implicit => (),
+            S2K::Argon2 { salt, t, p, m, } => {
+                w.write_all(&[4])?;
+                w.write_all(salt)?;
+                w.write_all(&[*t, *p, *m])?;
+            },
             S2K::Private { tag, parameters }
             | S2K::Unknown { tag, parameters} => {
                 w.write_all(&[*tag])?;
@@ -1341,6 +1536,7 @@ impl MarshalInto for S2K {
             &S2K::Salted{ .. } => 2 + 8,
             &S2K::Iterated{ .. } => 2 + 8 + 1,
             S2K::Implicit => 0,
+            S2K::Argon2 { .. } => 20,
             S2K::Private { parameters, .. }
             | S2K::Unknown { parameters, .. } =>
                 1 + parameters.as_ref().map(|p| p.len()).unwrap_or(0),
@@ -1495,34 +1691,36 @@ impl Marshal for SubpacketValue {
                     o.write_all(&[4])?;
                     o.write_all(fp.as_bytes())?;
                 },
-                Fingerprint::V5(_) => {
-                    o.write_all(&[5])?;
+                Fingerprint::V6(_) => {
+                    o.write_all(&[6])?;
                     o.write_all(fp.as_bytes())?;
                 },
                 _ => return Err(Error::InvalidArgument(
                     "Unknown kind of fingerprint".into()).into()),
             }
-            PreferredAEADAlgorithms(ref p) =>
-                for a in p {
-                    o.write_all(&[(*a).into()])?;
-                },
             IntendedRecipient(ref fp) => match fp {
                 Fingerprint::V4(_) => {
                     o.write_all(&[4])?;
                     o.write_all(fp.as_bytes())?;
                 },
-                Fingerprint::V5(_) => {
-                    o.write_all(&[5])?;
+                Fingerprint::V6(_) => {
+                    o.write_all(&[6])?;
                     o.write_all(fp.as_bytes())?;
                 },
                 _ => return Err(Error::InvalidArgument(
                     "Unknown kind of fingerprint".into()).into()),
             }
-            AttestedCertifications(digests) => {
+            ApprovedCertifications(digests) => {
                 for digest in digests {
                     o.write_all(digest)?;
                 }
             },
+
+            PreferredAEADCiphersuites(p) =>
+                for (symm, aead) in p {
+                    o.write_all(&[(*symm).into(), (*aead).into()])?;
+                },
+
             Unknown { body, .. } =>
                 o.write_all(body)?,
         }
@@ -1560,11 +1758,11 @@ impl MarshalInto for SubpacketValue {
             EmbeddedSignature(sig) => sig.serialized_len(),
             IssuerFingerprint(ref fp) =>
                 1 + (fp as &dyn MarshalInto).serialized_len(),
-            PreferredAEADAlgorithms(ref p) => p.len(),
             IntendedRecipient(ref fp) =>
                 1 + (fp as &dyn MarshalInto).serialized_len(),
-            AttestedCertifications(digests) =>
+            ApprovedCertifications(digests) =>
                 digests.iter().map(|d| d.len()).sum(),
+            PreferredAEADCiphersuites(c) => c.len() * 2,
             Unknown { body, .. } => body.len(),
         }
     }
@@ -1610,7 +1808,7 @@ impl seal::Sealed for RevocationKey {}
 impl Marshal for RevocationKey {
     fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
         let (pk_algo, fp) = self.revoker();
-        o.write_all(&[self.class(), (pk_algo).into()])?;
+        o.write_all(&[self.class(), pk_algo.into()])?;
         o.write_all(fp.as_bytes())?;
         Ok(())
     }
@@ -1632,6 +1830,7 @@ impl Marshal for Signature {
         match self {
             Signature::V3(ref s) => s.serialize(o),
             Signature::V4(ref s) => s.serialize(o),
+            Signature::V6(ref s) => s.serialize(o),
         }
     }
 
@@ -1639,6 +1838,7 @@ impl Marshal for Signature {
         match self {
             Signature::V3(ref s) => s.export(o),
             Signature::V4(ref s) => s.export(o),
+            Signature::V6(ref s) => s.export(o),
         }
     }
 }
@@ -1648,6 +1848,7 @@ impl MarshalInto for Signature {
         match self {
             Signature::V3(ref s) => s.serialized_len(),
             Signature::V4(ref s) => s.serialized_len(),
+            Signature::V6(ref s) => s.serialized_len(),
         }
     }
 
@@ -1655,6 +1856,7 @@ impl MarshalInto for Signature {
         match self {
             Signature::V3(ref s) => s.serialize_into(buf),
             Signature::V4(ref s) => s.serialize_into(buf),
+            Signature::V6(ref s) => s.serialize_into(buf),
         }
     }
 
@@ -1662,6 +1864,7 @@ impl MarshalInto for Signature {
         match self {
             Signature::V3(ref s) => s.export_into(buf),
             Signature::V4(ref s) => s.export_into(buf),
+            Signature::V6(ref s) => s.export_into(buf),
         }
     }
 
@@ -1669,6 +1872,7 @@ impl MarshalInto for Signature {
         match self {
             Signature::V3(ref s) => s.export_to_vec(),
             Signature::V4(ref s) => s.export_to_vec(),
+            Signature::V6(ref s) => s.export_to_vec(),
         }
     }
 }
@@ -1678,6 +1882,7 @@ impl NetLength for Signature {
         match self {
             Signature::V3(sig) => sig.net_len(),
             Signature::V4(sig) => sig.net_len(),
+            Signature::V6(sig) => sig.net_len(),
         }
     }
 }
@@ -1734,7 +1939,7 @@ impl Marshal for Signature3 {
             .map(|sp| sp.value())
         {
             match keyid {
-                KeyID::V4(bytes) => {
+                KeyID::Long(bytes) => {
                     assert_eq!(bytes.len(), 8);
                     o.write_all(&bytes[..])?;
                 }
@@ -1832,7 +2037,7 @@ impl Marshal for Signature4 {
         write_byte(o, self.hash_algo().into())?;
 
         let l = self.hashed_area().serialized_len();
-        if l > std::u16::MAX as usize {
+        if l > u16::MAX as usize {
             return Err(Error::InvalidArgument(
                 "Hashed area too large".into()).into());
         }
@@ -1840,7 +2045,7 @@ impl Marshal for Signature4 {
         self.hashed_area().serialize(o)?;
 
         let l = self.unhashed_area().serialized_len();
-        if l > std::u16::MAX as usize {
+        if l > u16::MAX as usize {
             return Err(Error::InvalidArgument(
                 "Unhashed area too large".into()).into());
         }
@@ -1898,11 +2103,101 @@ impl MarshalInto for Signature4 {
     }
 }
 
+impl seal::Sealed for Signature6 {}
+impl Marshal for Signature6 {
+    /// Writes a serialized version of the specified `Signature`
+    /// packet to `o`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] if either the hashed-area
+    /// or the unhashed-area exceeds the size limit of 2^16.
+    ///
+    /// [`Error::InvalidArgument`]: Error::InvalidArgument
+    fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
+        assert_eq!(self.version(), 6);
+        write_byte(o, self.version())?;
+        write_byte(o, self.typ().into())?;
+        write_byte(o, self.pk_algo().into())?;
+        write_byte(o, self.hash_algo().into())?;
+
+        let l = self.hashed_area().serialized_len();
+        if l > u32::MAX as usize {
+            return Err(Error::InvalidArgument(
+                "Hashed area too large".into()).into());
+        }
+        write_be_u32(o, l as u32)?;
+        self.hashed_area().serialize(o)?;
+
+        let l = self.unhashed_area().serialized_len();
+        if l > u32::MAX as usize {
+            return Err(Error::InvalidArgument(
+                "Unhashed area too large".into()).into());
+        }
+        write_be_u32(o, l as u32)?;
+        self.unhashed_area().serialize(o)?;
+
+        write_byte(o, self.digest_prefix()[0])?;
+        write_byte(o, self.digest_prefix()[1])?;
+        write_byte(o, self.salt().len() as u8)?;
+        o.write_all(self.salt())?;
+
+        self.mpis().serialize(o)?;
+
+        Ok(())
+    }
+
+    fn export(&self, o: &mut dyn std::io::Write) -> Result<()> {
+        self.exportable()?;
+        self.serialize(o)
+    }
+}
+
+impl NetLength for Signature6 {
+    fn net_len(&self) -> usize {
+        assert_eq!(self.version(), 6);
+
+        1 // Version.
+            + 1 // Signature type.
+            + 1 // PK algorithm.
+            + 1 // Hash algorithm.
+            + 4 // Hashed area size.
+            + self.hashed_area().serialized_len()
+            + 4 // Unhashed area size.
+            + self.unhashed_area().serialized_len()
+            + 2 // Hash prefix.
+            + 1 // Salt length.
+            + self.salt().len()
+            + self.mpis().serialized_len()
+    }
+}
+
+impl MarshalInto for Signature6 {
+    fn serialized_len(&self) -> usize {
+        self.net_len()
+    }
+
+    fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
+        generic_serialize_into(self, MarshalInto::serialized_len(self), buf)
+    }
+
+    fn export_into(&self, buf: &mut [u8]) -> Result<usize> {
+        self.exportable()?;
+        self.serialize_into(buf)
+    }
+
+    fn export_to_vec(&self) -> Result<Vec<u8>> {
+        self.exportable()?;
+        self.to_vec()
+    }
+}
+
 impl seal::Sealed for OnePassSig {}
 impl Marshal for OnePassSig {
     fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
         match self {
             OnePassSig::V3(ref s) => s.serialize(o),
+            OnePassSig::V6(ref s) => s.serialize(o),
         }
     }
 }
@@ -1911,12 +2206,23 @@ impl MarshalInto for OnePassSig {
     fn serialized_len(&self) -> usize {
         match self {
             OnePassSig::V3(ref s) => s.serialized_len(),
+            OnePassSig::V6(ref s) => s.serialized_len(),
         }
     }
 
     fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
         match self {
             OnePassSig::V3(ref s) => s.serialize_into(buf),
+            OnePassSig::V6(ref s) => s.serialize_into(buf),
+        }
+    }
+}
+
+impl NetLength for OnePassSig {
+    fn net_len(&self) -> usize {
+        match self {
+            OnePassSig::V3(ref s) => s.net_len(),
+            OnePassSig::V6(ref s) => s.net_len(),
         }
     }
 }
@@ -1956,11 +2262,57 @@ impl MarshalInto for OnePassSig3 {
     }
 }
 
+impl seal::Sealed for OnePassSig6 {}
+impl Marshal for OnePassSig6 {
+    fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
+        write_byte(o, 6)?; // Version.
+        write_byte(o, self.typ().into())?;
+        write_byte(o, self.hash_algo().into())?;
+        write_byte(o, self.pk_algo().into())?;
+        write_byte(o, self.salt().len().try_into().map_err(
+            |_| Error::InvalidArgument("Salt too large".into()))?)?;
+        o.write_all(self.salt())?;
+        if let Fingerprint::V6(bytes) = self.issuer() {
+            o.write_all(bytes)?;
+        } else {
+            return Err(Error::InvalidArgument(
+                "Need a v6 fingerprint as issuer".into()).into());
+        }
+        write_byte(o, self.last_raw())?;
+
+        Ok(())
+    }
+}
+
+impl NetLength for OnePassSig6 {
+    fn net_len(&self) -> usize {
+        1 // Version.
+            + 1 // Signature type.
+            + 1 // Hash algorithm
+            + 1 // PK algorithm.
+            + 1 // The salt length.
+            + self.salt().len() // The salt.
+            + 32 // Issuer fingerprint.
+            + 1 // Last.
+    }
+}
+
+impl MarshalInto for OnePassSig6 {
+    fn serialized_len(&self) -> usize {
+        self.net_len()
+    }
+
+    fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
+        generic_serialize_into(self, MarshalInto::serialized_len(self), buf)
+    }
+}
+
 impl<P: key::KeyParts, R: key::KeyRole> seal::Sealed for Key<P, R> {}
 impl<P: key::KeyParts, R: key::KeyRole> Marshal for Key<P, R> {
     fn serialize(&self, o: &mut dyn io::Write) -> Result<()> {
         match self {
             Key::V4(ref p) => p.serialize(o),
+            Key::V6(ref p) => p.serialize(o),
         }
     }
 }
@@ -1969,16 +2321,26 @@ impl<P: key::KeyParts, R: key::KeyRole> MarshalInto for Key<P, R> {
     fn serialized_len(&self) -> usize {
         match self {
             Key::V4(ref p) => p.serialized_len(),
+            Key::V6(ref p) => p.serialized_len(),
         }
     }
 
     fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
         match self {
             Key::V4(ref p) => p.serialize_into(buf),
+            Key::V6(ref p) => p.serialize_into(buf),
         }
     }
 }
 
+impl<P: key::KeyParts, R: key::KeyRole> NetLength for Key<P, R> {
+    fn net_len(&self) -> usize {
+        match self {
+            Key::V4(ref p) => p.net_len(),
+            Key::V6(ref p) => p.net_len(),
+        }
+    }
+}
 impl<P, R> seal::Sealed for Key4<P, R>
     where P: key::KeyParts,
           R: key::KeyRole,
@@ -2003,24 +2365,38 @@ impl<P, R> Marshal for Key4<P, R>
                     mpis.serialize_with_checksum(o, SecretKeyChecksum::Sum16)
                 })?,
                 SecretKeyMaterial::Encrypted(ref e) => {
-                    // S2K usage
-                    #[allow(deprecated)]
-                    if let S2K::Implicit = e.s2k() {
-                        // When the legacy implicit S2K mechanism is
-                        // in use, the symmetric algorithm octet below
-                        // takes the place of the S2K usage octet.
+                    if let (Some(aead_algo), Some(aead_iv)) =
+                        (e.aead_algo(), e.aead_iv())
+                    {
+                        o.write_all(&[
+                            253, // S2K usage.
+                            // No Parameter length for v4 packets.
+                            e.algo().into(),
+                            aead_algo.into(),
+                        ])?;
+                        e.s2k().serialize(o)?;
+                        o.write_all(aead_iv)?;
+                        o.write_all(e.raw_ciphertext())?;
                     } else {
-                        write_byte(o, match e.checksum() {
-                            Some(SecretKeyChecksum::SHA1) => 254,
-                            Some(SecretKeyChecksum::Sum16) => 255,
-                            None => return Err(Error::InvalidOperation(
-                                "In Key4 packets, encrypted secret keys must be \
-                                 checksummed".into()).into()),
-                        })?;
+                        // S2K usage
+                        #[allow(deprecated)]
+                        if let S2K::Implicit = e.s2k() {
+                            // When the legacy implicit S2K mechanism is
+                            // in use, the symmetric algorithm octet below
+                            // takes the place of the S2K usage octet.
+                        } else {
+                            write_byte(o, match e.checksum() {
+                                Some(SecretKeyChecksum::SHA1) => 254,
+                                Some(SecretKeyChecksum::Sum16) => 255,
+                                None => return Err(Error::InvalidOperation(
+                                    "In Key4 packets, CFB encrypted secret keys must be \
+                                     checksummed".into()).into()),
+                            })?;
+                        }
+                        write_byte(o, e.algo().into())?;
+                        e.s2k().serialize(o)?;
+                        o.write_all(e.raw_ciphertext())?;
                     }
-                    write_byte(o, e.algo().into())?;
-                    e.s2k().serialize(o)?;
-                    o.write_all(e.raw_ciphertext())?;
                 },
             }
         }
@@ -2049,7 +2425,9 @@ impl<P, R> NetLength for Key4<P, R>
                     SecretKeyMaterial::Encrypted(ref e) =>
                         matches!(e.s2k(), S2K::Implicit)
                         .then_some(0).unwrap_or(1)
+                        + if e.aead_algo().is_some() { 1 } else { 0 }
                         + e.s2k().serialized_len()
+                        + e.aead_iv().map(|iv| iv.len()).unwrap_or(0)
                         + e.raw_ciphertext().len(),
                 }
             } else {
@@ -2059,6 +2437,121 @@ impl<P, R> NetLength for Key4<P, R>
 }
 
 impl<P, R> MarshalInto for Key4<P, R>
+    where P: key::KeyParts,
+          R: key::KeyRole,
+{
+    fn serialized_len(&self) -> usize {
+        self.net_len()
+    }
+
+    fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
+        generic_serialize_into(self, MarshalInto::serialized_len(self), buf)
+    }
+}
+
+impl<P, R> seal::Sealed for Key6<P, R>
+    where P: key::KeyParts,
+          R: key::KeyRole,
+{}
+
+impl<P, R> Marshal for Key6<P, R>
+    where P: key::KeyParts,
+          R: key::KeyRole,
+{
+    fn serialize(&self, o: &mut dyn io::Write) -> Result<()> {
+        let have_secret_key = P::significant_secrets() && self.has_secret();
+
+        write_byte(o, 6)?; // Version.
+        write_be_u32(o, self.creation_time_raw().into())?;
+        write_byte(o, self.pk_algo().into())?;
+        write_be_u32(o, self.mpis().serialized_len() as u32)?;
+        self.mpis().serialize(o)?;
+
+        if have_secret_key {
+            use crypto::mpi::SecretKeyChecksum;
+            match self.optional_secret().unwrap() {
+                SecretKeyMaterial::Unencrypted(u) => u.map(|mpis| {
+                    write_byte(o, 0)?; // S2K usage.
+                    mpis.serialize(o)
+                })?,
+                SecretKeyMaterial::Encrypted(e) => {
+                    if let (Some(aead_algo), Some(aead_iv)) =
+                        (e.aead_algo(), e.aead_iv())
+                    {
+                        o.write_all(&[
+                            253, // S2K usage.
+                            (1 + 1 + 1 + e.s2k().serialized_len() + aead_iv.len())
+                                .try_into().unwrap_or(0),
+                            e.algo().into(),
+                            aead_algo.into(),
+                            e.s2k().serialized_len().try_into().unwrap_or(0),
+                        ])?;
+                        e.s2k().serialize(o)?;
+                        o.write_all(aead_iv)?;
+                        o.write_all(e.raw_ciphertext())?;
+                    } else {
+                        o.write_all(&[
+                            // S2K usage.
+                            match e.checksum() {
+                                Some(SecretKeyChecksum::SHA1) => 254,
+                                Some(SecretKeyChecksum::Sum16) => 255,
+                                None => return Err(Error::InvalidOperation(
+                                    "In Key6 packets, CFB encrypted secret keys \
+                                     must be checksummed".into()).into()),
+                            },
+                            // Parameter length octet.
+                            (1 + 1 + e.s2k().serialized_len()
+                             + e.cfb_iv_len())
+                                .try_into().unwrap_or(0),
+                            // Cipher octet.
+                            e.algo().into(),
+                            // S2k length octet.
+                            e.s2k().serialized_len().try_into().unwrap_or(0),
+                        ])?;
+                        e.s2k().serialize(o)?;
+                        o.write_all(e.raw_ciphertext())?;
+                    }
+                },
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl<P, R> NetLength for Key6<P, R>
+    where P: key::KeyParts,
+          R: key::KeyRole,
+{
+    fn net_len(&self) -> usize {
+        let have_secret_key = P::significant_secrets() && self.has_secret();
+
+        1 // Version.
+            + 4 // Creation time.
+            + 1 // PK algo.
+            + 4 // Size of the public key material.
+            + self.mpis().serialized_len()
+            + if have_secret_key {
+                1 // S2K method octet.
+                    + match self.optional_secret().unwrap() {
+                        SecretKeyMaterial::Unencrypted(u) =>
+                            u.map(|mpis| mpis.serialized_len()),
+                        SecretKeyMaterial::Encrypted(e) =>
+                            1 // Parameter length octet.
+                            + 1 // Cipher octet
+                            + if e.aead_algo().is_some() { 1 } else { 0 }
+                            + 1 // S2K length octet
+                            + e.s2k().serialized_len()
+                            + e.aead_iv().map(|iv| iv.len()).unwrap_or(0)
+                            + e.raw_ciphertext().len(),
+                }
+            } else {
+                0
+            }
+    }
+}
+
+impl<P, R> MarshalInto for Key6<P, R>
     where P: key::KeyParts,
           R: key::KeyRole,
 {
@@ -2443,6 +2936,16 @@ impl Marshal for PKESK {
     fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
         match self {
             PKESK::V3(ref p) => p.serialize(o),
+            PKESK::V6(p) => p.serialize(o),
+        }
+    }
+}
+
+impl NetLength for PKESK {
+    fn net_len(&self) -> usize {
+        match self {
+            PKESK::V3(p) => p.net_len(),
+            PKESK::V6(p) => p.net_len(),
         }
     }
 }
@@ -2451,12 +2954,15 @@ impl MarshalInto for PKESK {
     fn serialized_len(&self) -> usize {
         match self {
             PKESK::V3(ref p) => p.serialized_len(),
+            PKESK::V6(p) => p.serialized_len(),
         }
     }
 
     fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
         match self {
             PKESK::V3(p) =>
+                generic_serialize_into(p, MarshalInto::serialized_len(p), buf),
+            PKESK::V6(p) =>
                 generic_serialize_into(p, MarshalInto::serialized_len(p), buf),
         }
     }
@@ -2466,7 +2972,8 @@ impl seal::Sealed for PKESK3 {}
 impl Marshal for PKESK3 {
     fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
         write_byte(o, 3)?; // Version.
-        (self.recipient() as &dyn Marshal).serialize(o)?;
+        let wildcard = KeyID::wildcard();
+        (self.recipient().unwrap_or(&wildcard) as &dyn Marshal).serialize(o)?;
         write_byte(o, self.pk_algo().into())?;
         self.esk().serialize(o)?;
 
@@ -2493,12 +3000,59 @@ impl MarshalInto for PKESK3 {
     }
 }
 
+impl seal::Sealed for PKESK6 {}
+impl Marshal for PKESK6 {
+    fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
+        write_byte(o, 6)?; // Version.
+        if let Some(recipient) = self.recipient() {
+             // Recipient length.
+            write_byte(o, ((recipient as &dyn MarshalInto).serialized_len() + 1) as u8)?;
+            match recipient {
+                Fingerprint::V4(_) => write_byte(o, 4)?,
+                Fingerprint::V6(_) => write_byte(o, 6)?,
+                Fingerprint::Unknown { version, .. } =>
+                    write_byte(o, version.unwrap_or(0xff))?,
+            }
+            (recipient as &dyn Marshal).serialize(o)?;
+        } else {
+            // No recipient.
+            write_byte(o, 0)?;
+        }
+
+        write_byte(o, self.pk_algo().into())?;
+        self.esk().serialize(o)?;
+
+        Ok(())
+    }
+}
+
+impl NetLength for PKESK6 {
+    fn net_len(&self) -> usize {
+        1 // Version.
+            + 1 // Recipient length.
+            // Recipient's versioned fingerprint, if any:
+            + self.recipient().map(|r| r.as_bytes().len() + 1).unwrap_or(0)
+            + 1 // Algo.
+            + self.esk().serialized_len()
+    }
+}
+
+impl MarshalInto for PKESK6 {
+    fn serialized_len(&self) -> usize {
+        self.net_len()
+    }
+
+    fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
+        generic_serialize_into(self, MarshalInto::serialized_len(self), buf)
+    }
+}
+
 impl seal::Sealed for SKESK {}
 impl Marshal for SKESK {
     fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
         match self {
             SKESK::V4(ref s) => s.serialize(o),
-            SKESK::V5(ref s) => s.serialize(o),
+            SKESK::V6(ref s) => s.serialize(o),
         }
     }
 }
@@ -2507,7 +3061,7 @@ impl NetLength for SKESK {
     fn net_len(&self) -> usize {
         match self {
             SKESK::V4(ref s) => s.net_len(),
-            SKESK::V5(ref s) => s.net_len(),
+            SKESK::V6(ref s) => s.net_len(),
         }
     }
 }
@@ -2516,7 +3070,7 @@ impl MarshalInto for SKESK {
     fn serialized_len(&self) -> usize {
         match self {
             SKESK::V4(ref s) => s.serialized_len(),
-            SKESK::V5(ref s) => s.serialized_len(),
+            SKESK::V6(ref s) => s.serialized_len(),
         }
     }
 
@@ -2524,7 +3078,7 @@ impl MarshalInto for SKESK {
         match self {
             SKESK::V4(s) =>
                 generic_serialize_into(s, MarshalInto::serialized_len(s), buf),
-            SKESK::V5(s) =>
+            SKESK::V6(s) =>
                 generic_serialize_into(s, MarshalInto::serialized_len(s), buf),
         }
     }
@@ -2560,36 +3114,44 @@ impl MarshalInto for SKESK4 {
     }
 }
 
-impl seal::Sealed for SKESK5 {}
-impl Marshal for SKESK5 {
+impl seal::Sealed for SKESK6 {}
+impl Marshal for SKESK6 {
     fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
-        write_byte(o, 5)?; // Version.
+        let s2k_len = self.s2k().serialized_len();
+
+        write_byte(o, 6)?; // Version.
+        // Parameter octet count.
+        write_byte(o, (1   // Symmetric algorithm.
+                       + 1 // AEAD mode.
+                       + 1 // S2K octet count.
+                       + s2k_len
+                       + self.aead_iv().len()) as u8)?;
         write_byte(o, self.symmetric_algo().into())?;
         write_byte(o, self.aead_algo().into())?;
+        // S2K octet count.
+        write_byte(o, s2k_len as u8)?;
         self.s2k().serialize(o)?;
-        if let Ok(iv) = self.aead_iv() {
-            o.write_all(iv)?;
-        }
-        o.write_all(self.raw_esk())?;
-        o.write_all(self.aead_digest())?;
+        o.write_all(self.aead_iv())?;
+        o.write_all(self.esk())?;
 
         Ok(())
     }
 }
 
-impl NetLength for SKESK5 {
+impl NetLength for SKESK6 {
     fn net_len(&self) -> usize {
         1 // Version.
+            + 1 // Parameter octet count.
             + 1 // Cipher algo.
             + 1 // AEAD algo.
+            + 1 // S2K octet count.
             + self.s2k().serialized_len()
-            + self.aead_iv().map(|iv| iv.len()).unwrap_or(0)
-            + self.raw_esk().len()
-            + self.aead_digest().len()
+            + self.aead_iv().len()
+            + self.esk().len()
     }
 }
 
-impl MarshalInto for SKESK5 {
+impl MarshalInto for SKESK6 {
     fn serialized_len(&self) -> usize {
         self.net_len()
     }
@@ -2601,7 +3163,36 @@ impl MarshalInto for SKESK5 {
 
 impl seal::Sealed for SEIP {}
 impl Marshal for SEIP {
-    /// Writes a serialized version of the specified `SEIP`
+    fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
+        match self {
+            SEIP::V1(p) => p.serialize(o),
+            SEIP::V2(p) => p.serialize(o),
+        }
+    }
+}
+
+impl NetLength for SEIP {
+    fn net_len(&self) -> usize {
+        match self {
+            SEIP::V1(p) => p.net_len(),
+            SEIP::V2(p) => p.net_len(),
+        }
+    }
+}
+
+impl MarshalInto for SEIP {
+    fn serialized_len(&self) -> usize {
+        self.net_len()
+    }
+
+    fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
+        generic_serialize_into(self, MarshalInto::serialized_len(self), buf)
+    }
+}
+
+impl seal::Sealed for SEIP1 {}
+impl Marshal for SEIP1 {
+    /// Writes a serialized version of the specified `SEIP1`
     /// packet to `o`.
     ///
     /// # Errors
@@ -2612,7 +3203,7 @@ impl Marshal for SEIP {
     fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
         match self.body() {
             Body::Unprocessed(bytes) => {
-                o.write_all(&[self.version()])?;
+                o.write_all(&[1])?;
                 o.write_all(bytes)?;
                 Ok(())
             },
@@ -2623,7 +3214,7 @@ impl Marshal for SEIP {
     }
 }
 
-impl NetLength for SEIP {
+impl NetLength for SEIP1 {
     fn net_len(&self) -> usize {
         match self.body() {
             Body::Unprocessed(bytes) => 1 /* Version */ + bytes.len(),
@@ -2632,7 +3223,65 @@ impl NetLength for SEIP {
     }
 }
 
-impl MarshalInto for SEIP {
+impl MarshalInto for SEIP1 {
+    fn serialized_len(&self) -> usize {
+        self.net_len()
+    }
+
+    fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
+        generic_serialize_into(self, MarshalInto::serialized_len(self), buf)
+    }
+}
+
+impl SEIP2 {
+    /// Writes the headers of the `SEIP2` data packet to `o`.
+    fn serialize_headers(&self, o: &mut dyn std::io::Write) -> Result<()> {
+        o.write_all(&[2, // Version.
+                      self.symmetric_algo().into(),
+                      self.aead().into(),
+                      self.chunk_size().trailing_zeros() as u8 - 6])?;
+        o.write_all(self.salt())?;
+        Ok(())
+    }
+}
+
+impl seal::Sealed for SEIP2 {}
+impl Marshal for SEIP2 {
+    /// Writes a serialized version of the specified `SEIPv2`
+    /// packet to `o`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::InvalidOperation` if this packet has children.
+    /// To construct an encrypted message, use
+    /// `serialize::stream::Encryptor`.
+    fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
+        match self.body() {
+            Body::Unprocessed(bytes) => {
+                self.serialize_headers(o)?;
+                o.write_all(bytes)?;
+                Ok(())
+            },
+            _ => Err(Error::InvalidOperation(
+                "Cannot encrypt, use serialize::stream::Encryptor".into())
+                     .into()),
+        }
+    }
+}
+
+impl NetLength for SEIP2 {
+    fn net_len(&self) -> usize {
+        match self.body() {
+            Body::Unprocessed(bytes) =>
+                4 // Headers.
+                + self.salt().len()
+                + bytes.len(),
+            _ => 0,
+        }
+    }
+}
+
+impl MarshalInto for SEIP2 {
     fn serialized_len(&self) -> usize {
         self.net_len()
     }
@@ -2666,78 +3315,21 @@ impl MarshalInto for MDC {
     }
 }
 
-impl seal::Sealed for AED {}
-impl Marshal for AED {
+impl seal::Sealed for Padding {}
+impl Marshal for Padding {
     fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
-        match self {
-            AED::V1(ref p) => p.serialize(o),
-        }
-    }
-}
-
-impl MarshalInto for AED {
-    fn serialized_len(&self) -> usize {
-        match self {
-            AED::V1(ref p) => p.serialized_len(),
-        }
-    }
-
-    fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
-        match self {
-            AED::V1(ref p) => p.serialize_into(buf),
-        }
-    }
-}
-
-impl AED1 {
-    /// Writes the headers of the `AED` data packet to `o`.
-    fn serialize_headers(&self, o: &mut dyn std::io::Write) -> Result<()> {
-        o.write_all(&[1, // Version.
-                      self.symmetric_algo().into(),
-                      self.aead().into(),
-                      self.chunk_size().trailing_zeros() as u8 - 6])?;
-        o.write_all(self.iv())?;
+        o.write_all(self.value())?;
         Ok(())
     }
 }
 
-impl seal::Sealed for AED1 {}
-impl Marshal for AED1 {
-    /// Writes a serialized version of the specified `AED`
-    /// packet to `o`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::InvalidOperation` if this packet has children.
-    /// To construct an encrypted message, use
-    /// `serialize::stream::Encryptor`.
-    fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
-        match self.body() {
-            Body::Unprocessed(bytes) => {
-                self.serialize_headers(o)?;
-                o.write_all(bytes)?;
-                Ok(())
-            },
-            _ => Err(Error::InvalidOperation(
-                "Cannot encrypt, use serialize::stream::Encryptor".into())
-                     .into()),
-        }
-    }
-}
-
-impl NetLength for AED1 {
+impl NetLength for Padding {
     fn net_len(&self) -> usize {
-        match self.body() {
-            Body::Unprocessed(bytes) =>
-                4 // Headers.
-                + self.iv().len()
-                + bytes.len(),
-            _ => 0,
-        }
+        self.value().len()
     }
 }
 
-impl MarshalInto for AED1 {
+impl MarshalInto for Padding {
     fn serialized_len(&self) -> usize {
         self.net_len()
     }
@@ -2746,7 +3338,7 @@ impl MarshalInto for AED1 {
         generic_serialize_into(self, MarshalInto::serialized_len(self), buf)
     }
 }
-
+
 impl Serialize for Packet {}
 impl seal::Sealed for Packet {}
 impl Marshal for Packet {
@@ -2788,7 +3380,7 @@ impl Marshal for Packet {
             Packet::SEIP(ref p) => p.serialize(o),
             #[allow(deprecated)]
             Packet::MDC(ref p) => p.serialize(o),
-            Packet::AED(ref p) => p.serialize(o),
+            Packet::Padding(p) => p.serialize(o),
         }
     }
 
@@ -2830,7 +3422,7 @@ impl Marshal for Packet {
             Packet::SEIP(ref p) => p.export(o),
             #[allow(deprecated)]
             Packet::MDC(ref p) => p.export(o),
-            Packet::AED(ref p) => p.export(o),
+            Packet::Padding(p) => p.export(o),
         }
     }
 }
@@ -2856,7 +3448,7 @@ impl NetLength for Packet {
             Packet::SEIP(ref p) => p.net_len(),
             #[allow(deprecated)]
             Packet::MDC(ref p) => p.net_len(),
-            Packet::AED(ref p) => p.net_len(),
+            Packet::Padding(p) => p.net_len(),
         }
     }
 }
@@ -2886,7 +3478,6 @@ impl MarshalInto for Packet {
 /// [`openpgp::Packet`]: super::Packet
 /// [`packet::Signature`]: crate::packet::Signature
 #[allow(dead_code)]
-#[allow(clippy::upper_case_acronyms)]
 enum PacketRef<'a> {
     /// Unknown packet.
     Unknown(&'a packet::Unknown),
@@ -2922,16 +3513,16 @@ enum PacketRef<'a> {
     SEIP(&'a packet::SEIP),
     /// Modification detection code packet.
     MDC(&'a packet::MDC),
-    /// AEAD Encrypted Data Packet.
-    AED(&'a packet::AED),
+    /// Padding packet.
+    Padding(&'a packet::Padding),
 }
 
 impl<'a> PacketRef<'a> {
     /// Returns the `PacketRef's` corresponding OpenPGP tag.
     ///
-    /// Tags are explained in [Section 4.3 of RFC 4880].
+    /// Tags are explained in [Section 5 of RFC 9580].
     ///
-    ///   [Section 4.3 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-4.3
+    ///   [Section 5 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5
     fn tag(&self) -> packet::Tag {
         match self {
             PacketRef::Unknown(packet) => packet.tag(),
@@ -2951,7 +3542,7 @@ impl<'a> PacketRef<'a> {
             PacketRef::SKESK(_) => Tag::SKESK,
             PacketRef::SEIP(_) => Tag::SEIP,
             PacketRef::MDC(_) => Tag::MDC,
-            PacketRef::AED(_) => Tag::AED,
+            PacketRef::Padding(_) => Tag::Padding,
         }
     }
 }
@@ -2996,7 +3587,7 @@ impl<'a> Marshal for PacketRef<'a> {
             PacketRef::SKESK(p) => p.serialize(o),
             PacketRef::SEIP(p) => p.serialize(o),
             PacketRef::MDC(p) => p.serialize(o),
-            PacketRef::AED(p) => p.serialize(o),
+            PacketRef::Padding(p) => p.serialize(o),
         }
     }
 
@@ -3037,7 +3628,7 @@ impl<'a> Marshal for PacketRef<'a> {
             PacketRef::SKESK(p) => p.export(o),
             PacketRef::SEIP(p) => p.export(o),
             PacketRef::MDC(p) => p.export(o),
-            PacketRef::AED(p) => p.export(o),
+            PacketRef::Padding(p) => p.export(o),
         }
     }
 }
@@ -3062,7 +3653,7 @@ impl<'a> NetLength for PacketRef<'a> {
             PacketRef::SKESK(p) => p.net_len(),
             PacketRef::SEIP(p) => p.net_len(),
             PacketRef::MDC(p) => p.net_len(),
-            PacketRef::AED(p) => p.net_len(),
+            PacketRef::Padding(p) => p.net_len(),
         }
     }
 }
@@ -3126,25 +3717,25 @@ impl seal::Sealed for Message {}
 impl Marshal for Message {
     /// Writes a serialized version of the specified `Message` to `o`.
     fn serialize(&self, o: &mut dyn std::io::Write) -> Result<()> {
-        (self.deref() as &dyn Marshal).serialize(o)
+        Marshal::serialize(self.packets(), o)
     }
 }
 
 impl SerializeInto for Message {}
 impl MarshalInto for Message {
     fn serialized_len(&self) -> usize {
-        (self.deref() as &dyn MarshalInto).serialized_len()
+        MarshalInto::serialized_len(self.packets())
     }
 
     fn serialize_into(&self, buf: &mut [u8]) -> Result<usize> {
-        (self.deref() as &dyn MarshalInto).serialize_into(buf)
+        MarshalInto::serialize_into(self.packets(), buf)
     }
 
     fn export_into(&self, buf: &mut [u8]) -> Result<usize> {
-        (self.deref() as &dyn MarshalInto).export_into(buf)
+        MarshalInto::export_into(self.packets(), buf)
     }
 }
-
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -3209,25 +3800,25 @@ mod test {
         // forms may be different.
 
         let filenames = [
-            "literal-mode-b.gpg",
-            "literal-mode-t-partial-body.gpg",
+            "literal-mode-b.pgp",
+            "literal-mode-t-partial-body.pgp",
 
-            "sig.gpg",
+            "sig.pgp",
 
-            "public-key-bare.gpg",
-            "public-subkey-bare.gpg",
-            "userid-bare.gpg",
+            "public-key-bare.pgp",
+            "public-subkey-bare.pgp",
+            "userid-bare.pgp",
 
-            "s2k/mode-0-password-1234.gpg",
-            "s2k/mode-0-password-1234.gpg",
-            "s2k/mode-1-password-123456-1.gpg",
-            "s2k/mode-1-password-foobar-2.gpg",
-            "s2k/mode-3-aes128-password-13-times-0123456789.gpg",
-            "s2k/mode-3-aes192-password-123.gpg",
-            "s2k/mode-3-encrypted-key-password-bgtyhn.gpg",
-            "s2k/mode-3-password-9876-2.gpg",
-            "s2k/mode-3-password-qwerty-1.gpg",
-            "s2k/mode-3-twofish-password-13-times-0123456789.gpg",
+            "s2k/mode-0-password-1234.pgp",
+            "s2k/mode-0-password-1234.pgp",
+            "s2k/mode-1-password-123456-1.pgp",
+            "s2k/mode-1-password-foobar-2.pgp",
+            "s2k/mode-3-aes128-password-13-times-0123456789.pgp",
+            "s2k/mode-3-aes192-password-123.pgp",
+            "s2k/mode-3-encrypted-key-password-bgtyhn.pgp",
+            "s2k/mode-3-password-9876-2.pgp",
+            "s2k/mode-3-password-qwerty-1.pgp",
+            "s2k/mode-3-twofish-password-13-times-0123456789.pgp",
         ];
 
         for filename in filenames.iter() {
@@ -3265,11 +3856,11 @@ mod test {
         // This is an variant of serialize_test_1 that tests the
         // unknown packet serializer.
         let filenames = [
-            "compressed-data-algo-1.gpg",
-            "compressed-data-algo-2.gpg",
-            "compressed-data-algo-3.gpg",
-            "recursive-2.gpg",
-            "recursive-3.gpg",
+            "compressed-data-algo-1.pgp",
+            "compressed-data-algo-2.pgp",
+            "compressed-data-algo-3.pgp",
+            "recursive-2.pgp",
+            "recursive-3.pgp",
         ];
 
         for filename in filenames.iter() {
@@ -3304,11 +3895,11 @@ mod test {
         // compares the serialized data, but serialize_test_1 doesn't
         // work if the content is non-deterministic.
         let filenames = [
-            "compressed-data-algo-1.gpg",
-            "compressed-data-algo-2.gpg",
-            "compressed-data-algo-3.gpg",
-            "recursive-2.gpg",
-            "recursive-3.gpg",
+            "compressed-data-algo-1.pgp",
+            "compressed-data-algo-2.pgp",
+            "compressed-data-algo-3.pgp",
+            "recursive-2.pgp",
+            "recursive-3.pgp",
         ];
 
         for filename in filenames.iter() {
@@ -3377,7 +3968,7 @@ mod test {
     // reparse them, and make sure we get the same result.
     #[test]
     fn serialize_test_3() {
-        use crate::types::DataFormat::Text as T;
+        use crate::types::DataFormat::Unicode as T;
 
         // serialize_test_1 and serialize_test_2 parse a byte stream.
         // This tests creates the message, and then serializes and
@@ -3402,13 +3993,13 @@ mod test {
         let mut six = Literal::new(T);
         six.set_body(b"six".to_vec());
 
-        let mut top_level = Vec::new();
-        top_level.push(
+        let top_level = vec![
             CompressedData::new(CompressionAlgorithm::Uncompressed)
                 .push(one.clone().into())
                 .push(two.clone().into())
-                .into());
-        top_level.push(three.clone().into());
+                .into(),
+            three.clone().into(),
+        ];
         messages.push(top_level);
 
         // 1: CompressedData(CompressedData { algo: 0 })
@@ -3418,8 +4009,7 @@ mod test {
         //  2: CompressedData(CompressedData { algo: 0 })
         //   1: Literal(Literal { body: "three (5 bytes)" })
         //   2: Literal(Literal { body: "four (4 bytes)" })
-        let mut top_level = Vec::new();
-        top_level.push(
+        let top_level = vec![
             CompressedData::new(CompressionAlgorithm::Uncompressed)
                 .push(CompressedData::new(CompressionAlgorithm::Uncompressed)
                       .push(one.clone().into())
@@ -3429,7 +4019,8 @@ mod test {
                       .push(three.clone().into())
                       .push(four.clone().into())
                       .into())
-                .into());
+                .into(),
+        ];
         messages.push(top_level);
 
         // 1: CompressedData(CompressedData { algo: 0 })
@@ -3442,8 +4033,7 @@ mod test {
         //   1: CompressedData(CompressedData { algo: 0 })
         //    1: Literal(Literal { body: "three (5 bytes)" })
         //   2: Literal(Literal { body: "four (4 bytes)" })
-        let mut top_level = Vec::new();
-        top_level.push(
+        let top_level = vec![
             CompressedData::new(CompressionAlgorithm::Uncompressed)
                 .push(CompressedData::new(CompressionAlgorithm::Uncompressed)
                     .push(CompressedData::new(CompressionAlgorithm::Uncompressed)
@@ -3459,7 +4049,8 @@ mod test {
                         .into())
                     .push(four.clone().into())
                     .into())
-                .into());
+                .into(),
+        ];
         messages.push(top_level);
 
         // 1: CompressedData(CompressedData { algo: 0 })
@@ -3470,21 +4061,18 @@ mod test {
         // 4: CompressedData(CompressedData { algo: 0 })
         //  1: Literal(Literal { body: "five (4 bytes)" })
         //  2: Literal(Literal { body: "six (3 bytes)" })
-        let mut top_level = Vec::new();
-        top_level.push(
+        let top_level = vec![
             CompressedData::new(CompressionAlgorithm::Uncompressed)
                 .push(one.clone().into())
                 .push(two.clone().into())
-                .into());
-        top_level.push(
-            three.clone().into());
-        top_level.push(
-            four.clone().into());
-        top_level.push(
+                .into(),
+            three.clone().into(),
+            four.clone().into(),
             CompressedData::new(CompressionAlgorithm::Uncompressed)
                 .push(five.into())
                 .push(six.into())
-                .into());
+                .into(),
+        ];
         messages.push(top_level);
 
         // 1: UserID(UserID { value: "Foo" })

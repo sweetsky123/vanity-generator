@@ -283,14 +283,16 @@ impl fmt::Debug for Protected {
 /// # Examples
 ///
 /// ```rust
+/// # fn main() -> sequoia_openpgp::Result<()> {
 /// use sequoia_openpgp::crypto::mem::Encrypted;
 ///
-/// let e = Encrypted::new(vec![0, 1, 2].into());
+/// let e = Encrypted::new(vec![0, 1, 2].into())?;
 /// e.map(|p| {
 ///     // e is temporarily decrypted and made available to the closure.
 ///     assert_eq!(p.as_ref(), &[0, 1, 2]);
 ///     // p is cleared once the function returns.
 /// });
+/// # Ok(()) }
 /// ```
 #[derive(Clone, Debug)]
 pub struct Encrypted {
@@ -329,23 +331,29 @@ const ENCRYPTED_MEMORY_PAGE_SIZE: usize = 4096;
 ///
 /// Code outside of it cannot access it, because `PREKEY` is private.
 mod has_access_to_prekey {
-    use std::io::{self, Read, Write};
-    use buffered_reader::Memory;
+    use crate::Result;
     use crate::types::{AEADAlgorithm, HashAlgorithm, SymmetricAlgorithm};
     use crate::crypto::{aead, SessionKey};
-    use crate::crypto::hash::Digest;
     use super::*;
 
-    lazy_static::lazy_static! {
-        static ref PREKEY: Box<[Box<[u8]>]> = {
+    /// Returns the pre-key.
+    ///
+    /// Access to this function is restricted to this module and its
+    /// descendants.
+    fn prekey() -> Result<&'static Box<[Box<[u8]>]>> {
+        use std::sync::OnceLock;
+
+        static PREKEY: OnceLock<Result<Box<[Box<[u8]>]>>>
+            = OnceLock::new();
+        PREKEY.get_or_init(|| -> Result<Box<[Box<[u8]>]>> {
             let mut pages = Vec::new();
             for _ in 0..ENCRYPTED_MEMORY_PREKEY_PAGES {
                 let mut page = vec![0; ENCRYPTED_MEMORY_PAGE_SIZE];
-                crate::crypto::random(&mut page);
+                crate::crypto::random(&mut page)?;
                 pages.push(page.into());
             }
-            pages.into()
-        };
+            Ok(pages.into())
+        }).as_ref().map_err(|e| anyhow::anyhow!("{}", e))
     }
 
     // Algorithms used for the memory encryption.
@@ -355,126 +363,89 @@ mod has_access_to_prekey {
     // algorithms MUST be supported by the cryptographic library.
     const HASH_ALGO: HashAlgorithm = HashAlgorithm::SHA256;
     const SYMMETRIC_ALGO: SymmetricAlgorithm = SymmetricAlgorithm::AES256;
-    const AEAD_ALGO: AEADAlgorithm = AEADAlgorithm::const_default();
 
     impl Encrypted {
         /// Computes the sealing key used to encrypt the memory.
-        fn sealing_key(salt: &[u8; 32]) -> SessionKey {
+        fn sealing_key(salt: &[u8; 32]) -> Result<SessionKey> {
             let mut ctx = HASH_ALGO.context()
-                .expect("Mandatory algorithm unsupported");
+                .expect("Mandatory algorithm unsupported")
+                .for_digest();
             ctx.update(salt);
-            PREKEY.iter().for_each(|page| ctx.update(page));
+            prekey()?
+                .iter().for_each(|page| ctx.update(page));
             let mut sk: SessionKey = Protected::new(256/8).into();
             let _ = ctx.digest(&mut sk);
-            sk
+            Ok(sk)
+        }
+
+        /// Returns a zero nonce.
+        ///
+        /// The key is unique to every memory object, and we don't do
+        /// chunking.  The nonce is zero.
+        fn nonce(aead_algo: AEADAlgorithm) -> &'static [u8] {
+            const NONCE_STORE: [u8; aead::MAX_NONCE_LEN] =
+                [0u8; aead::MAX_NONCE_LEN];
+            let nonce_len = aead_algo.nonce_size()
+                .expect("Mandatory algorithm unsupported");
+            debug_assert!(nonce_len >= 8 && nonce_len <= aead::MAX_NONCE_LEN);
+            &NONCE_STORE[..nonce_len]
         }
 
         /// Encrypts the given chunk of memory.
-        pub fn new(p: Protected) -> Self {
+        pub fn new(p: Protected) -> Result<Self> {
             if DANGER_DISABLE_ENCRYPTED_MEMORY {
-                return Encrypted {
+                return Ok(Encrypted {
                     plaintext_len: p.len(),
                     ciphertext: p,
                     salt: Default::default(),
-                };
+                });
             }
 
+            let aead_algo = AEADAlgorithm::default();
             let mut salt = [0; 32];
-            crate::crypto::random(&mut salt);
+            crate::crypto::random(&mut salt)?;
             let mut ciphertext = Protected::new(
-                p.len() + 2 * AEAD_ALGO.digest_size().expect("supported"));
+                p.len() + aead_algo.digest_size().expect("supported"));
 
-            {
-                let mut encryptor =
-                    aead::Encryptor::new(SYMMETRIC_ALGO,
-                                         AEAD_ALGO,
-                                         p.len(),
-                                         CounterSchedule::default(),
-                                         Self::sealing_key(&salt),
-                                         io::Cursor::new(&mut ciphertext[..]))
-                    .expect("Mandatory algorithm unsupported");
-                encryptor.write_all(&p).unwrap();
-                encryptor.finish().unwrap();
-            }
+            aead_algo.context(SYMMETRIC_ALGO,
+                              &Self::sealing_key(&salt)?,
+                              &[],
+                              Self::nonce(aead_algo))?
+                .for_encryption()?
+                .encrypt_seal(&mut ciphertext, &p)?;
 
-            Encrypted {
+            Ok(Encrypted {
                 plaintext_len: p.len(),
                 ciphertext,
                 salt,
-            }
+            })
         }
 
         /// Maps the given function over the temporarily decrypted
         /// memory.
-        pub fn map<F, T>(&self, mut fun: F) -> T
-            where F: FnMut(&Protected) -> T
+        pub fn map<F, T>(&self, fun: F) -> T
+            where F: FnOnce(&Protected) -> T
         {
             if DANGER_DISABLE_ENCRYPTED_MEMORY {
                 return fun(&self.ciphertext);
             }
 
-            let ciphertext =
-                Memory::with_cookie(&self.ciphertext, Default::default());
+            let aead_algo = AEADAlgorithm::default();
             let mut plaintext = Protected::new(self.plaintext_len);
 
-            let mut decryptor =
-                aead::Decryptor::from_cookie_reader(
-                                     SYMMETRIC_ALGO,
-                                     AEAD_ALGO,
-                                     self.plaintext_len,
-                                     CounterSchedule::default(),
-                                     Self::sealing_key(&self.salt),
-                                     Box::new(ciphertext))
-                .expect("Mandatory algorithm unsupported");
+            let r = aead_algo.context(SYMMETRIC_ALGO,
+                              &Self::sealing_key(&self.salt).unwrap(),
+                              &[],
+                              Self::nonce(aead_algo)).unwrap()
+                .for_decryption().unwrap()
+                .decrypt_verify(&mut plaintext, &self.ciphertext);
 
             // Be careful not to leak partially decrypted plain text.
-            let r = decryptor.read_exact(&mut plaintext);
             if r.is_err() {
                 drop(plaintext); // Securely erase partial plaintext.
                 panic!("Encrypted memory modified or corrupted");
             }
             fun(&plaintext)
-        }
-    }
-
-    #[derive(Default)]
-    struct CounterSchedule {}
-
-    impl aead::Schedule for CounterSchedule {
-        fn next_chunk<F, R>(&self, index: u64, mut fun: F) -> R
-        where
-            F: FnMut(&[u8], &[u8]) -> R,
-        {
-            // The nonce is a simple counter.
-            let mut nonce_store = [0u8; aead::MAX_NONCE_LEN];
-            let nonce_len = AEAD_ALGO.nonce_size()
-                .expect("Mandatory algorithm unsupported");
-            assert!(nonce_len >= 8);
-            let nonce = &mut nonce_store[..nonce_len];
-            let index_be: [u8; 8] = index.to_be_bytes();
-            nonce[nonce_len - 8..].copy_from_slice(&index_be);
-
-            // No AAD.
-            fun(nonce, &[])
-        }
-
-        fn final_chunk<F, R>(&self, index: u64, length: u64, mut fun: F) -> R
-        where
-            F: FnMut(&[u8], &[u8]) -> R
-        {
-            // The nonce is a simple counter.
-            let mut nonce_store = [0u8; aead::MAX_NONCE_LEN];
-            let nonce_len = AEAD_ALGO.nonce_size()
-                .expect("Mandatory algorithm unsupported");
-            assert!(nonce_len >= 8);
-            let nonce = &mut nonce_store[..nonce_len];
-            let index_be: [u8; 8] = index.to_be_bytes();
-            nonce[nonce_len - 8..].copy_from_slice(&index_be);
-
-            // Plaintext bytes as AAD to prevent truncation.
-            let aad: [u8; 8] = length.to_be_bytes();
-
-            fun(nonce, &aad)
         }
     }
 }
@@ -486,9 +457,9 @@ pub fn secure_cmp(a: &[u8], b: &[u8]) -> Ordering {
         memsec::memcmp(a.as_ptr(), b.as_ptr(), min(a.len(), b.len()))
     };
     let ord2 = match ord2 {
-        1..=std::i32::MAX => Ordering::Greater,
+        1..=i32::MAX => Ordering::Greater,
         0 => Ordering::Equal,
-        std::i32::MIN..=-1 => Ordering::Less,
+        i32::MIN..=-1 => Ordering::Less,
     };
 
     if ord1 == Ordering::Equal { ord2 } else { ord1 }

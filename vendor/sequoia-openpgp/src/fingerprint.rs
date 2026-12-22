@@ -4,19 +4,21 @@ use std::fmt;
 #[cfg(test)]
 use quickcheck::{Arbitrary, Gen};
 
+use crate::Error;
 use crate::KeyHandle;
 use crate::KeyID;
+use crate::Result;
 
 /// A long identifier for certificates and keys.
 ///
 /// A `Fingerprint` uniquely identifies a public key.
 ///
-/// Currently, Sequoia supports *version 4* fingerprints and Key IDs
-/// only.  *Version 3* fingerprints and Key IDs were deprecated by
-/// [RFC 4880] in 2007.
+/// Currently, Sequoia supports *version 6* fingerprints and Key IDs,
+/// and *version 4* fingerprints and Key IDs.  *Version 3*
+/// fingerprints and Key IDs were deprecated by [RFC 4880] in 2007.
 ///
-/// Essentially, a *v4* fingerprint is a SHA-1 hash over the key's
-/// public key packet.  For details, see [Section 12.2 of RFC 4880].
+/// Essentially, a fingerprint is a hash over the key's public key
+/// packet.  For details, see [Section 5.5.4 of RFC 9580].
 ///
 /// Fingerprints are used, for example, to reference the issuing key
 /// of a signature in its [`IssuerFingerprint`] subpacket.  As a
@@ -26,14 +28,11 @@ use crate::KeyID;
 /// See also [`KeyID`] and [`KeyHandle`].
 ///
 ///   [RFC 4880]: https://tools.ietf.org/html/rfc4880
-///   [Section 12.2 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-12.2
+///   [Section 5.5.4 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.5.4
 ///   [`IssuerFingerprint`]: crate::packet::signature::subpacket::SubpacketValue::IssuerFingerprint
 ///   [birthday attack]: https://nullprogram.com/blog/2019/07/22/
 ///   [`KeyID`]: crate::KeyID
 ///   [`KeyHandle`]: crate::KeyHandle
-///
-/// Note: This enum cannot be exhaustively matched to allow future
-/// extensions.
 ///
 /// # Examples
 ///
@@ -51,15 +50,20 @@ use crate::KeyID;
 #[non_exhaustive]
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Hash)]
 pub enum Fingerprint {
-    /// A 20 byte SHA-1 hash of the public key packet as defined in the RFC.
-    V4([u8;20]),
+    /// Fingerprint of v6 certificates and keys.
+    V6([u8; 32]),
 
-    /// A v5 OpenPGP fingerprint.
-    V5([u8; 32]),
+    /// Fingerprint of v4 certificates and keys.
+    V4([u8; 20]),
 
-    /// Used for holding fingerprint data that is not a V4 fingerprint, e.g. a
-    /// V3 fingerprint (deprecated) or otherwise wrong-length data.
-    Invalid(Box<[u8]>),
+    /// Fingerprint of unknown version or shape.
+    Unknown {
+        /// Version of the fingerprint, if known.
+        version: Option<u8>,
+
+        /// Raw bytes of the fingerprint.
+        bytes: Box<[u8]>,
+    },
 }
 assert_send_and_sync!(Fingerprint);
 
@@ -71,9 +75,14 @@ impl fmt::Display for Fingerprint {
 
 impl fmt::Debug for Fingerprint {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_tuple("Fingerprint")
-            .field(&self.to_string())
-            .finish()
+        match self {
+            Fingerprint::V4(_) =>
+                write!(f, "Fingerprint::V4({})", self),
+            Fingerprint::V6(_) =>
+                write!(f, "Fingerprint::V6({})", self),
+            Fingerprint::Unknown { version, .. } =>
+                write!(f, "Fingerprint::Unknown {{ {:?}, {} }}", version, self),
+        }
     }
 }
 
@@ -98,7 +107,7 @@ impl std::str::FromStr for Fingerprint {
                 "Odd number of nibbles".into()).into());
         }
 
-        Ok(Self::from_bytes(&crate::fmt::hex::decode_pretty(s)?[..]))
+        Self::from_bytes_intern(None, &crate::fmt::hex::decode_pretty(s)?)
     }
 }
 
@@ -119,20 +128,49 @@ impl Fingerprint {
     ///     [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x01, 0x23,
     ///      0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67];
     ///
-    /// assert_eq!(Fingerprint::from_bytes(&bytes), fp);
+    /// assert_eq!(Fingerprint::from_bytes(4, &bytes)?, fp);
     /// # Ok(()) }
     /// ```
-    pub fn from_bytes(raw: &[u8]) -> Fingerprint {
-        if raw.len() == 20 {
-            let mut fp : [u8; 20] = Default::default();
-            fp.copy_from_slice(raw);
-            Fingerprint::V4(fp)
-        } else if raw.len() == 32 {
-            let mut fp: [u8; 32] = Default::default();
-            fp.copy_from_slice(raw);
-            Fingerprint::V5(fp)
-        } else {
-            Fingerprint::Invalid(raw.to_vec().into_boxed_slice())
+    pub fn from_bytes(version: u8, raw: &[u8]) -> Result<Fingerprint> {
+        Self::from_bytes_intern(Some(version), raw)
+    }
+
+    /// Like [`Fingerprint::from_bytes`], but with optional version.
+    pub(crate) fn from_bytes_intern(mut version: Option<u8>, raw: &[u8])
+                                    -> Result<Fingerprint>
+    {
+        // Apply some heuristics if no explicit version is known.
+        if version.is_none() && raw.len() == 32 {
+            version = Some(6);
+        } else if version.is_none() && raw.len() == 20 {
+            version = Some(4);
+        }
+
+        match version {
+            Some(6) => if raw.len() == 32 {
+                let mut fp: [u8; 32] = Default::default();
+                fp.copy_from_slice(raw);
+                Ok(Fingerprint::V6(fp))
+            } else {
+                Err(Error::InvalidArgument(format!(
+                    "a v6 fingerprint consists of 32 bytes, got {}",
+                    raw.len())).into())
+            },
+
+            Some(4) => if raw.len() == 20 {
+                let mut fp : [u8; 20] = Default::default();
+                fp.copy_from_slice(raw);
+                Ok(Fingerprint::V4(fp))
+            } else {
+                Err(Error::InvalidArgument(format!(
+                    "a v4 fingerprint consists of 20 bytes, got {}",
+                    raw.len())).into())
+            },
+
+            _ => Ok(Fingerprint::Unknown {
+                version,
+                bytes: raw.to_vec().into_boxed_slice(),
+            }),
         }
     }
 
@@ -157,8 +195,8 @@ impl Fingerprint {
     pub fn as_bytes(&self) -> &[u8] {
         match self {
             Fingerprint::V4(ref fp) => fp,
-            Fingerprint::V5(fp) => fp,
-            Fingerprint::Invalid(ref fp) => fp,
+            Fingerprint::V6(fp) => fp,
+            Fingerprint::Unknown { bytes, .. } => bytes,
         }
     }
 
@@ -437,7 +475,7 @@ impl Fingerprint {
             (f, KeyHandle::Fingerprint(o)) => {
                 f == o
             },
-            (Fingerprint::V4(f), KeyHandle::KeyID(KeyID::V4(o))) => {
+            (Fingerprint::V4(f), KeyHandle::KeyID(KeyID::Long(o))) => {
                 // Avoid a heap allocation by embedding our
                 // knowledge of how a v4 key ID is derived from a
                 // v4 fingerprint:
@@ -446,6 +484,13 @@ impl Fingerprint {
                 // fingerprint.
                 &f[12..] == o
             },
+
+            (Fingerprint::V6(f), KeyHandle::KeyID(KeyID::Long(o))) => {
+                // A v6 key ID are the 8 left-most octets of a v6
+                // fingerprint.
+                &f[..8] == o
+            },
+
             (f, KeyHandle::KeyID(o)) => {
                 &KeyID::from(f) == o
             },
@@ -454,16 +499,27 @@ impl Fingerprint {
 }
 
 #[cfg(test)]
+impl Fingerprint {
+    pub(crate) fn arbitrary_v4(g: &mut Gen) -> Self {
+        let mut fp = [0; 20];
+        fp.iter_mut().for_each(|p| *p = Arbitrary::arbitrary(g));
+        Fingerprint::V4(fp)
+    }
+
+    pub(crate) fn arbitrary_v6(g: &mut Gen) -> Self {
+        let mut fp = [0; 32];
+        fp.iter_mut().for_each(|p| *p = Arbitrary::arbitrary(g));
+        Fingerprint::V6(fp)
+    }
+}
+
+ #[cfg(test)]
 impl Arbitrary for Fingerprint {
     fn arbitrary(g: &mut Gen) -> Self {
         if Arbitrary::arbitrary(g) {
-            let mut fp = [0; 20];
-            fp.iter_mut().for_each(|p| *p = Arbitrary::arbitrary(g));
-            Fingerprint::V4(fp)
+            Self::arbitrary_v4(g)
         } else {
-            let mut fp = [0; 32];
-            fp.iter_mut().for_each(|p| *p = Arbitrary::arbitrary(g));
-            Fingerprint::V5(fp)
+            Self::arbitrary_v6(g)
         }
     }
 }
@@ -486,7 +542,7 @@ mod tests {
         let fp = "0123 4567 89AB CDEF 0123 4567 89AB CDEF \
                   0123 4567 89AB CDEF 0123 4567 89AB CDEF"
             .parse::<Fingerprint>()?;
-        assert!(matches!(&fp, Fingerprint::V5(_)));
+        assert!(matches!(&fp, Fingerprint::V6(_)));
         assert_eq!(format!("{:X}", fp), "0123456789ABCDEF0123456789ABCDEF\
                                          0123456789ABCDEF0123456789ABCDEF");
         assert_eq!(format!("{:x}", fp), "0123456789abcdef0123456789abcdef\

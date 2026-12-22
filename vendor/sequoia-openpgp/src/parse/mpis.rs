@@ -10,18 +10,24 @@ use crate::{
     HashAlgorithm,
 };
 use crate::types::Curve;
-use crate::crypto::mpi::{self, MPI, ProtectedMPI};
+use crate::crypto::{
+    mem::Protected,
+    mpi::{self, MPI, ProtectedMPI},
+};
 use crate::parse::{
     PacketHeaderParser,
     Cookie,
 };
 
+#[cfg(doc)]
+use crate::crypto::mpi::SecretKeyMaterial;
+
 impl mpi::PublicKey {
     /// Parses a set of OpenPGP MPIs representing a public key.
     ///
-    /// See [Section 3.2 of RFC 4880] for details.
+    /// See [Section 3.2 of RFC 9580] for details.
     ///
-    ///   [Section 3.2 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3.2
+    ///   [Section 3.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.2
     pub fn parse<R: Read + Send + Sync>(algo: PublicKeyAlgorithm, reader: R) -> Result<Self>
     {
         let bio = buffered_reader::Generic::with_cookie(
@@ -32,9 +38,9 @@ impl mpi::PublicKey {
 
     /// Parses a set of OpenPGP MPIs representing a public key.
     ///
-    /// See [Section 3.2 of RFC 4880] for details.
+    /// See [Section 3.2 of RFC 9580] for details.
     ///
-    ///   [Section 3.2 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3.2
+    ///   [Section 3.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.2
     pub(crate) fn _parse(
         algo: PublicKeyAlgorithm,
         php: &mut PacketHeaderParser<'_>)
@@ -130,6 +136,96 @@ impl mpi::PublicKey {
                 })
             }
 
+            X25519 => {
+                let mut u = [0; 32];
+                php.parse_bytes_into("x25519_public", &mut u)?;
+                Ok(mpi::PublicKey::X25519 { u })
+            },
+
+            X448 => {
+                let mut u = [0; 56];
+                php.parse_bytes_into("x448_public", &mut u)?;
+                Ok(mpi::PublicKey::X448 { u: Box::new(u) })
+            },
+
+            Ed25519 => {
+                let mut a = [0; 32];
+                php.parse_bytes_into("ed25519_public", &mut a)?;
+                Ok(mpi::PublicKey::Ed25519 { a })
+            },
+
+            Ed448 => {
+                let mut a = [0; 57];
+                php.parse_bytes_into("ed448_public", &mut a)?;
+                Ok(mpi::PublicKey::Ed448 { a: Box::new(a) })
+            },
+
+            MLDSA65_Ed25519 => Ok(mpi::PublicKey::MLDSA65_Ed25519 {
+                eddsa: {
+                    let mut a = Box::new([0; 32]);
+                    php.parse_bytes_into("ed25519_public", &mut a[..])?;
+                    a
+                },
+                mldsa: {
+                    let mut a = Box::new([0; 1952]);
+                    php.parse_bytes_into("mldsa65_public", &mut a[..])?;
+                    a
+                },
+            }),
+
+            MLDSA87_Ed448 => Ok(mpi::PublicKey::MLDSA87_Ed448 {
+                eddsa: {
+                    let mut a = Box::new([0; 57]);
+                    php.parse_bytes_into("ed448_public", &mut a[..])?;
+                    a
+                },
+                mldsa: {
+                    let mut a = Box::new([0; 2592]);
+                    php.parse_bytes_into("mldsa87_public", &mut a[..])?;
+                    a
+                },
+            }),
+
+            SLHDSA128s => Ok(mpi::PublicKey::SLHDSA128s {
+                public: {
+                    let mut a = [0; 32];
+                    php.parse_bytes_into("public", &mut a[..])?;
+                    a
+                },
+            }),
+
+            SLHDSA128f => Ok(mpi::PublicKey::SLHDSA128f {
+                public: {
+                    let mut a = [0; 32];
+                    php.parse_bytes_into("public", &mut a[..])?;
+                    a
+                },
+            }),
+
+            SLHDSA256s => Ok(mpi::PublicKey::SLHDSA256s {
+                public: {
+                    let mut a = Box::new([0; 64]);
+                    php.parse_bytes_into("public", &mut a[..])?;
+                    a
+                },
+            }),
+
+            MLKEM768_X25519 => {
+                let mut ecdh = Box::new([0; 32]);
+                php.parse_bytes_into("x25519_public", ecdh.as_mut())?;
+                let mut mlkem = Box::new([0; 1184]);
+                php.parse_bytes_into("mlkem768_public", mlkem.as_mut())?;
+                Ok(mpi::PublicKey::MLKEM768_X25519 { ecdh, mlkem })
+            },
+
+            MLKEM1024_X448 => {
+                let mut ecdh = Box::new([0; 56]);
+                php.parse_bytes_into("x448_public", ecdh.as_mut())?;
+                let mut mlkem = Box::new([0; 1568]);
+                php.parse_bytes_into("mlkem1024_public", mlkem.as_mut())?;
+                Ok(mpi::PublicKey::MLKEM1024_X448 { ecdh, mlkem })
+            },
+
             Unknown(_) | Private(_) => {
                 let mut mpis = Vec::new();
                 while let Ok(mpi) = MPI::parse("unknown_len",
@@ -179,9 +275,9 @@ impl mpi::SecretKeyMaterial {
 
     /// Parses a set of OpenPGP MPIs representing a secret key.
     ///
-    /// See [Section 3.2 of RFC 4880] for details.
+    /// See [Section 3.2 of RFC 9580] for details.
     ///
-    ///   [Section 3.2 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3.2
+    ///   [Section 3.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.2
     #[deprecated(
         since = "1.14.0",
         note = "Leaks secrets into the heap, use [`SecretKeyMaterial::from_bytes`]")]
@@ -195,9 +291,9 @@ impl mpi::SecretKeyMaterial {
 
     /// Parses a set of OpenPGP MPIs representing a secret key.
     ///
-    /// See [Section 3.2 of RFC 4880] for details.
+    /// See [Section 3.2 of RFC 9580] for details.
     ///
-    ///   [Section 3.2 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3.2
+    ///   [Section 3.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.2
     pub fn from_bytes(algo: PublicKeyAlgorithm, buf: &[u8]) -> Result<Self> {
         let bio = buffered_reader::Memory::with_cookie(
             buf, Cookie::default());
@@ -207,9 +303,9 @@ impl mpi::SecretKeyMaterial {
 
     /// Parses a set of OpenPGP MPIs representing a secret key.
     ///
-    /// See [Section 3.2 of RFC 4880] for details.
+    /// See [Section 3.2 of RFC 9580] for details.
     ///
-    ///   [Section 3.2 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3.2
+    ///   [Section 3.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.2
     pub(crate) fn _parse(
         algo: PublicKeyAlgorithm,
         php: &mut PacketHeaderParser<'_>,
@@ -274,6 +370,86 @@ impl mpi::SecretKeyMaterial {
                 })
             }
 
+            X25519 => {
+                let mut x: Protected = vec![0; 32].into();
+                php.parse_bytes_into("x25519_secret", &mut x)?;
+                Ok(mpi::SecretKeyMaterial::X25519 { x })
+            },
+
+            X448 => {
+                let mut x: Protected = vec![0; 56].into();
+                php.parse_bytes_into("x448_secret", &mut x)?;
+                Ok(mpi::SecretKeyMaterial::X448 { x })
+            },
+
+            Ed25519 => {
+                let mut x: Protected = vec![0; 32].into();
+                php.parse_bytes_into("ed25519_secret", &mut x)?;
+                Ok(mpi::SecretKeyMaterial::Ed25519 { x })
+            },
+
+            Ed448 => {
+                let mut x: Protected = vec![0; 57].into();
+                php.parse_bytes_into("ed448_secret", &mut x)?;
+                Ok(mpi::SecretKeyMaterial::Ed448 { x })
+            },
+
+            MLDSA65_Ed25519 => {
+                let mut eddsa: Protected = vec![0; 32].into();
+                php.parse_bytes_into("ed25519_secret", &mut eddsa)?;
+                let mut mldsa: Protected = vec![0; 32].into();
+                php.parse_bytes_into("mldsa_secret", &mut mldsa)?;
+                Ok(mpi::SecretKeyMaterial::MLDSA65_Ed25519 { eddsa, mldsa })
+            },
+
+            MLDSA87_Ed448 => {
+                let mut eddsa: Protected = vec![0; 57].into();
+                php.parse_bytes_into("ed448_secret", &mut eddsa)?;
+                let mut mldsa: Protected = vec![0; 32].into();
+                php.parse_bytes_into("mldsa_secret", &mut mldsa)?;
+                Ok(mpi::SecretKeyMaterial::MLDSA87_Ed448 { eddsa, mldsa })
+            },
+
+            SLHDSA128s => Ok(mpi::SecretKeyMaterial::SLHDSA128s {
+                secret: {
+                    let mut a: Protected = vec![0; 64].into();
+                    php.parse_bytes_into("secret", &mut a[..])?;
+                    a
+                },
+            }),
+
+            SLHDSA128f => Ok(mpi::SecretKeyMaterial::SLHDSA128f {
+                secret: {
+                    let mut a: Protected = vec![0; 64].into();
+                    php.parse_bytes_into("secret", &mut a[..])?;
+                    a
+                },
+            }),
+
+            SLHDSA256s => Ok(mpi::SecretKeyMaterial::SLHDSA256s {
+                secret: {
+                    let mut a: Protected = vec![0; 128].into();
+                    php.parse_bytes_into("secret", &mut a[..])?;
+                    a
+                },
+            }),
+
+            MLKEM768_X25519 => {
+                let mut ecdh: Protected = vec![0; 32].into();
+                php.parse_bytes_into("x25519_secret", &mut ecdh)?;
+                let mut mlkem: Protected = vec![0; 64].into();
+                php.parse_bytes_into("mlkem_secret", &mut mlkem)?;
+                Ok(mpi::SecretKeyMaterial::MLKEM768_X25519 { ecdh, mlkem })
+            },
+
+            MLKEM1024_X448 => {
+                let mut ecdh: Protected = vec![0; 56].into();
+                php.parse_bytes_into("x448_secret", &mut ecdh)?;
+                let mut mlkem: Protected = vec![0; 64].into();
+                php.parse_bytes_into("mlkem_secret", &mut mlkem)?;
+                Ok(mpi::SecretKeyMaterial::MLKEM1024_X448 { ecdh, mlkem })
+            },
+
             Unknown(_) | Private(_) => {
                 let mut mpis = Vec::new();
                 while let Ok(mpi) = ProtectedMPI::parse("unknown_len",
@@ -314,7 +490,8 @@ impl mpi::SecretKeyMaterial {
             let good = match checksum {
                 mpi::SecretKeyChecksum::SHA1 => {
                     // Compute SHA1 hash.
-                    let mut hsh = HashAlgorithm::SHA1.context().unwrap();
+                    let mut hsh = HashAlgorithm::SHA1.context().unwrap()
+                        .for_digest();
                     hsh.update(data);
                     let mut our_chksum = [0u8; 20];
                     let _ = hsh.digest(&mut our_chksum);
@@ -354,9 +531,9 @@ impl mpi::Ciphertext {
     /// Parses a set of OpenPGP MPIs representing a ciphertext.
     ///
     /// Expects MPIs for a public key algorithm `algo`s ciphertext.
-    /// See [Section 3.2 of RFC 4880] for details.
+    /// See [Section 3.2 of RFC 9580] for details.
     ///
-    ///   [Section 3.2 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3.2
+    ///   [Section 3.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.2
     pub fn parse<R: Read + Send + Sync>(algo: PublicKeyAlgorithm, reader: R) -> Result<Self>
     {
         let bio = buffered_reader::Generic::with_cookie(
@@ -368,9 +545,9 @@ impl mpi::Ciphertext {
     /// Parses a set of OpenPGP MPIs representing a ciphertext.
     ///
     /// Expects MPIs for a public key algorithm `algo`s ciphertext.
-    /// See [Section 3.2 of RFC 4880] for details.
+    /// See [Section 3.2 of RFC 9580] for details.
     ///
-    ///   [Section 3.2 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3.2
+    ///   [Section 3.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.2
     pub(crate) fn _parse(
         algo: PublicKeyAlgorithm,
         php: &mut PacketHeaderParser<'_>)
@@ -409,6 +586,46 @@ impl mpi::Ciphertext {
                 })
             }
 
+            X25519 => {
+                let mut e = [0; 32];
+                php.parse_bytes_into("x25519_e", &mut e)?;
+                let key_len = php.parse_u8("x25519_esk_len")? as usize;
+                let key = Vec::from(&php.parse_bytes("x25519_esk", key_len)?
+                                    [..key_len]);
+                Ok(mpi::Ciphertext::X25519 { e: Box::new(e), key: key.into() })
+            },
+
+            X448 => {
+                let mut e = [0; 56];
+                php.parse_bytes_into("x448_e", &mut e)?;
+                let key_len = php.parse_u8("x448_esk_len")? as usize;
+                let key = Vec::from(&php.parse_bytes("x448_esk", key_len)?
+                                    [..key_len]);
+                Ok(mpi::Ciphertext::X448 { e: Box::new(e), key: key.into() })
+            },
+
+            MLKEM768_X25519 => {
+                let mut ecdh = Box::new([0; 32]);
+                php.parse_bytes_into("x25519_ciphertext", ecdh.as_mut())?;
+                let mut mlkem = Box::new([0; 1088]);
+                php.parse_bytes_into("mlkem768_ciphertext", mlkem.as_mut())?;
+                let esk_len = php.parse_u8("esk_len")? as usize;
+                let esk = Vec::from(&php.parse_bytes("esk", esk_len)?
+                                    [..esk_len]).into();
+                Ok(mpi::Ciphertext::MLKEM768_X25519 { ecdh, mlkem, esk })
+            },
+
+            MLKEM1024_X448 => {
+                let mut ecdh = Box::new([0; 56]);
+                php.parse_bytes_into("x448_ciphertext", ecdh.as_mut())?;
+                let mut mlkem = Box::new([0; 1568]);
+                php.parse_bytes_into("mlkem1024_ciphertext", mlkem.as_mut())?;
+                let esk_len = php.parse_u8("esk_len")? as usize;
+                let esk = Vec::from(&php.parse_bytes("esk", esk_len)?
+                                    [..esk_len]).into();
+                Ok(mpi::Ciphertext::MLKEM1024_X448 { ecdh, mlkem, esk })
+            },
+
             Unknown(_) | Private(_) => {
                 let mut mpis = Vec::new();
                 while let Ok(mpi) = MPI::parse("unknown_len",
@@ -423,8 +640,11 @@ impl mpi::Ciphertext {
                 })
             }
 
-            RSASign | DSA | EdDSA | ECDSA => Err(Error::InvalidArgument(
-                format!("not an encryption algorithm: {:?}", algo)).into()),
+            RSASign | DSA | EdDSA | ECDSA | Ed25519 | Ed448
+                | MLDSA65_Ed25519 | MLDSA87_Ed448
+                | SLHDSA128s | SLHDSA128f | SLHDSA256s
+                => Err(Error::InvalidArgument(
+                    format!("not an encryption algorithm: {:?}", algo)).into()),
         }
     }
 }
@@ -433,9 +653,9 @@ impl mpi::Signature {
     /// Parses a set of OpenPGP MPIs representing a signature.
     ///
     /// Expects MPIs for a public key algorithm `algo`s signature.
-    /// See [Section 3.2 of RFC 4880] for details.
+    /// See [Section 3.2 of RFC 9580] for details.
     ///
-    ///   [Section 3.2 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3.2
+    ///   [Section 3.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.2
     pub fn parse<R: Read + Send + Sync>(algo: PublicKeyAlgorithm, reader: R) -> Result<Self>
     {
         let bio = buffered_reader::Generic::with_cookie(
@@ -447,9 +667,9 @@ impl mpi::Signature {
     /// Parses a set of OpenPGP MPIs representing a signature.
     ///
     /// Expects MPIs for a public key algorithm `algo`s signature.
-    /// See [Section 3.2 of RFC 4880] for details.
+    /// See [Section 3.2 of RFC 9580] for details.
     ///
-    ///   [Section 3.2 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3.2
+    ///   [Section 3.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.2
     pub(crate) fn _parse(
         algo: PublicKeyAlgorithm,
         php: &mut PacketHeaderParser<'_>)
@@ -514,6 +734,68 @@ impl mpi::Signature {
                 })
             }
 
+            Ed25519 => {
+                let mut s = [0; 64];
+                php.parse_bytes_into("ed25519_sig", &mut s)?;
+                Ok(mpi::Signature::Ed25519 { s: Box::new(s) })
+            },
+
+            Ed448 => {
+                let mut s = [0; 114];
+                php.parse_bytes_into("ed448_sig", &mut s)?;
+                Ok(mpi::Signature::Ed448 { s: Box::new(s) })
+            },
+
+            MLDSA65_Ed25519 => Ok(mpi::Signature::MLDSA65_Ed25519 {
+                eddsa: {
+                    let mut s = Box::new([0; 64]);
+                    php.parse_bytes_into("ed25519_sig", &mut s[..])?;
+                    s
+                },
+                mldsa: {
+                    let mut s = Box::new([0; 3309]);
+                    php.parse_bytes_into("mldsa65_sig", &mut s[..])?;
+                    s
+                },
+            }),
+
+            MLDSA87_Ed448 => Ok(mpi::Signature::MLDSA87_Ed448 {
+                eddsa: {
+                    let mut s = Box::new([0; 114]);
+                    php.parse_bytes_into("ed448_sig", &mut s[..])?;
+                    s
+                },
+                mldsa: {
+                    let mut s = Box::new([0; 4627]);
+                    php.parse_bytes_into("mldsa87_sig", &mut s[..])?;
+                    s
+                },
+            }),
+
+            SLHDSA128s => Ok(mpi::Signature::SLHDSA128s {
+                sig: {
+                    let mut a = Box::new([0; 7856]);
+                    php.parse_bytes_into("sig", &mut a[..])?;
+                    a
+                },
+            }),
+
+            SLHDSA128f => Ok(mpi::Signature::SLHDSA128f {
+                sig: {
+                    let mut a = Box::new([0; 17088]);
+                    php.parse_bytes_into("sig", &mut a[..])?;
+                    a
+                },
+            }),
+
+            SLHDSA256s => Ok(mpi::Signature::SLHDSA256s {
+                sig: {
+                    let mut a = Box::new([0; 29792]);
+                    php.parse_bytes_into("sig", &mut a[..])?;
+                    a
+                },
+            }),
+
             Unknown(_) | Private(_) => {
                 let mut mpis = Vec::new();
                 while let Ok(mpi) = MPI::parse("unknown_len",
@@ -528,8 +810,11 @@ impl mpi::Signature {
                 })
             }
 
-            RSAEncrypt | ElGamalEncrypt | ECDH => Err(Error::InvalidArgument(
-                format!("not a signature algorithm: {:?}", algo)).into()),
+            RSAEncrypt | ElGamalEncrypt | ECDH | X25519 | X448
+                | MLKEM768_X25519
+                | MLKEM1024_X448
+                => Err(Error::InvalidArgument(
+                    format!("not a signature algorithm: {:?}", algo)).into()),
         }
     }
 }
@@ -537,7 +822,6 @@ impl mpi::Signature {
 #[test]
 fn mpis_parse_test() {
     use std::io::Cursor;
-    use super::Parse;
     use crate::PublicKeyAlgorithm::*;
     use crate::serialize::MarshalInto;
 
@@ -568,15 +852,4 @@ fn mpis_parse_test() {
 
         assert_eq!(mpis.serialized_len(), 3);
     }
-
-    // The number 511.
-    let mpi = MPI::from_bytes(b"\x00\x09\x01\xff").unwrap();
-    assert_eq!(mpi.value().len(), 2);
-    assert_eq!(mpi.bits(), 9);
-    assert_eq!(mpi.value()[0], 1);
-    assert_eq!(mpi.value()[1], 0xff);
-
-    // The number 1, incorrectly encoded (the length should be 1,
-    // not 2).
-    assert!(MPI::from_bytes(b"\x00\x02\x01").is_err());
 }

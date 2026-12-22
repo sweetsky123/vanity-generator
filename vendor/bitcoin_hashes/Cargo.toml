@@ -10,41 +10,131 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2018"
+edition = "2021"
+rust-version = "1.60.0"
 name = "bitcoin_hashes"
-version = "0.11.0"
+version = "0.14.101"
 authors = ["Andrew Poelstra <apoelstra@wpsoftware.net>"]
-description = "Hash functions used by rust-bitcoin which support rustc 1.29.0"
-homepage = "https://github.com/rust-bitcoin/bitcoin_hashes/"
+build = false
+exclude = [
+    "api",
+    "tests",
+    "contrib",
+]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Hash functions used by the rust-bitcoin eccosystem"
 documentation = "https://docs.rs/bitcoin_hashes/"
 readme = "README.md"
-keywords = ["crypto", "bitcoin", "hash", "digest"]
+keywords = [
+    "crypto",
+    "bitcoin",
+    "hash",
+    "digest",
+]
+categories = ["algorithms"]
 license = "CC0-1.0"
-repository = "https://github.com/rust-bitcoin/bitcoin_hashes/"
-[dependencies.core2]
-version = "0.3.0"
-optional = true
-default_features = false
+repository = "https://github.com/rust-bitcoin/rust-bitcoin"
 
-[dependencies.schemars]
-version = "<=0.8.3"
-optional = true
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = [
+    "--cfg",
+    "docsrs",
+]
 
-[dependencies.serde]
-version = "1.0"
-optional = true
-default-features = false
-[dev-dependencies.serde_json]
-version = "1.0"
+[package.metadata.rbmt.api]
+enabled = true
+features = [["alloc"]]
 
-[dev-dependencies.serde_test]
-version = "1.0"
+[package.metadata.rbmt.test]
+exact_features = [
+    [
+    "alloc",
+    "serde",
+],
+    [
+    "alloc",
+    "small-hash",
+],
+    [
+    "serde",
+    "small-hash",
+],
+    [
+    "std",
+    "serde",
+],
+    [
+    "std",
+    "small-hash",
+],
+    [
+    "alloc",
+    "serde",
+    "small-hash",
+],
+    [
+    "std",
+    "serde",
+    "small-hash",
+],
+]
 
 [features]
-alloc = ["core2/alloc"]
+alloc = ["hex/alloc"]
 default = ["std"]
-serde-std = ["serde/std"]
-std = []
-unstable = []
-[target.wasm32-unknown-unknown.dev-dependencies.wasm-bindgen-test]
-version = "0.3"
+io = ["bitcoin-io"]
+schemars = [
+    "actual-schemars",
+    "alloc",
+]
+small-hash = []
+std = [
+    "alloc",
+    "hex/std",
+    "bitcoin-io/std",
+]
+
+[lib]
+name = "bitcoin_hashes"
+path = "src/lib.rs"
+
+[dependencies.actual-schemars]
+version = "0.8.3"
+optional = true
+default-features = false
+package = "schemars"
+
+[dependencies.bitcoin-io]
+version = "0.1.101"
+optional = true
+default-features = false
+
+[dependencies.hex]
+version = "0.2.2"
+default-features = false
+package = "hex-conservative"
+
+[dependencies.serde]
+version = "1.0.130"
+optional = true
+default-features = false
+
+[dev-dependencies.serde_json]
+version = "1.0.68"
+
+[dev-dependencies.serde_test]
+version = "1.0.19"
+
+[lints.rust.unexpected_cfgs]
+level = "deny"
+priority = 0
+check-cfg = [
+    "cfg(bench)",
+    "cfg(hashes_fuzz)",
+    "cfg(rust_v_1_64)",
+]

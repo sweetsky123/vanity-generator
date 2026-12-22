@@ -14,6 +14,7 @@ use crate::packet::signature::{
 };
 use crate::cert::prelude::*;
 use crate::Error;
+use crate::Profile;
 use crate::crypto::{Password, Signer};
 use crate::types::{
     HashAlgorithm,
@@ -41,7 +42,7 @@ use crate::types::{
 /// let p = &StandardPolicy::new();
 ///
 /// # let (cert, _) =
-/// #     CertBuilder::general_purpose(None, Some("alice@example.org"))
+/// #     CertBuilder::general_purpose(Some("alice@example.org"))
 /// #         .generate()?;
 /// #
 /// let vc = cert.with_policy(p, None)?;
@@ -142,9 +143,18 @@ impl KeyBuilder {
     /// been created in the future and will thus be ignored.  Although
     /// NTP is widely used, empirically it seems that some virtual
     /// machines have laggy clocks.
-    pub fn subkey(self, vc: ValidCert) -> Result<SubkeyBuilder<'_>> {
+    pub fn subkey(self, vc: ValidCert<'_>) -> Result<SubkeyBuilder<'_>> {
+        let profile = match vc.primary_key().key().version() {
+            4 => Profile::RFC4880,
+            6 => Profile::RFC9580,
+            n => return Err(Error::InvalidOperation(format!(
+                "Cannot generate a subkey for version {} primary key", n))
+                            .into()),
+        };
+
         let mut key: Key<key::SecretParts, key::SubordinateRole>
-            = self.cipher_suite.generate_key(&self.flags)?;
+            = self.cipher_suite.generate_key(&self.flags, profile)?
+            .role_into_subordinate();
         let ct = self.creation_time.unwrap_or_else(|| {
             crate::now() - Duration::new(SIG_BACKDATE_BY, 0)
         });
@@ -153,7 +163,9 @@ impl KeyBuilder {
         let signer = key.clone().into_keypair().unwrap();
 
         if let Some(ref password) = self.password {
-            key.secret_mut().encrypt_in_place(password)?;
+            let (k, mut secret) = key.take_secret();
+            secret.encrypt_in_place(&k, password)?;
+            key = k.add_secret(secret).0;
         }
 
         let mut builder = SubkeyBuilder::new(
@@ -194,7 +206,7 @@ impl KeyBuilder {
 /// like notations.  A subkey binding signature usually contains the
 /// following information:
 ///
-///   [subkey binding signature]: https://datatracker.ietf.org/doc/html/rfc4880#section-5.2.1
+///   [subkey binding signature]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1
 ///
 ///   - [Signature creation time](https://datatracker.ietf.org/doc/html/rfc4880#section-5.2.3.4)
 ///
@@ -259,7 +271,7 @@ impl KeyBuilder {
 ///
 /// - If the subkey is new, then the active binding signature of the
 ///   newest live, non-revoked, valid subkey is used as the binding
-///   signature template.  Newest means the the key with the latest
+///   signature template.  Newest means the key with the latest
 ///   Key Creation Time and not necessarily the newest binding
 ///   signature.  (If multiple keys have the same key creation time,
 ///   the key to use is chosen in an undefined, but deterministic
@@ -287,7 +299,7 @@ impl KeyBuilder {
 /// let p = &StandardPolicy::new();
 ///
 /// # let (cert, _) =
-/// #     CertBuilder::general_purpose(None, Some("alice@example.org"))
+/// #     CertBuilder::general_purpose(Some("alice@example.org"))
 /// #         .generate()?;
 /// #
 /// let vc = cert.with_policy(p, None)?;
@@ -377,14 +389,14 @@ impl KeyBuilder {
 ///             .attach()
 ///     })
 ///     .collect::<Result<Vec<Vec<Packet>>, _>>()?;
-/// let cert = cert.insert_packets(packets.into_iter().flatten())?;
+/// let cert = cert.insert_packets(packets.into_iter().flatten())?.0;
 ///
 /// let vc = cert.with_policy(p, now)?;
 /// # assert_eq!(vc.keys().subkeys().count(), 2);
 /// for ka in vc.keys().subkeys().revoked(false) {
 ///     // Check that the key's expiration time is really e.  Note: We
 ///     // need to take into account that SystemTime has a subsecond
-///     // resolution, but OpenPGP's timestamps only have a 1 second
+///     // resolution, but OpenPGP's timestamps only have a 1-second
 ///     // resolution.
 ///     assert!(e.duration_since(ka.key_expiration_time().unwrap()).unwrap()
 ///             < Duration::new(1, 0));
@@ -440,7 +452,7 @@ impl<'a> SubkeyBuilder<'a> {
                 vc.keys().subkeys().revoked(false).alive()
                     // Fallback to sorting by fingerprint to ensure
                     // this is deterministic.
-                    .max_by_key(|ka| (ka.key().creation_time(), ka.fingerprint()))
+                    .max_by_key(|ka| (ka.key().creation_time(), ka.key().fingerprint()))
                     .map(|ka| {
                         let sig = ka.binding_signature().clone();
                         let e = sig.key_validity_period().map(|v| {
@@ -457,7 +469,7 @@ impl<'a> SubkeyBuilder<'a> {
                 // time.
                 (SignatureBuilder::new(SignatureType::SubkeyBinding),
                  vc.primary_key().key_validity_period().map(|v| {
-                     vc.primary_key().creation_time() + v
+                     vc.primary_key().key().creation_time() + v
                  }))
             });
 
@@ -490,7 +502,7 @@ impl<'a> SubkeyBuilder<'a> {
     /// [`SubkeyBuilder::set_key_expiration_time`] or
     /// [`SubkeyBuilder::set_key_validity_period`].
     ///
-    ///   [Key Expiration Time subpacket]: https://datatracker.ietf.org/doc/html/rfc4880#section-5.2.3.6
+    ///   [Key Expiration Time subpacket]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.13
     ///
     /// # Examples
     ///
@@ -538,7 +550,7 @@ impl<'a> SubkeyBuilder<'a> {
     /// # assert_eq!(vc1.keys().count() + 1, vc2.keys().count());
     ///
     /// // Observe that both keys expire one year from now.  If we
-    /// // hadn't adjust the validity period of the new key, it would
+    /// // hadn't adjusted the validity period of the new key, it would
     /// // have expired in two years from now, because the key validity
     /// // period is relative to the key's creation time!
     /// vc2.keys().subkeys().for_each(|sig| {
@@ -596,7 +608,7 @@ impl<'a> SubkeyBuilder<'a> {
     /// calling [`SubkeyBuilder::set_key_expiration_time`] or
     /// [`SubkeyBuilder::set_key_validity_period`].
     ///
-    ///   [Key Expiration Time subpacket]: https://datatracker.ietf.org/doc/html/rfc4880#section-5.2.3.6
+    ///   [Key Expiration Time subpacket]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.13
     pub fn set_signature_template<T>(mut self, template: T) -> Self
     where T: Into<SignatureBuilder>,
     {
@@ -748,8 +760,8 @@ impl<'a> SubkeyBuilder<'a> {
     /// unencrypted.  This method allows you to explicitly provide a
     /// signer for the primary key.
     ///
-    ///   [subkey binding signature]: https://datatracker.ietf.org/doc/html/rfc4880#section-5.2.1
-    ///   [primary binding signature]: https://datatracker.ietf.org/doc/html/rfc4880#section-5.2.1
+    ///   [subkey binding signature]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1
+    ///   [primary binding signature]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1
     pub fn set_primary_key_signer<S>(mut self, signer: S) -> Self
     where S: Signer + Send + Sync + 'a,
     {
@@ -769,8 +781,8 @@ impl<'a> SubkeyBuilder<'a> {
     /// unencrypted.  This method allows you to explicitly provide a
     /// signer for the subkey.
     ///
-    ///   [subkey binding signature]: https://datatracker.ietf.org/doc/html/rfc4880#section-5.2.1
-    ///   [primary binding signature]: https://datatracker.ietf.org/doc/html/rfc4880#section-5.2.1
+    ///   [subkey binding signature]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1
+    ///   [primary binding signature]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1
     pub fn set_subkey_signer<S>(mut self, signer: S) -> Self
     where S: Signer + Send + Sync + 'a,
     {
@@ -842,14 +854,14 @@ impl<'a> SubkeyBuilder<'a> {
                         SignatureType::PrimaryKeyBinding)
                     // GnuPG wants at least a 512-bit hash for P521 keys.
                     .set_hash_algo(HashAlgorithm::SHA512)
-                    .set_reference_time(creation_time);
+                    .set_reference_time(creation_time)?;
                 if let Some(t) = creation_time {
-                    backsig = backsig.set_reference_time(t);
+                    backsig = backsig.set_reference_time(t)?;
                 } else {
                     backsig = backsig.preserve_signature_creation_time()?;
                 }
                 let backsig = backsig.sign_primary_key_binding(
-                    &mut *subkey_signer, &vc.primary_key(), &subkey)?;
+                    &mut *subkey_signer, vc.primary_key().key(), &subkey)?;
                 builder = builder.set_embedded_signature(backsig)?;
             } else {
                 // We don't need the embedded signature, remove it.
@@ -887,7 +899,7 @@ impl<'a> SubkeyBuilder<'a> {
     ///
     /// Note: if you are adding multiple subkeys to a certificate or
     /// updating multiple subkeys, it is usually more efficient to use
-    /// [`SubkeyBuilder::attach`], and then merge all of the packets
+    /// [`SubkeyBuilder::attach`], and then merge all the packets
     /// at once.
     ///
     /// # Examples
@@ -902,7 +914,7 @@ impl<'a> SubkeyBuilder<'a> {
     /// let p = &StandardPolicy::new();
     ///
     /// # let (cert, _) =
-    /// #     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #     CertBuilder::general_purpose(Some("alice@example.org"))
     /// #         .generate()?;
     /// #
     /// let vc = cert.with_policy(p, None)?;
@@ -918,7 +930,7 @@ impl<'a> SubkeyBuilder<'a> {
     pub fn attach_cert(self) -> Result<Cert> {
         let cert = self.vc.cert().clone();
         let packets = self.attach()?;
-        Ok(cert.insert_packets(packets)?)
+        Ok(cert.insert_packets(packets)?.0)
     }
 }
 
@@ -947,7 +959,7 @@ where
     fn from(ka: ValidErasedKeyAmalgamation<'a, P>) -> SubkeyBuilder<'a> {
         let key = ka.key().clone().role_into_subordinate();
         SubkeyBuilder::new_with(
-            ka.cert().clone(), key, ka.binding_signature().clone())
+            ka.valid_cert().clone(), key, ka.binding_signature().clone())
     }
 }
 
@@ -979,7 +991,7 @@ mod test {
         let validity = t2.duration_since(t0).unwrap();
 
         let (pre, _) =
-            CertBuilder::general_purpose(None, Some("alice@example.org"))
+            CertBuilder::general_purpose(Some("alice@example.org"))
             .set_creation_time(t0)
             .set_validity_period(validity)
             .generate()?;
@@ -1006,8 +1018,8 @@ mod test {
         eprintln!("t2: {:?}", t2);
         assert!(vc_post.keys().all(|ka| {
             eprintln!("{}: {:?} -> {:?}",
-                      ka.fingerprint(),
-                      ka.creation_time(),
+                      ka.key().fingerprint(),
+                      ka.key().creation_time(),
                       ka.key_expiration_time());
             ka.key_expiration_time() == Some(t2)
         }));

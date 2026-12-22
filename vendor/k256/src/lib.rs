@@ -1,5 +1,5 @@
 #![no_std]
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![doc = include_str!("../README.md")]
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/RustCrypto/meta/master/logo.svg",
@@ -31,6 +31,8 @@
 #[allow(unused_imports)]
 #[macro_use]
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 #[cfg(feature = "arithmetic")]
 mod arithmetic;
@@ -47,32 +49,29 @@ pub mod schnorr;
 #[cfg(any(feature = "test-vectors", test))]
 pub mod test_vectors;
 
+#[cfg(feature = "hash2curve")]
+pub use hash2curve;
+
 pub use elliptic_curve::{self, bigint::U256};
 
 #[cfg(feature = "arithmetic")]
 pub use arithmetic::{affine::AffinePoint, projective::ProjectivePoint, scalar::Scalar};
-
-#[cfg(feature = "expose-field")]
-pub use arithmetic::FieldElement;
-
 #[cfg(feature = "pkcs8")]
 pub use elliptic_curve::pkcs8;
-
 #[cfg(feature = "sha2")]
 pub use sha2;
 
 use elliptic_curve::{
-    bigint::ArrayEncoding,
+    array::Array,
+    bigint::Odd,
     consts::{U32, U33, U64},
-    generic_array::GenericArray,
-    FieldBytesEncoding,
 };
 
 /// Order of the secp256k1 elliptic curve in hexadecimal.
 const ORDER_HEX: &str = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141";
 
 /// Order of the secp256k1 elliptic curve.
-const ORDER: U256 = U256::from_be_hex(ORDER_HEX);
+const ORDER: Odd<U256> = Odd::<U256>::from_be_hex(ORDER_HEX);
 
 /// secp256k1 (K-256) elliptic curve.
 ///
@@ -96,7 +95,7 @@ impl elliptic_curve::Curve for Secp256k1 {
     type Uint = U256;
 
     /// Curve order.
-    const ORDER: U256 = ORDER;
+    const ORDER: Odd<U256> = ORDER;
 }
 
 impl elliptic_curve::PrimeCurve for Secp256k1 {}
@@ -106,39 +105,24 @@ impl elliptic_curve::point::PointCompression for Secp256k1 {
     const COMPRESS_POINTS: bool = true;
 }
 
-#[cfg(feature = "jwk")]
-impl elliptic_curve::JwkParameters for Secp256k1 {
-    const CRV: &'static str = "secp256k1";
-}
-
 #[cfg(feature = "pkcs8")]
 impl pkcs8::AssociatedOid for Secp256k1 {
     const OID: pkcs8::ObjectIdentifier = pkcs8::ObjectIdentifier::new_unwrap("1.3.132.0.10");
 }
 
 /// Compressed SEC1-encoded secp256k1 (K-256) curve point.
-pub type CompressedPoint = GenericArray<u8, U33>;
+pub type CompressedPoint = Array<u8, U33>;
 
 /// SEC1-encoded secp256k1 (K-256) curve point.
-pub type EncodedPoint = elliptic_curve::sec1::EncodedPoint<Secp256k1>;
+pub type Sec1Point = elliptic_curve::sec1::Sec1Point<Secp256k1>;
 
 /// secp256k1 (K-256) field element serialized as bytes.
 ///
 /// Byte array containing a serialized field element value (base field or scalar).
 pub type FieldBytes = elliptic_curve::FieldBytes<Secp256k1>;
 
-impl FieldBytesEncoding<Secp256k1> for U256 {
-    fn decode_field_bytes(field_bytes: &FieldBytes) -> Self {
-        U256::from_be_byte_array(*field_bytes)
-    }
-
-    fn encode_field_bytes(&self) -> FieldBytes {
-        self.to_be_byte_array()
-    }
-}
-
 /// Bytes used by a wide reduction: twice the width of [`FieldBytes`].
-pub type WideBytes = GenericArray<u8, U64>;
+pub type WideBytes = Array<u8, U64>;
 
 /// Non-zero secp256k1 (K-256) scalar field element.
 #[cfg(feature = "arithmetic")]
@@ -153,7 +137,3 @@ pub type SecretKey = elliptic_curve::SecretKey<Secp256k1>;
 
 #[cfg(not(feature = "arithmetic"))]
 impl elliptic_curve::sec1::ValidatePublicKey for Secp256k1 {}
-
-/// Bit representation of a secp256k1 (K-256) scalar field element.
-#[cfg(feature = "bits")]
-pub type ScalarBits = elliptic_curve::scalar::ScalarBits<Secp256k1>;

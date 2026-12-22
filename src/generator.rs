@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bip32::{ChildNumber, XPrv};
 use bip39::{Language, Mnemonic};
-use k256::elliptic_curve::sec1::ToEncodedPoint;
+use k256::elliptic_curve::sec1::ToSec1Point;
 use k256::{ProjectivePoint, SecretKey};
 use rand::rngs::OsRng;
 use rand::TryRngCore;
@@ -147,7 +147,7 @@ impl Generator {
         // 1. OsRng 熵（Zeroizing 包裹；只暴露前 entropy_len 字节给管线）
         let mut entropy = Zeroizing::new([0u8; MAX_ENTROPY]);
         OsRng
-            .try_fill_bytes(&mut entropy.as_mut()[..self.entropy_len])
+            .try_fill_bytes(&mut entropy[..self.entropy_len])
             .map_err(|e| {
                 VanityError::internal(
                     format!("OS entropy source failure: {e}. Refusing to generate mnemonics with a degraded entropy source."),
@@ -199,7 +199,7 @@ impl Generator {
         //    ChildNumber 已在构造期预解析（LICM 外提），热路径直接复用。
         //    derive_batch > 1 时：倒数第二层结果在同一助记词内复用，
         //    末层按 0,1,2… 连续派生（一次昂贵的种子派生摊薄到 N 个地址）
-        let mut xprv = XPrv::new(seed.as_ref()).map_err(|e| {
+        let mut xprv = XPrv::new(&*seed).map_err(|e| {
             VanityError::internal(
                 format!("bip32 master key derivation failed: {e}"),
                 format!("BIP32 主密钥派生失败：{e}"),
@@ -276,10 +276,9 @@ impl Generator {
             //    mul_by_generator：结果 = G×sk 数学恒等；较默认路径
             //    （from_secret_scalar 的通用 GLV 乘法，每次现场构建查找表）
             //    免除表构建与标量分解开销。
-            use k256::elliptic_curve::ops::MulByGenerator;
             let point = ProjectivePoint::mul_by_generator(sk.to_nonzero_scalar().as_ref())
                 .to_affine()
-                .to_encoded_point(false);
+                .to_sec1_point(false);
             let xy = point.as_bytes().get(1..65).ok_or_else(|| {
                 VanityError::internal("unexpected SEC1 encoding length", "SEC1 编码长度异常")
             })?;
@@ -652,7 +651,7 @@ mod tests {
     #[test]
     fn bip32_批量派生与逐个派生_bit_exact_一致() {
         let seed = [0x42u8; 64];
-        let master = XPrv::new(seed).unwrap();
+        let master = XPrv::new(&seed).unwrap();
         let cases: &[Vec<(u32, bool)>] = &[
             vec![(0, false), (1, false), (2, false), (3, false), (7, false)],
             vec![(0, true), (1, true), (2, true)],
@@ -670,25 +669,25 @@ mod tests {
             for (i, &cn) in children.iter().enumerate() {
                 let one = master.derive_child(cn).unwrap();
                 assert_eq!(
-                    batch[i].to_bytes().as_ref(),
-                    one.to_bytes().as_ref(),
+                    &batch[i].to_bytes()[..],
+                    &one.to_bytes()[..],
                     "child #{i} ({cn:?}) 私钥不一致"
                 );
             }
         }
         // 深层再派生（确保链码/attrs 无误，同路径序列批量结果可继续正确派生）
         let batch = master
-            .derive_children([ChildNumber::new(0, false).unwrap()].as_slice())
+            .derive_children(&[ChildNumber::new(0, false).unwrap()])
             .unwrap();
         let deep_batch = batch[0]
-            .derive_children([ChildNumber::new(5, false).unwrap()].as_slice())
+            .derive_children(&[ChildNumber::new(5, false).unwrap()])
             .unwrap();
         let deep_one = master
             .derive_child(ChildNumber::new(0, false).unwrap())
             .unwrap()
             .derive_child(ChildNumber::new(5, false).unwrap())
             .unwrap();
-        assert_eq!(deep_batch[0].to_bytes().as_ref(), deep_one.to_bytes().as_ref());
+        assert_eq!(&deep_batch[0].to_bytes()[..], &deep_one.to_bytes()[..]);
     }
 
     /// 差分门禁：跳过指纹变体（derive_child_nofingerprint /
@@ -699,7 +698,7 @@ mod tests {
     #[test]
     fn 跳过指纹派生与逐个派生密钥_bit_exact_一致() {
         let seed = [0x5au8; 64];
-        let master = XPrv::new(seed).unwrap();
+        let master = XPrv::new(&seed).unwrap();
         let cases: &[Vec<(u32, bool)>] = &[
             vec![(0, false), (1, false), (2, false)],
             vec![(0, true), (1, true), (2, true)],
@@ -722,15 +721,15 @@ mod tests {
                 for x in [&batch[i], &nf] {
                     let xk: Vec<u8> = AsRef::<[u8]>::as_ref(&x.private_key().to_bytes()).to_vec();
                     let ok: Vec<u8> = AsRef::<[u8]>::as_ref(&one.private_key().to_bytes()).to_vec();
-                    let xc: Vec<u8> = x.attrs().chain_code.as_ref().to_vec();
-                    let oc: Vec<u8> = one.attrs().chain_code.as_ref().to_vec();
+                    let xc: Vec<u8> = x.attrs().chain_code.to_vec();
+                    let oc: Vec<u8> = one.attrs().chain_code.to_vec();
                     assert_eq!(xk, ok);
                     assert_eq!(xc, oc);
                     assert_eq!(x.attrs().depth, one.attrs().depth);
                     assert_eq!(x.attrs().child_number, one.attrs().child_number);
                     // 唯一允许的差异：跳指纹版为零值；原版为真实 HASH160 前 4 字节
-                    let xf: Vec<u8> = x.attrs().parent_fingerprint.as_ref().to_vec();
-                    let of: Vec<u8> = one.attrs().parent_fingerprint.as_ref().to_vec();
+                    let xf: Vec<u8> = x.attrs().parent_fingerprint.to_vec();
+                    let of: Vec<u8> = one.attrs().parent_fingerprint.to_vec();
                     assert_eq!(xf, vec![0u8; 4]);
                     assert_eq!(of.len(), 4);
                 }
@@ -744,7 +743,7 @@ mod tests {
         let dk: Vec<u8> = AsRef::<[u8]>::as_ref(&deep_a[0].private_key().to_bytes()).to_vec();
         let dok: Vec<u8> = AsRef::<[u8]>::as_ref(&deep_b.private_key().to_bytes()).to_vec();
         assert_eq!(dk, dok);
-        assert_eq!(deep_a[0].attrs().chain_code.as_ref().to_vec(), deep_b.attrs().chain_code.as_ref().to_vec());
+        assert_eq!(deep_a[0].attrs().chain_code.to_vec(), deep_b.attrs().chain_code.to_vec());
     }
 
     /// 端到端差分：跳指纹路径（前 4 层 derive_child_nofingerprint +

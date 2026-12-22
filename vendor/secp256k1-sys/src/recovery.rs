@@ -1,27 +1,18 @@
-// Bitcoin secp256k1 bindings
-// Written in 2014 by
-//   Dawid Ciężarkiewicz
-//   Andrew Poelstra
-//
-// To the extent possible under law, the author(s) have dedicated all
-// copyright and related and neighboring rights to this software to
-// the public domain worldwide. This software is distributed without
-// any warranty.
-//
-// You should have received a copy of the CC0 Public Domain Dedication
-// along with this software.
-// If not, see <http://creativecommons.org/publicdomain/zero/1.0/>.
-//
+// SPDX-License-Identifier: CC0-1.0
 
 //! # FFI of the recovery module
 
-use crate::{Context, Signature, NonceFn, PublicKey, CPtr, impl_array_newtype, secp256k1_context_no_precomp};
-use crate::types::*;
 use core::fmt;
+
+use crate::types::*;
+use crate::{
+    impl_array_newtype, secp256k1_context_static, CPtr, Context, NonceFn, PublicKey, Signature,
+};
 
 /// Library-internal representation of a Secp256k1 signature + recovery ID
 #[repr(C)]
 #[derive(Copy, Clone)]
+#[cfg_attr(secp256k1_fuzz, derive(PartialEq, Eq, PartialOrd, Ord, Hash))]
 pub struct RecoverableSignature([c_uchar; 65]);
 impl_array_newtype!(RecoverableSignature, c_uchar, 65);
 
@@ -35,7 +26,7 @@ impl RecoverableSignature {
         let mut recid = 0;
         unsafe {
             let ret = secp256k1_ecdsa_recoverable_signature_serialize_compact(
-                secp256k1_context_no_precomp,
+                secp256k1_context_static,
                 buf.as_mut_c_ptr(),
                 &mut recid,
                 self,
@@ -48,9 +39,7 @@ impl RecoverableSignature {
 }
 
 impl Default for RecoverableSignature {
-    fn default() -> Self {
-        RecoverableSignature::new()
-    }
+    fn default() -> Self { RecoverableSignature::new() }
 }
 
 impl fmt::Debug for RecoverableSignature {
@@ -60,7 +49,7 @@ impl fmt::Debug for RecoverableSignature {
 
         unsafe {
             let err = secp256k1_ecdsa_recoverable_signature_serialize_compact(
-                super::secp256k1_context_no_precomp,
+                super::secp256k1_context_static,
                 ret.as_mut_c_ptr(),
                 &mut recid,
                 self,
@@ -77,14 +66,14 @@ impl fmt::Debug for RecoverableSignature {
     }
 }
 
-#[cfg(not(fuzzing))]
+#[cfg(not(secp256k1_fuzz))]
 impl PartialOrd for RecoverableSignature {
     fn partial_cmp(&self, other: &RecoverableSignature) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-#[cfg(not(fuzzing))]
+#[cfg(not(secp256k1_fuzz))]
 impl Ord for RecoverableSignature {
     fn cmp(&self, other: &RecoverableSignature) -> core::cmp::Ordering {
         let this = self.serialize();
@@ -93,17 +82,15 @@ impl Ord for RecoverableSignature {
     }
 }
 
-#[cfg(not(fuzzing))]
+#[cfg(not(secp256k1_fuzz))]
 impl PartialEq for RecoverableSignature {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == core::cmp::Ordering::Equal
-    }
+    fn eq(&self, other: &Self) -> bool { self.cmp(other) == core::cmp::Ordering::Equal }
 }
 
-#[cfg(not(fuzzing))]
+#[cfg(not(secp256k1_fuzz))]
 impl Eq for RecoverableSignature {}
 
-#[cfg(not(fuzzing))]
+#[cfg(not(secp256k1_fuzz))]
 impl core::hash::Hash for RecoverableSignature {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         let ser = self.serialize();
@@ -112,48 +99,72 @@ impl core::hash::Hash for RecoverableSignature {
 }
 
 extern "C" {
-    #[cfg_attr(not(rust_secp_no_symbol_renaming), link_name = "rustsecp256k1_v0_8_1_ecdsa_recoverable_signature_parse_compact")]
-    pub fn secp256k1_ecdsa_recoverable_signature_parse_compact(cx: *const Context, sig: *mut RecoverableSignature,
-                                                               input64: *const c_uchar, recid: c_int)
-                                                               -> c_int;
+    #[cfg_attr(
+        not(rust_secp_no_symbol_renaming),
+        link_name = "rustsecp256k1_v0_14_ecdsa_recoverable_signature_parse_compact"
+    )]
+    pub fn secp256k1_ecdsa_recoverable_signature_parse_compact(
+        cx: *const Context,
+        sig: *mut RecoverableSignature,
+        input64: *const c_uchar,
+        recid: c_int,
+    ) -> c_int;
 
-    #[cfg_attr(not(rust_secp_no_symbol_renaming), link_name = "rustsecp256k1_v0_8_1_ecdsa_recoverable_signature_serialize_compact")]
-    pub fn secp256k1_ecdsa_recoverable_signature_serialize_compact(cx: *const Context, output64: *mut c_uchar,
-                                                                   recid: *mut c_int, sig: *const RecoverableSignature)
-                                                                   -> c_int;
+    #[cfg_attr(
+        not(rust_secp_no_symbol_renaming),
+        link_name = "rustsecp256k1_v0_14_ecdsa_recoverable_signature_serialize_compact"
+    )]
+    pub fn secp256k1_ecdsa_recoverable_signature_serialize_compact(
+        cx: *const Context,
+        output64: *mut c_uchar,
+        recid: *mut c_int,
+        sig: *const RecoverableSignature,
+    ) -> c_int;
 
-    #[cfg_attr(not(rust_secp_no_symbol_renaming), link_name = "rustsecp256k1_v0_8_1_ecdsa_recoverable_signature_convert")]
-    pub fn secp256k1_ecdsa_recoverable_signature_convert(cx: *const Context, sig: *mut Signature,
-                                                         input: *const RecoverableSignature)
-                                                         -> c_int;
+    #[cfg_attr(
+        not(rust_secp_no_symbol_renaming),
+        link_name = "rustsecp256k1_v0_14_ecdsa_recoverable_signature_convert"
+    )]
+    pub fn secp256k1_ecdsa_recoverable_signature_convert(
+        cx: *const Context,
+        sig: *mut Signature,
+        input: *const RecoverableSignature,
+    ) -> c_int;
 }
 
-#[cfg(not(fuzzing))]
+#[cfg(not(secp256k1_fuzz))]
 extern "C" {
-    #[cfg_attr(not(rust_secp_no_symbol_renaming), link_name = "rustsecp256k1_v0_8_1_ecdsa_sign_recoverable")]
-    pub fn secp256k1_ecdsa_sign_recoverable(cx: *const Context,
-                                            sig: *mut RecoverableSignature,
-                                            msg32: *const c_uchar,
-                                            sk: *const c_uchar,
-                                            noncefn: NonceFn,
-                                            noncedata: *const c_void)
-                                            -> c_int;
+    #[cfg_attr(
+        not(rust_secp_no_symbol_renaming),
+        link_name = "rustsecp256k1_v0_14_ecdsa_sign_recoverable"
+    )]
+    pub fn secp256k1_ecdsa_sign_recoverable(
+        cx: *const Context,
+        sig: *mut RecoverableSignature,
+        msg32: *const c_uchar,
+        sk: *const c_uchar,
+        noncefn: NonceFn,
+        noncedata: *const c_void,
+    ) -> c_int;
 
-    #[cfg_attr(not(rust_secp_no_symbol_renaming), link_name = "rustsecp256k1_v0_8_1_ecdsa_recover")]
-    pub fn secp256k1_ecdsa_recover(cx: *const Context,
-                                   pk: *mut PublicKey,
-                                   sig: *const RecoverableSignature,
-                                   msg32: *const c_uchar)
-                                   -> c_int;
+    #[cfg_attr(not(rust_secp_no_symbol_renaming), link_name = "rustsecp256k1_v0_14_ecdsa_recover")]
+    pub fn secp256k1_ecdsa_recover(
+        cx: *const Context,
+        pk: *mut PublicKey,
+        sig: *const RecoverableSignature,
+        msg32: *const c_uchar,
+    ) -> c_int;
 }
 
-
-#[cfg(fuzzing)]
+#[cfg(secp256k1_fuzz)]
 mod fuzz_dummy {
     use core::slice;
 
-    use crate::{secp256k1_ec_pubkey_create, secp256k1_ec_pubkey_parse, secp256k1_ec_pubkey_serialize, SECP256K1_SER_COMPRESSED};
     use super::*;
+    use crate::{
+        secp256k1_ec_pubkey_create, secp256k1_ec_pubkey_parse, secp256k1_ec_pubkey_serialize,
+        SECP256K1_SER_COMPRESSED,
+    };
 
     /// Sets sig to msg32||full pk
     pub unsafe fn secp256k1_ecdsa_sign_recoverable(
@@ -171,10 +182,16 @@ mod fuzz_dummy {
         }
         // Sign
         let sig_sl = slice::from_raw_parts_mut(sig as *mut u8, 65);
-        let msg_sl = slice::from_raw_parts(msg32 as *const u8, 32);
+        let msg_sl = slice::from_raw_parts(msg32.cast::<u8>(), 32);
         sig_sl[..32].copy_from_slice(msg_sl);
         let mut out_len: size_t = 33;
-        secp256k1_ec_pubkey_serialize(cx, sig_sl[32..].as_mut_ptr(), &mut out_len, &new_pk, SECP256K1_SER_COMPRESSED);
+        secp256k1_ec_pubkey_serialize(
+            cx,
+            sig_sl[32..].as_mut_ptr(),
+            &mut out_len,
+            &new_pk,
+            SECP256K1_SER_COMPRESSED,
+        );
         // Encode the parity of the pubkey in the final byte as 0/1,
         // which is the same encoding (though the parity is computed
         // differently) as real recoverable signatures.
@@ -187,15 +204,15 @@ mod fuzz_dummy {
         cx: *const Context,
         pk: *mut PublicKey,
         sig: *const RecoverableSignature,
-        msg32: *const c_uchar
+        msg32: *const c_uchar,
     ) -> c_int {
-        let sig_sl = slice::from_raw_parts(sig as *const u8, 65);
-        let msg_sl = slice::from_raw_parts(msg32 as *const u8, 32);
+        let sig_sl = slice::from_raw_parts(sig.cast::<u8>(), 65);
+        let msg_sl = slice::from_raw_parts(msg32.cast::<u8>(), 32);
 
         if sig_sl[64] >= 4 {
             return 0;
         }
-        // Pull the original pk out of the siganture
+        // Pull the original pk out of the signature
         let mut pk_ser = [0u8; 33];
         pk_ser.copy_from_slice(&sig_sl[32..]);
         pk_ser.swap(0, 32);
@@ -220,5 +237,5 @@ mod fuzz_dummy {
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(secp256k1_fuzz)]
 pub use self::fuzz_dummy::*;

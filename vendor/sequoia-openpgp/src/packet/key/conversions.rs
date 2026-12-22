@@ -20,14 +20,17 @@ use crate::Result;
 macro_rules! convert {
     ( $x:ident ) => {
         // XXX: This is ugly, but how can we do better?
+        { // XXX: Appease rustc 1.80.1 which doesn't like annotations on expressions.
+        #[allow(clippy::missing_transmute_annotations)]
         unsafe { std::mem::transmute($x) }
+        }
     }
 }
 
 macro_rules! convert_ref {
     ( $x:ident ) => {
         // XXX: This is ugly, but how can we do better?
-        #[allow(clippy::transmute_ptr_to_ptr)]
+        #[allow(clippy::missing_transmute_annotations)]
         unsafe { std::mem::transmute($x) }
     }
 }
@@ -249,12 +252,12 @@ macro_rules! create_part_conversions {
             }
 
             /// Changes the key's parts tag to `UnspecifiedParts`.
-            pub fn parts_as_unspecified(&$($l)* self) -> &$Key<$($l, )* UnspecifiedParts, $($g, )*> {
+            pub fn parts_as_unspecified(&$($l)* self) -> &$($l)* $Key<$($l, )* UnspecifiedParts, $($g, )*> {
                 convert_ref!(self)
             }
 
             /// Changes the key's parts tag to `UnspecifiedParts`.
-            pub fn parts_as_unspecified_mut(&$($l)* mut self) -> &mut $Key<$($l, )* UnspecifiedParts, $($g, )*> {
+            pub fn parts_as_unspecified_mut(&$($l)* mut self) -> &$($l)* mut $Key<$($l, )* UnspecifiedParts, $($g, )*> {
                 convert_ref!(self)
             }
         }
@@ -271,7 +274,9 @@ macro_rules! create_role_conversions {
                     where P: KeyParts
                 {
                     fn from(p: $Key<$($l, )* P, $from_role>) -> Self {
-                        convert!(p)
+                        let mut k: Self = convert!(p);
+                        k.set_role(<$to_role>::role());
+                        k
                     }
                 }
 
@@ -305,7 +310,13 @@ macro_rules! create_role_conversions {
 }
 
 macro_rules! create_conversions {
-    ( $Key:ident<$( $l:lifetime ),*> ) => {
+    ( $Key:ident ) => {
+        create_conversions!(@ $Key);
+    };
+    ( $Key:ident < $( $l:lifetime ),* > ) => {
+        create_conversions!(@ $Key $( $l ),*);
+    };
+    ( @ $Key:ident $( $l:lifetime ),* ) => {
         create_part_conversions!($Key<$($l ),* ; R> where R: KeyRole);
         create_role_conversions!($Key<$($l ),* >);
 
@@ -317,7 +328,9 @@ macro_rules! create_conversions {
                 impl<$($l ),*> From<$Key<$($l, )* $from_parts, $from_role>> for $Key<$($l, )* $to_parts, $to_role>
                 {
                     fn from(p: $Key<$($l, )* $from_parts, $from_role>) -> Self {
-                        convert!(p)
+                        let mut k: Self = convert!(p);
+                        k.set_role(<$to_role>::role());
+                        k
                     }
                 }
 
@@ -344,7 +357,8 @@ macro_rules! create_conversions {
                     type Error = anyhow::Error;
                     fn try_from(p: $Key<$($l, )* $from_parts, $from_role>) -> Result<Self> {
                         // First, just change the role.
-                        let k: $Key<$($l, )* $from_parts, $to_role> = p.into();
+                        let mut k: $Key<$($l, )* $from_parts, $to_role> = p.into();
+                        k.set_role(<$to_role>::role());
                         // Now change the parts.
                         k.try_into()
                     }
@@ -473,7 +487,9 @@ macro_rules! create_conversions {
         {
             /// Changes the key's role tag to `PrimaryRole`.
             pub fn role_into_primary(self) -> $Key<$($l, )* P, PrimaryRole> {
-                convert!(self)
+                let mut k: $Key<$($l, )* P, PrimaryRole> = convert!(self);
+                k.set_role(PrimaryRole::role());
+                k
             }
 
             /// Changes the key's role tag to `PrimaryRole`.
@@ -489,7 +505,9 @@ macro_rules! create_conversions {
             /// Changes the key's role tag to `SubordinateRole`.
             pub fn role_into_subordinate(self) -> $Key<$($l, )* P, SubordinateRole>
             {
-                convert!(self)
+                let mut k: $Key<$($l, )* P, SubordinateRole> = convert!(self);
+                k.set_role(SubordinateRole::role());
+                k
             }
 
             /// Changes the key's role tag to `SubordinateRole`.
@@ -507,7 +525,9 @@ macro_rules! create_conversions {
             /// Changes the key's role tag to `UnspecifiedRole`.
             pub fn role_into_unspecified(self) -> $Key<$($l, )* P, UnspecifiedRole>
             {
-                convert!(self)
+                let mut k: $Key<$($l, )* P, UnspecifiedRole> = convert!(self);
+                k.set_role(UnspecifiedRole::role());
+                k
             }
 
             /// Changes the key's role tag to `UnspecifiedRole`.
@@ -525,9 +545,10 @@ macro_rules! create_conversions {
     }
 }
 
-create_conversions!(Key<>);
-create_conversions!(Key4<>);
-create_conversions!(KeyBundle<>);
+create_conversions!(Key);
+create_conversions!(Key4);
+create_conversions!(Key6);
+create_conversions!(KeyBundle);
 
 // A hack, since the type has to be an ident, which means that we
 // can't use <>.

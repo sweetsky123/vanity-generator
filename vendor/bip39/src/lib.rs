@@ -13,7 +13,7 @@
 
 //! # BIP39 Mnemonic Codes
 //!
-//! https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki
+//! Library crate implementing [BIP39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki)
 //!
 
 #![deny(non_upper_case_globals)]
@@ -24,31 +24,46 @@
 #![deny(unused_imports)]
 #![deny(missing_docs)]
 #![cfg_attr(all(not(test), not(feature = "std")), no_std)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 #[cfg(any(test, feature = "std"))]
 pub extern crate core;
 
-extern crate bitcoin_hashes;
-extern crate rand_core;
+#[cfg(feature = "alloc")]
+extern crate alloc;
 
-#[cfg(feature = "std")]
+extern crate bitcoin_hashes;
+
+#[cfg(feature = "unicode-normalization")]
 extern crate unicode_normalization;
 
 #[cfg(feature = "rand")]
-extern crate rand;
+pub extern crate crate_rand as rand;
+#[cfg(feature = "rand_core")]
+pub extern crate rand_core;
 #[cfg(feature = "serde")]
 pub extern crate serde;
 
+#[cfg(feature = "alloc")]
+use alloc::borrow::Cow;
 use core::{fmt, str};
 
-#[cfg(feature = "std")]
-use std::borrow::Cow;
+#[cfg(all(feature = "alloc", not(feature = "std")))]
+use alloc::{string::ToString, vec::Vec};
+
+/// We support a wide range of dependency versions for `rand` and `rand_core` and not
+/// all versions play nicely together. These re-exports fix that.
+#[cfg(all(feature = "rand", feature = "rand_core"))]
+use rand::{CryptoRng, RngCore};
+#[cfg(all(not(feature = "rand"), feature = "rand_core"))]
+use rand_core::{CryptoRng, RngCore};
+
 #[cfg(feature = "std")]
 use std::error;
 
 use bitcoin_hashes::{sha256, Hash};
 
-#[cfg(feature = "std")]
+#[cfg(feature = "unicode-normalization")]
 use unicode_normalization::UnicodeNormalization;
 
 #[cfg(feature = "zeroize")]
@@ -56,8 +71,6 @@ extern crate zeroize;
 #[cfg(feature = "zeroize")]
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-#[macro_use]
-mod internal_macros;
 mod language;
 mod pbkdf2;
 
@@ -80,18 +93,18 @@ pub struct AmbiguousLanguages([bool; language::MAX_NB_LANGUAGES]);
 
 impl AmbiguousLanguages {
 	/// Presents the possible languages in the form of a slice of booleans
-	/// that correspond to the occurrences in [Language::all()].
+	/// that correspond to the occurrences in [Language::ALL].
 	pub fn as_bools(&self) -> &[bool; language::MAX_NB_LANGUAGES] {
 		&self.0
 	}
 
 	/// An iterator over the possible languages.
 	pub fn iter(&self) -> impl Iterator<Item = Language> + '_ {
-		Language::all().iter().enumerate().filter(move |(i, _)| self.0[*i]).map(|(_, l)| *l)
+		Language::ALL.iter().enumerate().filter(move |(i, _)| self.0[*i]).map(|(_, l)| *l)
 	}
 
 	/// Returns a vector of the possible languages.
-	#[cfg(feature = "std")]
+	#[cfg(feature = "alloc")]
 	pub fn to_vec(&self) -> Vec<Language> {
 		self.iter().collect()
 	}
@@ -152,19 +165,51 @@ impl fmt::Display for Error {
 #[cfg(feature = "std")]
 impl error::Error for Error {}
 
+/// Supported BIP39 mnemonic word counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WordCount {
+	/// 12-word mnemonic (128-bit entropy)
+	Words12,
+	/// 15-word mnemonic (160-bit entropy)
+	Words15,
+	/// 18-word mnemonic (192-bit entropy)
+	Words18,
+	/// 21-word mnemonic (224-bit entropy)
+	Words21,
+	/// 24-word mnemonic (256-bit entropy)
+	Words24,
+}
+
+impl From<WordCount> for usize {
+	fn from(word_count: WordCount) -> Self {
+		match word_count {
+			WordCount::Words12 => 12,
+			WordCount::Words15 => 15,
+			WordCount::Words18 => 18,
+			WordCount::Words21 => 21,
+			WordCount::Words24 => 24,
+		}
+	}
+}
+
 /// A mnemonic code.
 ///
 /// The [core::str::FromStr] implementation will try to determine the language of the
 /// mnemonic from all the supported languages. (Languages have to be explicitly enabled using
 /// the Cargo features.)
 ///
+/// With the `serde` feature, unambiguous mnemonics serialize as their phrase. Mnemonics whose
+/// phrase matches multiple enabled languages serialize as
+/// `bip39:v1:<language>:<phrase>` so their language survives deserialization. Deserialization
+/// accepts both representations.
+///
 /// Supported number of words are 12, 15, 18, 21, and 24.
-#[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "zeroize", derive(Zeroize, ZeroizeOnDrop))]
 pub struct Mnemonic {
 	/// The language the mnemonic.
 	lang: Language,
-	/// The indiced of the words.
+	/// The indices of the words.
 	/// Mnemonics with less than the max nb of words are terminated with EOF.
 	words: [u16; MAX_NB_WORDS],
 }
@@ -172,14 +217,139 @@ pub struct Mnemonic {
 #[cfg(feature = "zeroize")]
 impl zeroize::DefaultIsZeroes for Language {}
 
-serde_string_impl!(Mnemonic, "a BIP-39 Mnemonic Code");
+#[cfg(feature = "serde")]
+const SERDE_TAG_PREFIX: &str = "bip39:v1:";
+
+#[cfg(feature = "serde")]
+fn serde_language_name(language: Language) -> &'static str {
+	match language {
+		Language::English => "english",
+		#[cfg(feature = "chinese-simplified")]
+		Language::SimplifiedChinese => "simplified-chinese",
+		#[cfg(feature = "chinese-traditional")]
+		Language::TraditionalChinese => "traditional-chinese",
+		#[cfg(feature = "czech")]
+		Language::Czech => "czech",
+		#[cfg(feature = "french")]
+		Language::French => "french",
+		#[cfg(feature = "italian")]
+		Language::Italian => "italian",
+		#[cfg(feature = "japanese")]
+		Language::Japanese => "japanese",
+		#[cfg(feature = "korean")]
+		Language::Korean => "korean",
+		#[cfg(feature = "portuguese")]
+		Language::Portuguese => "portuguese",
+		#[cfg(feature = "spanish")]
+		Language::Spanish => "spanish",
+	}
+}
+
+#[cfg(feature = "serde")]
+fn serde_language_from_name(name: &str) -> Option<Language> {
+	match name {
+		"english" => Some(Language::English),
+		#[cfg(feature = "chinese-simplified")]
+		"simplified-chinese" => Some(Language::SimplifiedChinese),
+		#[cfg(feature = "chinese-traditional")]
+		"traditional-chinese" => Some(Language::TraditionalChinese),
+		#[cfg(feature = "czech")]
+		"czech" => Some(Language::Czech),
+		#[cfg(feature = "french")]
+		"french" => Some(Language::French),
+		#[cfg(feature = "italian")]
+		"italian" => Some(Language::Italian),
+		#[cfg(feature = "japanese")]
+		"japanese" => Some(Language::Japanese),
+		#[cfg(feature = "korean")]
+		"korean" => Some(Language::Korean),
+		#[cfg(feature = "portuguese")]
+		"portuguese" => Some(Language::Portuguese),
+		#[cfg(feature = "spanish")]
+		"spanish" => Some(Language::Spanish),
+		_ => None,
+	}
+}
+
+#[cfg(feature = "serde")]
+struct SerdeMnemonic<'a>(&'a Mnemonic);
+
+#[cfg(feature = "serde")]
+impl fmt::Display for SerdeMnemonic<'_> {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		f.write_str(SERDE_TAG_PREFIX)?;
+		f.write_str(serde_language_name(self.0.language()))?;
+		f.write_str(":")?;
+		self.0.fmt(f)
+	}
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for Mnemonic {
+	fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+	where
+		S: serde::Serializer,
+	{
+		if let Err(Error::AmbiguousLanguages(_)) = Mnemonic::language_of_iter(self.words()) {
+			serializer.collect_str(&SerdeMnemonic(self))
+		} else {
+			serializer.collect_str(self)
+		}
+	}
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Mnemonic {
+	fn deserialize<D>(deserializer: D) -> Result<Mnemonic, D::Error>
+	where
+		D: serde::Deserializer<'de>,
+	{
+		struct Visitor;
+
+		impl<'de> serde::de::Visitor<'de> for Visitor {
+			type Value = Mnemonic;
+
+			fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+				formatter.write_str("a BIP-39 Mnemonic Code")
+			}
+
+			fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+			where
+				E: serde::de::Error,
+			{
+				if !value.starts_with(SERDE_TAG_PREFIX) {
+					return value.parse().map_err(E::custom);
+				}
+
+				let tagged = &value[SERDE_TAG_PREFIX.len()..];
+				let separator = tagged
+					.find(':')
+					.ok_or_else(|| E::custom("missing BIP-39 mnemonic language separator"))?;
+				let language = serde_language_from_name(&tagged[..separator])
+					.ok_or_else(|| E::custom("unknown BIP-39 mnemonic language"))?;
+				let phrase = &tagged[separator + 1..];
+
+				#[cfg(feature = "unicode-normalization")]
+				{
+					Mnemonic::parse_in(language, phrase).map_err(E::custom)
+				}
+				#[cfg(not(feature = "unicode-normalization"))]
+				{
+					Mnemonic::parse_in_normalized(language, phrase).map_err(E::custom)
+				}
+			}
+		}
+
+		deserializer.deserialize_str(Visitor)
+	}
+}
 
 impl Mnemonic {
 	/// Ensure the content of the [Cow] is normalized UTF8.
 	/// Performing this on a [Cow] means that all allocations for normalization
 	/// can be avoided for languages without special UTF8 characters.
 	#[inline]
-	#[cfg(feature = "std")]
+	#[cfg(feature = "unicode-normalization")]
 	pub fn normalize_utf8_cow<'a>(cow: &mut Cow<'a, str>) {
 		let is_nfkd = unicode_normalization::is_nfkd_quick(cow.as_ref().chars());
 		if is_nfkd != unicode_normalization::IsNormalized::Yes {
@@ -241,68 +411,59 @@ impl Mnemonic {
 
 	/// Generate a new [Mnemonic] in the given language
 	/// with the given randomness source.
-	/// For the different supported word counts, see documentation on [Mnemonic].
+	/// For the different supported word counts, see documentation on [WordCount].
 	///
 	/// Example:
 	///
 	/// ```
-	/// extern crate rand;
-	/// extern crate bip39;
+	/// use bip39::{Mnemonic, Language, WordCount};
 	///
-	/// use bip39::{Mnemonic, Language};
-	///
-	/// let mut rng = rand::thread_rng();
-	/// let m = Mnemonic::generate_in_with(&mut rng, Language::English, 24).unwrap();
+	/// let mut rng = bip39::rand::rngs::OsRng;
+	/// let m = Mnemonic::generate_in_with(&mut rng, Language::English, WordCount::Words24).unwrap();
 	/// ```
+	#[cfg(feature = "rand_core")]
 	pub fn generate_in_with<R>(
 		rng: &mut R,
 		language: Language,
-		word_count: usize,
+		word_count: WordCount,
 	) -> Result<Mnemonic, Error>
 	where
-		R: rand_core::RngCore + rand_core::CryptoRng,
+		R: RngCore + CryptoRng,
 	{
-		if is_invalid_word_count(word_count) {
-			return Err(Error::BadWordCount(word_count));
-		}
-
+		let word_count = usize::from(word_count);
 		let entropy_bytes = (word_count / 3) * 4;
 		let mut entropy = [0u8; (MAX_NB_WORDS / 3) * 4];
-		rand_core::RngCore::fill_bytes(rng, &mut entropy[0..entropy_bytes]);
+		RngCore::fill_bytes(rng, &mut entropy[0..entropy_bytes]);
 		Mnemonic::from_entropy_in(language, &entropy[0..entropy_bytes])
 	}
 
 	/// Generate a new [Mnemonic] in the given language.
-	/// For the different supported word counts, see documentation on [Mnemonic].
+	/// For the different supported word counts, see documentation on [WordCount].
 	///
 	/// Example:
 	///
 	/// ```
-	/// extern crate bip39;
+	/// use bip39::{Mnemonic, Language, WordCount};
 	///
-	/// use bip39::{Mnemonic, Language};
-	///
-	/// let m = Mnemonic::generate_in(Language::English, 24).unwrap();
+	/// let m = Mnemonic::generate_in(Language::English, WordCount::Words24).unwrap();
 	/// ```
 	#[cfg(feature = "rand")]
-	pub fn generate_in(language: Language, word_count: usize) -> Result<Mnemonic, Error> {
-		Mnemonic::generate_in_with(&mut rand::thread_rng(), language, word_count)
+	pub fn generate_in(language: Language, word_count: WordCount) -> Result<Mnemonic, Error> {
+		Mnemonic::generate_in_with(&mut rand::rngs::OsRng, language, word_count)
 	}
 
 	/// Generate a new [Mnemonic] in English.
-	/// For the different supported word counts, see documentation on [Mnemonic].
+	/// For the different supported word counts, see documentation on [WordCount].
 	///
 	/// Example:
 	///
 	/// ```
-	/// extern crate bip39;
+	/// use bip39::{Mnemonic, WordCount};
 	///
-	/// use bip39::{Mnemonic,};
-	///
-	/// let m = Mnemonic::generate(24).unwrap();
+	/// let m = Mnemonic::generate(WordCount::Words24).unwrap();
 	/// ```
 	#[cfg(feature = "rand")]
-	pub fn generate(word_count: usize) -> Result<Mnemonic, Error> {
+	pub fn generate(word_count: WordCount) -> Result<Mnemonic, Error> {
 		Mnemonic::generate_in(Language::English, word_count)
 	}
 
@@ -311,17 +472,55 @@ impl Mnemonic {
 		self.lang
 	}
 
-	/// Get an iterator over the words.
-	pub fn word_iter(&self) -> impl Iterator<Item = &'static str> + Clone + '_ {
+	/// Returns an iterator over the words of the [Mnemonic].
+	///
+	/// # Examples
+	///
+	/// Basic usage:
+	///
+	/// ```
+	/// use bip39::Mnemonic;
+	///
+	/// let mnemonic = Mnemonic::from_entropy(&[0; 32]).unwrap();
+	/// for (i, word) in mnemonic.words().enumerate() {
+	///     println!("{}. {}", i, word);
+	/// }
+	/// ```
+	pub fn words(&self) -> impl Iterator<Item = &'static str> + Clone + '_ {
 		let list = self.lang.word_list();
-		self.words.iter().take_while(|w| **w != EOF).map(move |w| list[*w as usize])
+		self.word_indices().map(move |i| list[i])
+	}
+
+	/// Returns an iterator over the words of the [Mnemonic].
+	#[deprecated(since = "2.1.0", note = "Use Mnemonic::words instead")]
+	pub fn word_iter(&self) -> impl Iterator<Item = &'static str> + Clone + '_ {
+		self.words()
+	}
+
+	/// Returns an iterator over [Mnemonic] word indices.
+	///
+	/// # Examples
+	///
+	/// Basic usage:
+	///
+	/// ```
+	/// use bip39::{Language, Mnemonic};
+	///
+	/// let list = Language::English.word_list();
+	/// let mnemonic = Mnemonic::from_entropy(&[0; 32]).unwrap();
+	/// for i in mnemonic.word_indices() {
+	/// 	println!("{} ({})", list[i], i);
+	/// }
+	/// ```
+	pub fn word_indices(&self) -> impl Iterator<Item = usize> + Clone + '_ {
+		self.words.iter().take_while(|&&w| w != EOF).map(|w| *w as usize)
 	}
 
 	/// Determine the language of the mnemonic as a word iterator.
 	/// See documentation on [Mnemonic::language_of] for more info.
 	fn language_of_iter<'a, W: Iterator<Item = &'a str>>(words: W) -> Result<Language, Error> {
 		let mut words = words.peekable();
-		let langs = Language::all();
+		let langs = Language::ALL;
 		{
 			// Start scope to drop first_word so that words can be reborrowed later.
 			let first_word = words.peek().ok_or(Error::BadWordCount(0))?;
@@ -470,7 +669,7 @@ impl Mnemonic {
 	}
 
 	/// Parse a mnemonic in the given language.
-	#[cfg(feature = "std")]
+	#[cfg(feature = "unicode-normalization")]
 	pub fn parse_in<'a, S: Into<Cow<'a, str>>>(
 		language: Language,
 		s: S,
@@ -481,13 +680,13 @@ impl Mnemonic {
 	}
 
 	/// Parse a mnemonic and detect the language from the enabled languages.
-	#[cfg(feature = "std")]
+	#[cfg(feature = "unicode-normalization")]
 	pub fn parse<'a, S: Into<Cow<'a, str>>>(s: S) -> Result<Mnemonic, Error> {
 		let mut cow = s.into();
 		Mnemonic::normalize_utf8_cow(&mut cow);
 
-		let language = if Language::all().len() == 1 {
-			Language::all()[0]
+		let language = if Language::ALL.len() == 1 {
+			Language::ALL[0]
 		} else {
 			Mnemonic::language_of(cow.as_ref())?
 		};
@@ -497,7 +696,7 @@ impl Mnemonic {
 
 	/// Get the number of words in the mnemonic.
 	pub fn word_count(&self) -> usize {
-		self.words.iter().take_while(|w| **w != EOF).count()
+		self.word_indices().count()
 	}
 
 	/// Convert to seed bytes with a passphrase in normalized UTF8.
@@ -506,17 +705,12 @@ impl Mnemonic {
 		const PBKDF2_BYTES: usize = 64;
 
 		let mut seed = [0u8; PBKDF2_BYTES];
-		pbkdf2::pbkdf2(
-			self.word_iter(),
-			normalized_passphrase.as_bytes(),
-			PBKDF2_ROUNDS,
-			&mut seed,
-		);
+		pbkdf2::pbkdf2(self.words(), normalized_passphrase.as_bytes(), PBKDF2_ROUNDS, &mut seed);
 		seed
 	}
 
 	/// Convert to seed bytes.
-	#[cfg(feature = "std")]
+	#[cfg(feature = "unicode-normalization")]
 	pub fn to_seed<'a, P: Into<Cow<'a, str>>>(&self, passphrase: P) -> [u8; 64] {
 		let normalized_passphrase = {
 			let mut cow = passphrase.into();
@@ -528,13 +722,8 @@ impl Mnemonic {
 
 	/// Convert the mnemonic back to the entropy used to generate it.
 	/// The return value is a byte array and the size.
-	/// Use [Mnemonic::to_entropy] (needs `std`) to get a [Vec<u8>].
+	/// Use [Mnemonic::to_entropy] (needs `std`) to get a [`Vec<u8>`].
 	pub fn to_entropy_array(&self) -> ([u8; 33], usize) {
-		// We unwrap errors here because this method can only be called on
-		// values that were already previously validated.
-
-		let language = Mnemonic::language_of_iter(self.word_iter()).unwrap();
-
 		// Preallocate enough space for the longest possible word list
 		let mut entropy = [0; 33];
 		let mut cursor = 0;
@@ -542,9 +731,7 @@ impl Mnemonic {
 		let mut remainder = 0;
 
 		let nb_words = self.word_count();
-		for word in self.word_iter() {
-			let idx = language.find_word(word).expect("invalid mnemonic");
-
+		for idx in self.word_indices() {
 			remainder |= ((idx as u32) << (32 - 11)) >> offset;
 			offset += 11;
 
@@ -565,16 +752,45 @@ impl Mnemonic {
 	}
 
 	/// Convert the mnemonic back to the entropy used to generate it.
-	#[cfg(feature = "std")]
+	#[cfg(feature = "alloc")]
 	pub fn to_entropy(&self) -> Vec<u8> {
 		let (arr, len) = self.to_entropy_array();
 		arr[0..len].to_vec()
+	}
+
+	/// Return checksum value for the Mnemonic.
+	///
+	/// The checksum value is the numerical value of the first `self.word_count() / 3` bits of the
+	/// [SHA256](https://en.wikipedia.org/wiki/SHA-2) digest of the Mnemonic's entropy, and is
+	/// encoded by the last word of the mnemonic sentence.
+	///
+	/// This is useful for validating the integrity of a mnemonic: For a valid mnemonic `m`, the
+	/// following assertion should hold:
+	///
+	/// ```rust
+	/// # use bip39::Mnemonic;
+	/// # use bitcoin_hashes::{Hash, sha256, hex::FromHex};
+	/// # let ent = Vec::from_hex("98FE3D0FF6E955A484B0A1D0C9CE10F6").unwrap();
+	/// # let m = Mnemonic::from_entropy(&ent).unwrap();
+	/// let checksum_width = m.word_count() / 3;
+	/// let shift_width = 8 - checksum_width;
+	/// assert_eq!(sha256::Hash::hash(&m.to_entropy())[0] >> shift_width, m.checksum());
+	/// ```
+	///
+	/// Note that since this library constrains initialization of `Mnemonic` instances through an
+	/// API that guarantees validity, all `Mnemonic` instances should be valid and the above
+	/// condition should hold.
+	pub fn checksum(&self) -> u8 {
+		let word_count = self.word_count();
+		let last_word = self.words[word_count - 1];
+		let mask = 0xFF >> (8 - word_count / 3);
+		last_word as u8 & mask
 	}
 }
 
 impl fmt::Display for Mnemonic {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		for (i, word) in self.word_iter().enumerate() {
+		for (i, word) in self.words().enumerate() {
 			if i > 0 {
 				f.write_str(" ")?;
 			}
@@ -584,15 +800,24 @@ impl fmt::Display for Mnemonic {
 	}
 }
 
+impl fmt::Debug for Mnemonic {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("Mnemonic")
+			.field("lang", &self.language())
+            // TODO(msrv>=1.53): switch to `.finish_non_exhaustive()` once MSRV 1.41 is dropped.
+			.finish()
+	}
+}
+
 impl str::FromStr for Mnemonic {
 	type Err = Error;
 
 	fn from_str(s: &str) -> Result<Mnemonic, Error> {
-		#[cfg(feature = "std")]
+		#[cfg(feature = "unicode-normalization")]
 		{
 			Mnemonic::parse(s)
 		}
-		#[cfg(not(feature = "std"))]
+		#[cfg(not(feature = "unicode-normalization"))]
 		{
 			Mnemonic::parse_normalized(s)
 		}
@@ -612,9 +837,9 @@ mod tests {
 	#[cfg(feature = "rand")]
 	#[test]
 	fn test_language_of() {
-		for lang in Language::all() {
-			let m = Mnemonic::generate_in(*lang, 24).unwrap();
-			assert_eq!(*lang, Mnemonic::language_of_iter(m.word_iter()).unwrap());
+		for lang in Language::ALL {
+			let m = Mnemonic::generate_in(*lang, WordCount::Words24).unwrap();
+			assert_eq!(*lang, Mnemonic::language_of_iter(m.words()).unwrap());
 			assert_eq!(
 				*lang,
 				Mnemonic::language_of_iter(m.to_string().split_whitespace()).unwrap()
@@ -630,10 +855,10 @@ mod tests {
 		let mut present = [false; language::MAX_NB_LANGUAGES];
 		let mut present_vec = Vec::new();
 		let mut alternate = true;
-		for i in 0..Language::all().len() {
+		for i in 0..Language::ALL.len() {
 			present[i] = alternate;
 			if alternate {
-				present_vec.push(Language::all()[i]);
+				present_vec.push(Language::ALL[i]);
 			}
 			alternate = !alternate;
 		}
@@ -645,16 +870,30 @@ mod tests {
 	#[cfg(feature = "rand")]
 	#[test]
 	fn test_generate() {
-		let _ = Mnemonic::generate(24).unwrap();
-		let _ = Mnemonic::generate_in(Language::English, 24).unwrap();
-		let _ = Mnemonic::generate_in_with(&mut rand::thread_rng(), Language::English, 24).unwrap();
+		let _ = Mnemonic::generate(WordCount::Words24).unwrap();
+		let _ = Mnemonic::generate_in(Language::English, WordCount::Words24).unwrap();
+		let _ = Mnemonic::generate_in_with(
+			&mut rand::rngs::OsRng,
+			Language::English,
+			WordCount::Words24,
+		)
+		.unwrap();
 	}
 
 	#[cfg(feature = "rand")]
 	#[test]
 	fn test_generate_word_counts() {
-		for word_count in [12, 15, 18, 21, 24].iter() {
-			let _ = Mnemonic::generate(*word_count).unwrap();
+		for (word_count, expected) in [
+			(WordCount::Words12, 12),
+			(WordCount::Words15, 15),
+			(WordCount::Words18, 18),
+			(WordCount::Words21, 21),
+			(WordCount::Words24, 24),
+		]
+		.iter()
+		{
+			assert_eq!(usize::from(*word_count), *expected);
+			assert_eq!(Mnemonic::generate(*word_count).unwrap().word_count(), *expected);
 		}
 	}
 
@@ -811,7 +1050,7 @@ mod tests {
 				mnemonic_str
 			);
 
-			#[cfg(features = "std")]
+			#[cfg(feature = "unicode-normalization")]
 			{
 				assert_eq!(&mnemonic.to_string(), mnemonic_str, "failed vector: {}", mnemonic_str);
 				assert_eq!(
@@ -834,12 +1073,57 @@ mod tests {
 				);
 				assert_eq!(&entropy, &mnemonic.to_entropy(), "failed vector: {}", mnemonic_str);
 				assert_eq!(
-					&entropy,
+					&entropy[..],
 					&mnemonic.to_entropy_array().0[0..entropy.len()],
 					"failed vector: {}",
 					mnemonic_str
 				);
 			}
+		}
+	}
+
+	#[test]
+	fn checksum() {
+		let vectors = [
+			"00000000000000000000000000000000",
+			"7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f",
+			"80808080808080808080808080808080",
+			"ffffffffffffffffffffffffffffffff",
+			"000000000000000000000000000000000000000000000000",
+			"7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f",
+			"808080808080808080808080808080808080808080808080",
+			"ffffffffffffffffffffffffffffffffffffffffffffffff",
+			"0000000000000000000000000000000000000000000000000000000000000000",
+			"7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f",
+			"8080808080808080808080808080808080808080808080808080808080808080",
+			"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+			"9e885d952ad362caeb4efe34a8e91bd2",
+			"6610b25967cdcca9d59875f5cb50b0ea75433311869e930b",
+			"68a79eaca2324873eacc50cb9c6eca8cc68ea5d936f98787c60c7ebc74e6ce7c",
+			"c0ba5a8e914111210f2bd131f3d5e08d",
+			"6d9be1ee6ebd27a258115aad99b7317b9c8d28b6d76431c3",
+			"9f6a2878b2520799a44ef18bc7df394e7061a224d2c33cd015b157d746869863",
+			"23db8160a31d3e0dca3688ed941adbf3",
+			"8197a4a47f0425faeaa69deebc05ca29c0a5b5cc76ceacc0",
+			"066dca1a2bb7e8a1db2832148ce9933eea0f3ac9548d793112d9a95c9407efad",
+			"f30f8c1da665478f49b001d94c5fc452",
+			"c10ec20dc3cd9f652c7fac2f1230f7a3c828389a14392f05",
+			"f585c11aec520db57dd353c69554b21a89b20fb0650966fa0a9d6f74fd989d8f",
+			"ed3b83f0d7913a19667a1cfd7298cd57",
+			"70639a4e81b151277b345476d169a3743ff3c141",
+			"ba2520298b92063a7a0ee1d453ba92513af81d4f86e1d336",
+			"9447d2cf44349cd88a58f5b4ff6f83b9a2d54c42f033e12b8e4d00cc",
+			"38711e550dc6557df8082b2a87f7860ebbe47ea5867a7068f5f0f5b85db68be8",
+		];
+
+		for entropy_hex in &vectors {
+			let ent = Vec::from_hex(entropy_hex).unwrap();
+			let m = Mnemonic::from_entropy(&ent).unwrap();
+			let word_count = m.word_count();
+			let cs = m.checksum();
+			let digest = sha256::Hash::hash(&ent);
+			dbg!(digest);
+			assert_eq!(digest[0] >> (8 - word_count / 3), cs);
 		}
 	}
 
@@ -887,6 +1171,80 @@ mod tests {
 
 		//greater than 256 bits
 		assert_eq!(Mnemonic::from_entropy(&vec![b'x'; 36]), Err(Error::BadEntropyBitCount(288)));
+	}
+
+	#[cfg(all(feature = "chinese-simplified", feature = "chinese-traditional"))]
+	#[test]
+	fn ambiguous_chinese_mnemonic_entropy_round_trip() {
+		let entropy = [0u8; 16];
+		let languages = [Language::SimplifiedChinese, Language::TraditionalChinese];
+
+		for language in languages.iter() {
+			let mnemonic = Mnemonic::from_entropy_in(*language, &entropy).unwrap();
+			let recovered = std::panic::catch_unwind(|| {
+				let (array, len) = mnemonic.to_entropy_array();
+				assert_eq!(&array[..len], &entropy[..]);
+				assert_eq!(mnemonic.to_entropy(), entropy);
+			});
+
+			assert!(
+				recovered.is_ok(),
+				"valid {:?} mnemonic must recover entropy without panicking",
+				language,
+			);
+		}
+	}
+
+	#[cfg(all(feature = "serde", feature = "chinese-simplified", feature = "chinese-traditional"))]
+	#[test]
+	fn serde_preserves_ambiguous_mnemonic_language() {
+		use serde_test::{assert_tokens, Token};
+
+		let entropy = [0u8; 16];
+		let english = Mnemonic::from_entropy_in(Language::English, &entropy).unwrap();
+		assert_tokens(
+			&english,
+			&[Token::Str(
+				"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+			)],
+		);
+
+		let cases = [
+			(
+				Language::SimplifiedChinese,
+				"bip39:v1:simplified-chinese:\
+				 的 的 的 的 的 的 的 的 的 的 的 在",
+			),
+			(
+				Language::TraditionalChinese,
+				"bip39:v1:traditional-chinese:\
+				 的 的 的 的 的 的 的 的 的 的 的 在",
+			),
+		];
+
+		for &(language, serialized) in &cases {
+			let mnemonic = Mnemonic::from_entropy_in(language, &entropy).unwrap();
+			assert_tokens(&mnemonic, &[Token::Str(serialized)]);
+		}
+	}
+
+	#[test]
+	fn debug_does_not_leak_phrase() {
+		let m = Mnemonic::from_entropy(&[0u8; 16]).unwrap();
+
+		let dbg = format!("{:?}", m);
+
+		assert!(dbg.starts_with("Mnemonic {") || dbg.starts_with("Mnemonic(") || dbg.contains("Mnemonic"),
+			"Debug output doesn't look like a struct: {}", dbg);
+		assert!(dbg.contains("lang"), "Debug must include language info: {}", dbg);
+
+		for w in m.words() {
+			assert!(
+				!dbg.contains(w),
+				"Debug leaked sensitive word: {} (output: {})",
+				w, dbg
+			);
+		}
 	}
 
 	#[cfg(all(feature = "japanese", feature = "std"))]

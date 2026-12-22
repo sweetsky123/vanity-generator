@@ -1,14 +1,20 @@
 //! Extended private keys
 
+// 本地性能补丁专用：bip32 0.6 是 no_std crate，但直驱 midstate 缓存
+// 需要 std::sync::OnceLock。本项目（vanity-generator）是 std binary，
+// 显式引入 std；上游面向 no_std target 的兼容性不受影响（补丁仅在
+// 本 vendor 副本中存在）。
+extern crate std;
+
 use crate::{
     ChildNumber, Depth, Error, ExtendedKey, ExtendedKeyAttrs, ExtendedPublicKey, HmacSha512,
-    KeyFingerprint, Prefix, PrivateKey, PrivateKeyBytes, PublicKey, Result, KEY_SIZE,
+    KEY_SIZE, KeyFingerprint, Prefix, PrivateKey, PrivateKeyBytes, PublicKey, Result,
 };
 use core::{
     fmt::{self, Debug},
     str::FromStr,
 };
-use hmac::Mac;
+use hmac::{KeyInit, Mac};
 use subtle::{Choice, ConstantTimeEq};
 use zeroize::Zeroize;
 
@@ -26,34 +32,37 @@ const BIP39_DOMAIN_SEPARATOR: [u8; 12] = [
 ];
 
 /// "Bitcoin seed" 常量 key 的 HMAC-SHA512 keyed midstates（ipad/opad 吸收
-/// 后的 [u64; 8] 状态对），进程级缓存（OnceLock）。首次调用用 bitcoin_hashes
-/// 引擎做标准 HMAC keying（与 RustCrypto hmac 逐字节一致），之后每次
+/// 后的 [u64; 8] 状态对），进程级缓存（OnceLock）。midstate 由 SHA-512
+/// 标准 IV（公开规范常量）经 sha2 0.11 公开 API `compress512` 单块压缩
+/// 而来（与 RustCrypto hmac 引擎的 ipad/opad 吸收逐字节一致），之后每次
 /// XPrv::new 直驱复用，消除每 attempt 的 ipad/opad 压缩。
 fn bitcoin_seed_midstates() -> ([u64; 8], [u64; 8]) {
-    use bitcoin_hashes::{sha512, Hash, HashEngine};
+    use sha2::block_api::compress512;
     use std::sync::OnceLock;
     static MIDS: OnceLock<([u64; 8], [u64; 8])> = OnceLock::new();
     *MIDS.get_or_init(|| {
+        // SHA-512 标准初始向量（FIPS 180-4 公开常量）
+        const IV: [u64; 8] = [
+            0x6a09e667f3bcc908,
+            0xbb67ae8584caa73b,
+            0x3c6ef372fe94f82b,
+            0xa54ff53a5f1d36f1,
+            0x510e527fade682d1,
+            0x9b05688c2b3e6c1f,
+            0x1f83d9abfb41bd6b,
+            0x5be0cd19137e2179,
+        ];
         let mut ipad = [0x36u8; 128];
         let mut opad = [0x5cu8; 128];
         for (i, b) in BIP39_DOMAIN_SEPARATOR.iter().enumerate() {
             ipad[i] ^= *b;
             opad[i] ^= *b;
         }
-        let mut ie = sha512::Hash::engine();
-        ie.input(&ipad);
-        let mut oe = sha512::Hash::engine();
-        oe.input(&opad);
-        let to_u64 = |mid: [u8; 64]| {
-            let mut st = [0u64; 8];
-            for (s, c) in st.iter_mut().zip(mid.chunks(8)) {
-                let mut t = [0u8; 8];
-                t.copy_from_slice(c);
-                *s = u64::from_be_bytes(t);
-            }
-            st
-        };
-        (to_u64(ie.midstate()), to_u64(oe.midstate()))
+        let mut si = IV;
+        compress512(&mut si, &[ipad]);
+        let mut so = IV;
+        compress512(&mut so, &[opad]);
+        (si, so)
     })
 }
 
@@ -77,13 +86,13 @@ pub struct ExtendedPrivateKey<K: PrivateKey> {
 
 /// 本地安全补丁：BIP32 扩展私钥 drop 时擦除链码。
 ///
-/// 背景：上游 bip32 0.5.3 无 zeroize feature（cargo 实测：unknown
-/// feature）。私钥字段 K（k256::ecdsa::SigningKey）的擦除已由 ecdsa
-/// crate **无条件**的 `impl Drop for SigningKey` 覆盖（drop →
-/// `secret_scalar.zeroize()`，volatile 写 32B 私钥标量并回写 ONE 保持
-/// NonZero 不变量）；而 `attrs.chain_code`（[u8; 32]）是普通字段，无
-/// 任何 Drop 路径——批量派生场景（如 Vec<XPrv> 每批重新分配）中链码
-/// 会残留在堆上，swap / core dump / 同机进程内存扫描可复原派生树。
+/// 背景：上游 bip32 0.6.0 仍无 zeroize feature。私钥字段 K
+/// （k256::ecdsa::SigningKey）的擦除已由 ecdsa crate **无条件**的
+/// `impl Drop for SigningKey` 覆盖（drop → `secret_scalar.zeroize()`，
+/// volatile 写 32B 私钥标量并回写 ONE 保持 NonZero 不变量）；
+/// 而 `attrs.chain_code`（[u8; 32]）是普通字段，无任何 Drop 路径——
+/// 批量派生场景（如 Vec<XPrv> 每批重新分配）中链码会残留在堆上，
+/// swap / core dump / 同机进程内存扫描可复原派生树。
 ///
 /// 此 impl 补齐链码擦除；`impl Drop` 在字段自动 drop 之前运行，与
 /// SigningKey 自身的 Drop 互不冲突。attrs 其余字段（depth /
@@ -103,9 +112,9 @@ where
 
     /// Derive a child key from the given [`DerivationPath`].
     #[cfg(feature = "alloc")]
-    pub fn derive_from_path<S>(seed: S, path: &DerivationPath) -> Result<Self>
+    pub fn derive_from_path<S>(seed: &S, path: &DerivationPath) -> Result<Self>
     where
-        S: AsRef<[u8]>,
+        S: AsRef<[u8]> + ?Sized,
     {
         path.iter().fold(Self::new(seed), |maybe_key, child_num| {
             maybe_key.and_then(|key| key.derive_child(child_num))
@@ -121,9 +130,9 @@ where
     /// 消息恰 64B，内/外层终块布局（0x80 填充 + BE128(1536)）与
     /// U 迭代同构，可完全复用 vendored bip39 pbkdf2 直驱的块布局。
     /// 其他 seed 长度（16/32B）保持原 RustCrypto hmac 引擎路径。
-    pub fn new<S>(seed: S) -> Result<Self>
+    pub fn new<S>(seed: &S) -> Result<Self>
     where
-        S: AsRef<[u8]>,
+        S: AsRef<[u8]> + ?Sized,
     {
         let seed = seed.as_ref();
         if ![16, 32, 64].contains(&seed.len()) {
@@ -140,13 +149,13 @@ where
             block[126] = 0x06; // 1536 = 0x0600 → BE128 高字节
             block[127] = 0x00;
             let mut st = si;
-            bitcoin_hashes::sha512::compress_block(&mut st, &block);
+            sha2::block_api::compress512(&mut st, &[block]);
             // 外层终块：BE(内层摘要)(64) || 常量尾
             for (c8, v) in block[..64].chunks_mut(8).zip(st.iter()) {
                 c8.copy_from_slice(&v.to_be_bytes());
             }
             let mut st2 = so;
-            bitcoin_hashes::sha512::compress_block(&mut st2, &block);
+            sha2::block_api::compress512(&mut st2, &[block]);
             let mut out = [0u8; 64];
             for (c8, v) in out.chunks_mut(8).zip(st2.iter()) {
                 c8.copy_from_slice(&v.to_be_bytes());
@@ -422,11 +431,9 @@ where
     K: PrivateKey,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // TODO(tarcieri): use `finish_non_exhaustive` when stable
         f.debug_struct("ExtendedPrivateKey")
-            .field("private_key", &"...")
             .field("attrs", &self.attrs)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

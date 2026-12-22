@@ -1,9 +1,9 @@
 //! Encodes a byte stream as OpenPGP's dash-escaped text.
 //!
 //! This filter is used to generate messages using the Cleartext
-//! Signature Framework (see [Section 7.1 of RFC 4880]).
+//! Signature Framework (see [Section 7.2 of RFC 9580]).
 //!
-//!   [Section 7.1 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-7.1
+//!   [Section 7.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-7.2
 
 use std::fmt;
 use std::io;
@@ -33,7 +33,6 @@ pub(super) struct DashEscapeFilter<'a, C: 'a> {
 }
 assert_send_and_sync!(DashEscapeFilter<'_, C> where C);
 
-#[allow(clippy::new_ret_no_self)]
 impl<'a> DashEscapeFilter<'a, Cookie> {
     /// Returns a new filter applying dash-escaping to all lines.
     pub fn new(inner: Message<'a>, cookie: Cookie)

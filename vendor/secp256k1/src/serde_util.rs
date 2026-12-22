@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: CC0-1.0
+
 use core::fmt;
 use core::marker::PhantomData;
 use core::str::{self, FromStr};
@@ -16,7 +18,7 @@ impl<T> FromStrVisitor<T> {
     }
 }
 
-impl<'de, T> de::Visitor<'de> for FromStrVisitor<T>
+impl<T> de::Visitor<'_> for FromStrVisitor<T>
 where
     T: FromStr,
     <T as FromStr>::Err: fmt::Display,
@@ -47,7 +49,7 @@ where
     }
 }
 
-impl<'de, F, T, Err> de::Visitor<'de> for BytesVisitor<F>
+impl<F, T, Err> de::Visitor<'_> for BytesVisitor<F>
 where
     F: FnOnce(&[u8]) -> Result<T, Err>,
     Err: fmt::Display,
@@ -72,7 +74,7 @@ macro_rules! impl_tuple_visitor {
 
         impl<F, T, E> $thing<F>
         where
-            F: FnOnce(&[u8]) -> Result<T, E>,
+            F: FnOnce([u8; $len]) -> Result<T, E>,
             E: fmt::Display,
         {
             pub fn new(expectation: &'static str, parse_fn: F) -> Self {
@@ -82,7 +84,7 @@ macro_rules! impl_tuple_visitor {
 
         impl<'de, F, T, E> de::Visitor<'de> for $thing<F>
         where
-            F: FnOnce(&[u8]) -> Result<T, E>,
+            F: FnOnce([u8; $len]) -> Result<T, E>,
             E: fmt::Display,
         {
             type Value = T;
@@ -104,7 +106,7 @@ macro_rules! impl_tuple_visitor {
                         return Err(de::Error::invalid_length(i, &self));
                     }
                 }
-                (self.parse_fn)(&bytes).map_err(de::Error::custom)
+                (self.parse_fn)(bytes).map_err(de::Error::custom)
             }
         }
     };

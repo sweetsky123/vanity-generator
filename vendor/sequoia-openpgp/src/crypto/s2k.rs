@@ -2,16 +2,19 @@
 //!
 //! String-to-key (S2K) specifiers are used to convert password
 //! strings into symmetric-key encryption/decryption keys.  See
-//! [Section 3.7 of RFC 4880].
+//! [Section 3.7 of RFC 9580].
 //!
-//!   [Section 3.7 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3.7
+//!   [Section 3.7 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.7
+
+use std::convert::TryInto;
 
 use crate::Error;
 use crate::Result;
 use crate::HashAlgorithm;
 use crate::crypto::Password;
 use crate::crypto::SessionKey;
-use crate::crypto::hash::Digest;
+use crate::policy::Policy;
+use crate::policy::S2KContext;
 
 use std::fmt;
 
@@ -22,19 +25,28 @@ use quickcheck::{Arbitrary, Gen};
 ///
 /// String-to-key (S2K) specifiers are used to convert password
 /// strings into symmetric-key encryption/decryption keys.  See
-/// [Section 3.7 of RFC 4880].  This is used to encrypt messages with
+/// [Section 3.7 of RFC 9580].  This is used to encrypt messages with
 /// a password (see [`SKESK`]), and to protect secret keys (see
 /// [`key::Encrypted`]).
 ///
-///   [Section 3.7 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3.7
+///   [Section 3.7 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.7
 ///   [`SKESK`]: crate::packet::SKESK
 ///   [`key::Encrypted`]: crate::packet::key::Encrypted
-///
-/// Note: This enum cannot be exhaustively matched to allow future
-/// extensions.
 #[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum S2K {
+    /// Argon2 Memory-Hard Password Hashing Function.
+    Argon2 {
+        /// The salt.
+        salt: [u8; 16],
+        /// Number of passes.
+        t: u8,
+        /// Degree of parallelism.
+        p: u8,
+        /// Exponent of memory size.
+        m: u8,
+    },
+
     /// Repeatently hashes the password with a public `salt` value.
     Iterated {
         /// Hash used for key derivation.
@@ -128,6 +140,32 @@ assert_send_and_sync!(S2K);
 
 impl Default for S2K {
     fn default() -> Self {
+        // XXX: Remove this implementation in v3.
+        Self::iterated_defaults()
+            .expect("Have randomness and parameters are representable")
+    }
+}
+
+impl S2K {
+    /// Creates a new iterated `S2K` object with default parameters.
+    ///
+    /// Usually, you should use `S2K`s [`Default`] implementation to
+    /// create `S2K` objects with sane default parameters.  The
+    /// parameters are chosen with contemporary machines in mind, and
+    /// should also be usable on lower-end devices like smartphones.
+    ///
+    ///   [`Default`]: std::default::Default
+    ///
+    /// This function explicitly selects the iterated S2K algorithm
+    /// with reasonable defaults for the parameters.
+    ///
+    /// Iterated `S2K` is appropriate when you aren't sure if the
+    /// receiver supports [`RFC 9580`].  If you are confident that the
+    /// receiver supports `RFC 9580`, then you should use Argon2,
+    /// cf. [`S2K::argon2_defaults`].
+    ///
+    /// [`RFC 9580`]: https://www.rfc-editor.org/rfc/rfc9580.html
+    pub fn iterated_defaults() -> Result<Self> {
         S2K::new_iterated(
             // SHA2-256, being optimized for implementations on
             // architectures with a word size of 32 bit, has a more
@@ -139,17 +177,15 @@ impl Default for S2K {
             // On moderate machines, like my Intel(R) Core(TM) i5-2400
             // CPU @ 3.10GHz, it takes ~354ms to derive a key.
             0x3e00000,
-        ).expect("0x3e00000 is representable")
+        )
     }
-}
 
-impl S2K {
     /// Creates a new iterated `S2K` object.
     ///
     /// Usually, you should use `S2K`s [`Default`] implementation to
     /// create `S2K` objects with sane default parameters.  The
     /// parameters are chosen with contemporary machines in mind, and
-    /// should also be usable on lower-end devices like smart phones.
+    /// should also be usable on lower-end devices like smartphones.
     ///
     ///   [`Default`]: std::default::Default
     ///
@@ -164,7 +200,7 @@ impl S2K {
                 approx_hash_bytes)).into())
         } else {
             let mut salt = [0u8; 8];
-            crate::crypto::random(&mut salt);
+            crate::crypto::random(&mut salt)?;
             Ok(S2K::Iterated {
                 hash,
                 salt,
@@ -174,14 +210,140 @@ impl S2K {
         }
     }
 
+    /// Creates a new `S2K` object that uses Argon2 as the KDF.
+    ///
+    /// This chooses reasonable defaults for the Argon2 parameters.
+    /// Specifically, the parameters are selected according to [`RFC
+    /// 9106`'s second parameter recommendation], which is also
+    /// appropriate on memory constrained devices.
+    ///
+    /// [`RFC 9106`'s second parameter recommendation]: https://www.rfc-editor.org/info/rfc9106/#section-4
+    ///
+    /// You should only use Argon2 if you are confident that the
+    /// receiver supports [`RFC 9580`].  If not, you should use
+    /// iterated S2K, cf. [`S2K::iterated_defaults`].
+    ///
+    /// [`RFC 9580`]: https://www.rfc-editor.org/rfc/rfc9580.html
+    pub fn argon2_defaults() -> Result<Self> {
+        Self::argon2(3, 4, 16)
+    }
+
+    /// Creates a new `S2K` object that uses Argon2 as the KDF.
+    ///
+    /// You should only use Argon2 if you are confident that the
+    /// receiver supports [`RFC 9580`].  If not, you should use
+    /// iterated S2K, cf. [`S2K::iterated_defaults`].
+    ///
+    /// [`RFC 9580`]: https://www.rfc-editor.org/rfc/rfc9580.html
+    ///
+    /// See [`RFC 9106`] for advice on selecting the parameters.  If you
+    /// are unsure about the parameter choice, you should use
+    /// [`S2K::argon2_defaults`].
+    ///
+    ///   [`RFC 9106`]: https://www.rfc-editor.org/info/rfc9106/#section-4
+    pub fn argon2(t_passes: u8, p_parallelism: u8, m_log2_memory_size: u8)
+        -> Result<Self>
+    {
+        let mut salt = [0u8; 16];
+        crate::crypto::random(&mut salt)?;
+        Ok(S2K::Argon2 {
+            salt,
+            t: t_passes,
+            p: p_parallelism,
+            m: m_log2_memory_size,
+        })
+    }
+
+    /// Returns a copy of this S2K with a fresh random salt.
+    ///
+    /// For variants without an explicit salt field, returns a copy of
+    /// this S2K.
+    pub fn try_clone_with_fresh_salt(&self) -> Result<Self> {
+        let mut s2k = self.clone();
+        #[allow(deprecated)]
+        match &mut s2k {
+            S2K::Argon2 { salt, .. } => crate::crypto::random(salt)?,
+            S2K::Iterated { salt, .. } | S2K::Salted { salt, .. } =>
+                crate::crypto::random(salt)?,
+            S2K::Simple { .. } | S2K::Implicit
+                | S2K::Private { .. } | S2K::Unknown { .. } => (),
+        }
+        Ok(s2k)
+    }
+
     /// Derives a key of the given size from a password.
+    ///
+    /// You should instead use [`S2K::derive_key_with_policy`] to
+    /// ensure that the S2K is consist with your policy.  This is
+    /// particularly important when you are deriving a key using
+    /// attacker-controlled parameters (e.g., when decrypting an
+    /// [`SKESK`](crate::packet::SKESK)): the attacker can perform a
+    /// DoS attack.
+    #[deprecated(
+        since="2.5.0",
+        note="please use derive_key_with_policy, which is not subject to a \
+              DoS attack via attacker-controlled Argon2 parameters")]
     pub fn derive_key(&self, password: &Password, key_size: usize)
-    -> Result<SessionKey> {
+        -> Result<SessionKey>
+    {
+        self.derive_key_with_policy(
+            password, key_size,
+            crate::policy::NP,
+            // Since we're using the NULL policy, it doesn't matter
+            // what the context is.
+            S2KContext::SKESK)
+    }
+
+    /// Derives a key of the given size from a password.
+    ///
+    /// Returns an error if the S2K is rejected by the policy.  This
+    /// is particularly relevant when deriving a key using
+    /// attacker-controlled parameters (e.g., when decrypting an
+    /// [`SKESK`](crate::packet::SKESK)): the attacker can perform a
+    /// DoS attack.
+    pub fn derive_key_with_policy(&self, password: &Password, key_size: usize,
+                                  policy: &dyn Policy, s2k_context: S2KContext)
+        -> Result<SessionKey>
+    {
+        policy.s2k(self, s2k_context)?;
+
         #[allow(deprecated)]
         match self {
+            &S2K::Argon2 { salt, t, p, m, } => {
+                let mut config = argon2::ParamsBuilder::new();
+                config.t_cost(t.into());
+                config.p_cost(p.into());
+                config.m_cost(
+                    2u32.checked_pow(m.into())
+                        .ok_or_else(|| Error::InvalidArgument(
+                            format!("Argon2 memory parameter out of bounds: {}",
+                                    m)))?);
+                config.output_len(
+                    key_size.try_into()
+                        .map_err(|_| Error::InvalidArgument(
+                            format!("key size parameter out of bounds: {}",
+                                    key_size)))?);
+                let params = config.build()
+                    .map_err(|e| Error::InvalidOperation(e.to_string()))?;
+
+                // Allocate the blocks for the Argon2 computation.
+                let mut blocks = Blocks::new(&params)?;
+
+                let argon2 = argon2::Argon2::new(
+                    argon2::Algorithm::Argon2id,
+                    argon2::Version::V0x13,
+                    params);
+                let mut sk: SessionKey = vec![0; key_size].into();
+                password.map(|password| {
+                    argon2.hash_password_into_with_memory(
+                        password, &salt, &mut sk, blocks.as_mut())
+                }).map_err(|e| Error::InvalidOperation(e.to_string()))?;
+
+                Ok(sk)
+            },
             &S2K::Simple { hash } | &S2K::Salted { hash, .. }
             | &S2K::Iterated { hash, .. } => password.map(|string| {
-                let mut hash = hash.context()?;
+                let mut hash = hash.context()?.for_digest();
 
                 // If the digest length is shorter than the key length,
                 // then we need to concatenate multiple hashes, each
@@ -195,6 +357,7 @@ impl S2K {
                     hash.update(&zeros[..]);
 
                     match self {
+                        &S2K::Argon2 { .. } => unreachable!("handled above"),
                         &S2K::Simple { .. } => {
                             hash.update(string);
                         }
@@ -265,6 +428,7 @@ impl S2K {
             | Salted { .. }
             | Iterated { .. }
             | Implicit
+            | Argon2 { .. }
             => true,
             S2K::Private { .. }
             | S2K::Unknown { .. }
@@ -281,8 +445,6 @@ impl S2K {
     /// `0x3e00000` if `hash_bytes` is larger than or equal
     /// `0x3e00000`.
     fn nearest_hash_count(hash_bytes: usize) -> u32 {
-        use std::usize;
-
         match hash_bytes {
             0..=1024 => 1024,
             0x3e00001..=usize::MAX => 0x3e00000,
@@ -371,6 +533,11 @@ impl fmt::Display for S2K {
                     hash_bytes))
             }
             S2K::Implicit => f.write_str("Implicit S2K"),
+            S2K::Argon2 { salt, t, p, m, } => {
+                write!(f,
+                       "Argon2id with t: {}, p: {}, m: 2^{}, salt: {}",
+                       t, p, m, crate::fmt::hex::encode(salt))
+            },
             S2K::Private { tag, parameters } =>
                 if let Some(p) = parameters.as_ref() {
                     write!(f, "Private/Experimental S2K {}:{:?}", tag, p)
@@ -393,7 +560,7 @@ impl Arbitrary for S2K {
         use crate::arbitrary_helper::*;
 
         #[allow(deprecated)]
-        match gen_arbitrary_from_range(0..7, g) {
+        match gen_arbitrary_from_range(0..8, g) {
             0 => S2K::Simple{ hash: HashAlgorithm::arbitrary(g) },
             1 => S2K::Salted{
                 hash: HashAlgorithm::arbitrary(g),
@@ -412,6 +579,16 @@ impl Arbitrary for S2K {
                 },
                 hash_bytes: S2K::nearest_hash_count(Arbitrary::arbitrary(g)),
             },
+            7 => S2K::Argon2 {
+                salt: {
+                    let mut salt = [0u8; 16];
+                    arbitrary_slice(g, &mut salt);
+                    salt
+                },
+                t: Arbitrary::arbitrary(g),
+                p: Arbitrary::arbitrary(g),
+                m: Arbitrary::arbitrary(g),
+            },
             3 => S2K::Private {
                 tag: gen_arbitrary_from_range(100..111, g),
                 parameters: Some(arbitrary_bounded_vec(g, 200).into()),
@@ -421,7 +598,7 @@ impl Arbitrary for S2K {
                 parameters: Some(arbitrary_bounded_vec(g, 200).into()),
             },
             5 => S2K::Unknown {
-                tag: gen_arbitrary_from_range(4..100, g),
+                tag: gen_arbitrary_from_range(5..100, g),
                 parameters: Some(arbitrary_bounded_vec(g, 200).into()),
             },
             6 => S2K::Unknown {
@@ -429,6 +606,63 @@ impl Arbitrary for S2K {
                 parameters: Some(arbitrary_bounded_vec(g, 200).into()),
             },
             _ => unreachable!(),
+        }
+    }
+}
+
+/// Memory for the Argon2 computation.
+///
+/// We use fallible allocation to gracefully fail if we cannot
+/// allocate the required space.
+struct Blocks {
+    blocks: *mut argon2::Block,
+    count: usize,
+}
+
+impl Blocks {
+    fn new(p: &argon2::Params) -> Result<Self> {
+        use std::alloc::Layout;
+
+        let error = || anyhow::Error::from(
+            Error::InvalidOperation(
+                "failed to allocate memory for key derivation"
+                    .into()));
+
+        let count = p.block_count();
+        let l = Layout::array::<argon2::Block>(count)
+            .map_err(|_| error())?;
+        let blocks = unsafe {
+            std::alloc::alloc_zeroed(l)
+                as *mut argon2::Block
+        };
+        if blocks.is_null() {
+            Err(error())
+        } else {
+            Ok(Blocks { blocks, count, })
+        }
+    }
+}
+
+impl Drop for Blocks {
+    fn drop(&mut self) {
+        use std::alloc::Layout;
+
+        let l = Layout::array::<argon2::Block>(self.count)
+            .expect("was valid before");
+        let size = l.size();
+        unsafe {
+            let ptr = self.blocks as *mut u8;
+            memsec::memzero(ptr, size);
+            std::alloc::dealloc(ptr, l)
+        };
+    }
+}
+
+impl AsMut<[argon2::Block]> for Blocks {
+    fn as_mut(&mut self) -> &mut [argon2::Block] {
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.blocks, self.count)
         }
     }
 }
@@ -441,6 +675,40 @@ mod tests {
     use crate::SymmetricAlgorithm;
     use crate::Packet;
     use crate::parse::{Parse, PacketParser};
+    use crate::policy::NP;
+
+    #[test]
+    #[allow(deprecated)]
+    fn s2k_try_clone_with_fresh_salt() {
+        for s2k in [
+            S2K::Argon2 { salt: [0; 16], t: 3, p: 4, m: 16 },
+            S2K::Iterated {
+                hash: HashAlgorithm::SHA256, salt: [0; 8], hash_bytes: 1024,
+            },
+            S2K::Salted { hash: HashAlgorithm::SHA256, salt: [0; 8] },
+        ] {
+            let mut refreshed = s2k.try_clone_with_fresh_salt().unwrap();
+            assert_ne!(refreshed, s2k);
+
+            // Replacing the salt recovers the original specifier.
+            match &mut refreshed {
+                S2K::Argon2 { salt, .. } => *salt = [0; 16],
+                S2K::Iterated { salt, .. } | S2K::Salted { salt, .. } =>
+                    *salt = [0; 8],
+                _ => panic!("Unexpected S2K variant: {:?}", refreshed),
+            }
+            assert_eq!(refreshed, s2k);
+        }
+
+        for s2k in [
+            S2K::Simple { hash: HashAlgorithm::SHA256 },
+            S2K::Implicit,
+            S2K::Private { tag: 100, parameters: Some(Box::new([1, 2, 3])) },
+            S2K::Unknown { tag: 42, parameters: Some(Box::new([1, 2, 3])) },
+        ] {
+            assert_eq!(s2k.try_clone_with_fresh_salt().unwrap(), s2k);
+        }
+    }
 
     #[test]
     fn s2k_parser_test() {
@@ -463,14 +731,14 @@ mod tests {
         #[allow(deprecated)]
         let tests = [
             Test {
-                filename: "mode-0-password-1234.gpg",
+                filename: "mode-0-password-1234.pgp",
                 cipher_algo: SymmetricAlgorithm::AES256,
                 s2k: S2K::Simple{ hash: HashAlgorithm::SHA1, },
                 password: "1234".into(),
                 key_hex: "7110EDA4D09E062AA5E4A390B0A572AC0D2C0220F352B0D292B65164C2A67301",
             },
             Test {
-                filename: "mode-1-password-123456-1.gpg",
+                filename: "mode-1-password-123456-1.pgp",
                 cipher_algo: SymmetricAlgorithm::AES256,
                 s2k: S2K::Salted{
                     hash: HashAlgorithm::SHA1,
@@ -480,7 +748,7 @@ mod tests {
                 key_hex: "8B79077CA448F6FB3D3AD2A264D3B938D357C9FB3E41219FD962DF960A9AFA08",
             },
             Test {
-                filename: "mode-1-password-foobar-2.gpg",
+                filename: "mode-1-password-foobar-2.pgp",
                 cipher_algo: SymmetricAlgorithm::AES256,
                 s2k: S2K::Salted{
                     hash: HashAlgorithm::SHA1,
@@ -490,7 +758,7 @@ mod tests {
                 key_hex: "B7D48AAE9B943B22A4D390083E8460B5EDFA118FE1688BF0C473B8094D1A8D10",
             },
             Test {
-                filename: "mode-3-password-qwerty-1.gpg",
+                filename: "mode-3-password-qwerty-1.pgp",
                 cipher_algo: SymmetricAlgorithm::AES256,
                 s2k: S2K::Iterated {
                     hash: HashAlgorithm::SHA1,
@@ -501,7 +769,7 @@ mod tests {
                 key_hex: "575AD156187A3F8CEC11108309236EB499F1E682F0D1AFADFAC4ECF97613108A",
             },
             Test {
-                filename: "mode-3-password-9876-2.gpg",
+                filename: "mode-3-password-9876-2.pgp",
                 cipher_algo: SymmetricAlgorithm::AES256,
                 s2k: S2K::Iterated {
                     hash: HashAlgorithm::SHA1,
@@ -512,7 +780,7 @@ mod tests {
                 key_hex: "736C226B8C64E4E6D0325C6C552EF7C0738F98F48FED65FD8C93265103EFA23A",
             },
             Test {
-                filename: "mode-3-aes192-password-123.gpg",
+                filename: "mode-3-aes192-password-123.pgp",
                 cipher_algo: SymmetricAlgorithm::AES192,
                 s2k: S2K::Iterated {
                     hash: HashAlgorithm::SHA1,
@@ -523,7 +791,7 @@ mod tests {
                 key_hex: "915E96FC694E7F90A6850B740125EA005199C725F3BD27E3",
             },
             Test {
-                filename: "mode-3-twofish-password-13-times-0123456789.gpg",
+                filename: "mode-3-twofish-password-13-times-0123456789.pgp",
                 cipher_algo: SymmetricAlgorithm::Twofish,
                 s2k: S2K::Iterated {
                     hash: HashAlgorithm::SHA1,
@@ -534,7 +802,7 @@ mod tests {
                 key_hex: "EA264FADA5A859C40D88A159B344ECF1F51FF327FDB3C558B0A7DC299777173E",
             },
             Test {
-                filename: "mode-3-aes128-password-13-times-0123456789.gpg",
+                filename: "mode-3-aes128-password-13-times-0123456789.pgp",
                 cipher_algo: SymmetricAlgorithm::AES128,
                 s2k: S2K::Iterated {
                     hash: HashAlgorithm::SHA1,
@@ -553,9 +821,10 @@ mod tests {
                 assert_eq!(skesk.symmetric_algo(), test.cipher_algo);
                 assert_eq!(skesk.s2k(), &test.s2k);
 
-                let key = skesk.s2k().derive_key(
+                let key = skesk.s2k().derive_key_with_policy(
                     &test.password,
-                    skesk.symmetric_algo().key_size().unwrap());
+                    skesk.symmetric_algo().key_size().unwrap(),
+                    NP, S2KContext::SKESK);
                 if let Ok(key) = key {
                     let key = to_hex(&key[..], false);
                     assert_eq!(key, test.key_hex);

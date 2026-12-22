@@ -2,16 +2,11 @@
 
 #![allow(clippy::assign_op_pattern, clippy::op_ref)]
 
-use cfg_if::cfg_if;
+use cpubits::{cfg_if, cpubits};
 
-cfg_if! {
-    if #[cfg(target_pointer_width = "32")] {
-        mod field_10x26;
-    } else if #[cfg(target_pointer_width = "64")] {
-        mod field_5x52;
-    } else {
-        compile_error!("unsupported target word size (i.e. target_pointer_width)");
-    }
+cpubits! {
+    32 => { mod field_10x26; }
+    64 => { mod field_5x52; }
 }
 
 cfg_if! {
@@ -19,14 +14,9 @@ cfg_if! {
         mod field_impl;
         use field_impl::FieldElementImpl;
     } else {
-        cfg_if! {
-            if #[cfg(target_pointer_width = "32")] {
-                use field_10x26::FieldElement10x26 as FieldElementImpl;
-            } else if #[cfg(target_pointer_width = "64")] {
-                use field_5x52::FieldElement5x52 as FieldElementImpl;
-            } else {
-                compile_error!("unsupported target word size (i.e. target_pointer_width)");
-            }
+        cpubits! {
+            32 => { use field_10x26::FieldElement10x26 as FieldElementImpl; }
+            64 => { use field_5x52::FieldElement5x52 as FieldElementImpl; }
         }
     }
 }
@@ -37,17 +27,29 @@ use core::{
     ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign},
 };
 use elliptic_curve::{
+    Generate,
+    bigint::{Odd, U256, modular::Retrieve},
     ff::{self, Field, PrimeField},
-    ops::Invert,
-    rand_core::RngCore,
+    ops::{BatchInvert, Invert},
+    rand_core::{TryCryptoRng, TryRng},
     subtle::{Choice, ConditionallySelectable, ConstantTimeEq, CtOption},
     zeroize::DefaultIsZeroes,
 };
-
 #[cfg(test)]
 use num_bigint::{BigUint, ToBigUint};
 
+/// Constant representing the modulus: p = 2^{256} - 2^{32} - 2^{9} - 2^{8} - 2^{7} - 2^{6} - 2^{4} - 1
+const MODULUS_HEX: &str = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f";
+
 /// An element in the finite field used for curve coordinates.
+///
+/// <div class="warning">
+/// <b>Security Warning</b>
+///
+/// This type implements lazy normalization. Failure to use it correctly can lead to miscomputation!
+/// Please be extremely sure you understand how this normalization works before you do ANYTHING
+/// with this type.
+/// </div>
 #[derive(Clone, Copy, Debug)]
 pub struct FieldElement(FieldElementImpl);
 
@@ -155,6 +157,7 @@ impl FieldElement {
     ///
     /// Brings the magnitude to 1 (but doesn't normalize the result).
     /// The magnitudes of arguments should be <= 8.
+    #[inline]
     pub fn square(&self) -> Self {
         Self(self.0.square())
     }
@@ -169,36 +172,27 @@ impl FieldElement {
     }
 
     /// Returns the multiplicative inverse of self, if self is non-zero.
-    /// The result has magnitude 1, but is not normalized.
+    ///
+    /// The result has magnitude 1 and is normalized.
+    #[inline]
     pub fn invert(&self) -> CtOption<Self> {
-        // The binary representation of (p - 2) has 5 blocks of 1s, with lengths in
-        // { 1, 2, 22, 223 }. Use an addition chain to calculate 2^n - 1 for each block:
-        // [1], [2], 3, 6, 9, 11, [22], 44, 88, 176, 220, [223]
+        let inv = self
+            .retrieve()
+            .invert_odd_mod(const { &Odd::from_be_hex(MODULUS_HEX) });
 
-        let x2 = self.pow2k(1).mul(self);
-        let x3 = x2.pow2k(1).mul(self);
-        let x6 = x3.pow2k(3).mul(&x3);
-        let x9 = x6.pow2k(3).mul(&x3);
-        let x11 = x9.pow2k(2).mul(&x2);
-        let x22 = x11.pow2k(11).mul(&x11);
-        let x44 = x22.pow2k(22).mul(&x22);
-        let x88 = x44.pow2k(44).mul(&x44);
-        let x176 = x88.pow2k(88).mul(&x88);
-        let x220 = x176.pow2k(44).mul(&x44);
-        let x223 = x220.pow2k(3).mul(&x3);
+        CtOption::from(inv).map(|uint| Self(FieldElementImpl::from_u256_unchecked(uint)))
+    }
 
-        // The final result is then assembled using a sliding window over the blocks.
-        let res = x223
-            .pow2k(23)
-            .mul(&x22)
-            .pow2k(5)
-            .mul(self)
-            .pow2k(3)
-            .mul(&x2)
-            .pow2k(2)
-            .mul(self);
+    /// Returns the multiplicative inverse of self in variable-time, if self is non-zero.
+    ///
+    /// The result has magnitude 1 and is normalized.
+    #[inline]
+    pub fn invert_vartime(&self) -> CtOption<Self> {
+        let inv = self
+            .retrieve()
+            .invert_odd_mod_vartime(const { &Odd::from_be_hex(MODULUS_HEX) });
 
-        CtOption::new(res, !self.normalizes_to_zero())
+        CtOption::from(inv).map(|uint| Self(FieldElementImpl::from_u256_unchecked(uint)))
     }
 
     /// Returns the square root of self mod p, or `None` if no square root exists.
@@ -240,9 +234,59 @@ impl FieldElement {
         CtOption::new(res, is_root)
     }
 
+    /// Get the field modulus as a [`BigUint`].
     #[cfg(test)]
     pub fn modulus_as_biguint() -> BigUint {
         Self::ONE.negate(1).to_biguint().unwrap() + 1.to_biguint().unwrap()
+    }
+}
+
+impl BatchInvert for FieldElement {
+    fn batch_invert_in_place(elements: &mut [Self], scratch_space: &mut [Self]) -> Self {
+        assert_eq!(elements.len(), scratch_space.len());
+        let mut acc = Self::ONE;
+
+        for (p, scratch) in elements.iter().zip(scratch_space.iter_mut()) {
+            *scratch = acc;
+            acc.conditional_assign(&(acc * *p), !p.normalizes_to_zero());
+        }
+
+        acc = acc.invert().unwrap();
+        let allinv = acc;
+
+        for (p, scratch) in elements.iter_mut().zip(scratch_space.iter()).rev() {
+            let tmp = (*scratch * &acc).normalize();
+            let skip = p.normalizes_to_zero();
+            acc.conditional_assign(&(acc * *p), !skip);
+            p.conditional_assign(&tmp, !skip);
+        }
+
+        allinv
+    }
+
+    fn batch_invert_in_place_vartime(elements: &mut [Self], scratch_space: &mut [Self]) -> Self {
+        assert_eq!(elements.len(), scratch_space.len());
+        let mut acc = Self::ONE;
+
+        for (p, scratch) in elements.iter().zip(scratch_space.iter_mut()) {
+            *scratch = acc;
+            if !bool::from(p.normalizes_to_zero()) {
+                acc *= *p;
+            }
+        }
+
+        acc = acc.invert_vartime().unwrap();
+        let allinv = acc;
+
+        for (p, scratch) in elements.iter_mut().zip(scratch_space.iter()).rev() {
+            if !bool::from(p.normalizes_to_zero()) {
+                let tmp = (*scratch * &acc).normalize();
+                acc *= *p;
+                *p = tmp;
+            }
+        }
+
+        allinv
     }
 }
 
@@ -252,29 +296,31 @@ impl Invert for FieldElement {
     fn invert(&self) -> CtOption<Self> {
         self.invert()
     }
+
+    fn invert_vartime(&self) -> CtOption<Self> {
+        self.invert_vartime()
+    }
 }
 
 impl Field for FieldElement {
     const ZERO: Self = Self::ZERO;
     const ONE: Self = Self::ONE;
 
-    fn random(mut rng: impl RngCore) -> Self {
+    fn try_random<R: TryRng + ?Sized>(rng: &mut R) -> Result<Self, R::Error> {
         let mut bytes = FieldBytes::default();
 
         loop {
-            rng.fill_bytes(&mut bytes);
+            rng.try_fill_bytes(&mut bytes)?;
             if let Some(fe) = Self::from_bytes(&bytes).into() {
-                return fe;
+                return Ok(fe);
             }
         }
     }
 
-    #[must_use]
     fn square(&self) -> Self {
         self.square()
     }
 
-    #[must_use]
     fn double(&self) -> Self {
         self.double()
     }
@@ -289,6 +335,12 @@ impl Field for FieldElement {
 
     fn sqrt_ratio(num: &Self, div: &Self) -> (Choice, Self) {
         ff::helpers::sqrt_ratio_generic(num, div)
+    }
+}
+
+impl Generate for FieldElement {
+    fn try_generate_from_rng<R: TryCryptoRng + ?Sized>(rng: &mut R) -> Result<Self, R::Error> {
+        Self::try_random(rng)
     }
 }
 
@@ -328,6 +380,14 @@ impl PrimeField for FieldElement {
 
     fn is_odd(&self) -> Choice {
         self.is_odd()
+    }
+}
+
+impl Retrieve for FieldElement {
+    type Output = U256;
+
+    fn retrieve(&self) -> U256 {
+        self.normalize().0.to_u256()
     }
 }
 
@@ -485,7 +545,7 @@ impl Neg for &FieldElement {
 
 impl Sum for FieldElement {
     fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
-        iter.reduce(core::ops::Add::add).unwrap_or(Self::ZERO)
+        iter.reduce(Add::add).unwrap_or(Self::ZERO)
     }
 }
 
@@ -498,7 +558,7 @@ impl<'a> Sum<&'a FieldElement> for FieldElement {
 
 impl Product for FieldElement {
     fn product<I: Iterator<Item = Self>>(iter: I) -> Self {
-        iter.reduce(core::ops::Mul::mul).unwrap_or(Self::ONE)
+        iter.reduce(Mul::mul).unwrap_or(Self::ONE)
     }
 }
 
@@ -510,21 +570,18 @@ impl<'a> Product<&'a FieldElement> for FieldElement {
 
 #[cfg(test)]
 mod tests {
-    use elliptic_curve::ff::{Field, PrimeField};
-    use elliptic_curve::ops::BatchInvert;
-    use num_bigint::{BigUint, ToBigUint};
-    use proptest::prelude::*;
-    use rand_core::OsRng;
-
     use super::FieldElement;
     use crate::{
+        FieldBytes,
         arithmetic::dev::{biguint_to_bytes, bytes_to_biguint},
         test_vectors::field::DBL_TEST_VECTORS,
-        FieldBytes,
     };
-
-    #[cfg(feature = "alloc")]
-    use alloc::vec::Vec;
+    use elliptic_curve::{
+        ff::{Field, PrimeField},
+        ops::BatchInvert,
+    };
+    use num_bigint::{BigUint, ToBigUint};
+    use proptest::prelude::*;
 
     impl From<&BigUint> for FieldElement {
         fn from(x: &BigUint) -> Self {
@@ -560,7 +617,7 @@ mod tests {
         // ROOT_OF_UNITY^{2^s} mod m == 1
         assert_eq!(
             FieldElement::ROOT_OF_UNITY
-                .pow_vartime(&[1u64 << FieldElement::S, 0, 0, 0])
+                .pow_vartime([1u64 << FieldElement::S, 0, 0, 0])
                 .normalize(),
             FieldElement::ONE
         );
@@ -568,10 +625,10 @@ mod tests {
         // MULTIPLICATIVE_GENERATOR^{t} mod m == ROOT_OF_UNITY
         assert_eq!(
             FieldElement::MULTIPLICATIVE_GENERATOR
-                .pow_vartime(&T)
+                .pow_vartime(T)
                 .normalize(),
             FieldElement::ROOT_OF_UNITY
-        )
+        );
     }
 
     #[test]
@@ -586,7 +643,7 @@ mod tests {
     fn delta_constant() {
         // DELTA^{t} mod m == 1
         assert_eq!(
-            FieldElement::DELTA.pow_vartime(&T).normalize(),
+            FieldElement::DELTA.pow_vartime(T).normalize(),
             FieldElement::ONE
         );
     }
@@ -629,14 +686,13 @@ mod tests {
 
     #[test]
     fn to_bytes() {
-        assert_eq!(FieldElement::ZERO.to_bytes(), [0; 32].into());
+        assert_eq!(FieldElement::ZERO.to_bytes(), [0; 32]);
         assert_eq!(
             FieldElement::ONE.to_bytes(),
             [
                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                 0, 0, 0, 1
             ]
-            .into()
         );
     }
 
@@ -644,7 +700,7 @@ mod tests {
     fn repeated_add() {
         let mut r = FieldElement::ONE;
         for i in 0..DBL_TEST_VECTORS.len() {
-            assert_eq!(r.to_bytes(), DBL_TEST_VECTORS[i].into());
+            assert_eq!(r.to_bytes(), DBL_TEST_VECTORS[i]);
             r = (r + &r).normalize();
         }
     }
@@ -653,7 +709,7 @@ mod tests {
     fn repeated_double() {
         let mut r = FieldElement::ONE;
         for i in 0..DBL_TEST_VECTORS.len() {
-            assert_eq!(r.to_bytes(), DBL_TEST_VECTORS[i].into());
+            assert_eq!(r.to_bytes(), DBL_TEST_VECTORS[i]);
             r = r.double().normalize();
         }
     }
@@ -663,7 +719,7 @@ mod tests {
         let mut r = FieldElement::ONE;
         let two = r + &r;
         for i in 0..DBL_TEST_VECTORS.len() {
-            assert_eq!(r.normalize().to_bytes(), DBL_TEST_VECTORS[i].into());
+            assert_eq!(r.normalize().to_bytes(), DBL_TEST_VECTORS[i]);
             r = r * &two;
         }
     }
@@ -689,28 +745,15 @@ mod tests {
     }
 
     #[test]
-    fn batch_invert_array() {
-        let k: FieldElement = FieldElement::random(&mut OsRng);
-        let l: FieldElement = FieldElement::random(&mut OsRng);
+    fn invert_vartime() {
+        assert!(bool::from(FieldElement::ZERO.invert().is_none()));
 
-        let expected = [k.invert().unwrap(), l.invert().unwrap()];
-        assert_eq!(
-            <FieldElement as BatchInvert<_>>::batch_invert(&[k, l]).unwrap(),
-            expected
-        );
-    }
+        let one = FieldElement::ONE;
+        assert_eq!(one.invert_vartime().unwrap().normalize(), one);
 
-    #[test]
-    #[cfg(feature = "alloc")]
-    fn batch_invert() {
-        let k: FieldElement = FieldElement::random(&mut OsRng);
-        let l: FieldElement = FieldElement::random(&mut OsRng);
-
-        let expected = vec![k.invert().unwrap(), l.invert().unwrap()];
-        let field_elements = vec![k, l];
-        let res: Vec<_> =
-            <FieldElement as BatchInvert<_>>::batch_invert(field_elements.as_slice()).unwrap();
-        assert_eq!(res, expected);
+        let two = one + &one;
+        let inv_two = two.invert_vartime().unwrap();
+        assert_eq!((two * &inv_two).normalize(), one);
     }
 
     #[test]
@@ -762,9 +805,8 @@ mod tests {
     }
 
     proptest! {
-
         #[test]
-        fn fuzzy_add(
+        fn add(
             a in field_element(),
             b in field_element()
         ) {
@@ -777,7 +819,7 @@ mod tests {
         }
 
         #[test]
-        fn fuzzy_mul(
+        fn mul(
             a in field_element(),
             b in field_element()
         ) {
@@ -790,7 +832,7 @@ mod tests {
         }
 
         #[test]
-        fn fuzzy_square(
+        fn square(
             a in field_element()
         ) {
             let a_bi = a.to_biguint().unwrap();
@@ -801,7 +843,7 @@ mod tests {
         }
 
         #[test]
-        fn fuzzy_negate(
+        fn negate(
             a in field_element()
         ) {
             let m = FieldElement::modulus_as_biguint();
@@ -813,7 +855,7 @@ mod tests {
         }
 
         #[test]
-        fn fuzzy_sqrt(
+        fn sqrt_proptest(
             a in field_element()
         ) {
             let m = FieldElement::modulus_as_biguint();
@@ -830,7 +872,7 @@ mod tests {
         }
 
         #[test]
-        fn fuzzy_invert(
+        fn invert_proptest(
             a in field_element()
         ) {
             let a = if bool::from(a.is_zero()) { FieldElement::ONE } else { a };
@@ -839,6 +881,28 @@ mod tests {
             let inv_bi = inv.to_biguint().unwrap();
             let m = FieldElement::modulus_as_biguint();
             assert_eq!((&inv_bi * &a_bi) % &m, 1.to_biguint().unwrap());
+        }
+
+        #[test]
+        fn batch_invert_in_place(k in field_element(), l in field_element()) {
+            let expected = [k.invert().unwrap(), l.invert().unwrap()];
+            let mut actual = [k, l];
+            let mut scratch = [FieldElement::ZERO; 2];
+            FieldElement::batch_invert_in_place(&mut actual, &mut scratch);
+
+            assert_eq!(expected[0], actual[0].normalize());
+            assert_eq!(expected[1], actual[1].normalize());
+        }
+
+        #[test]
+        fn batch_invert_in_place_vartime(k in field_element(), l in field_element()) {
+            let expected = [k.invert().unwrap(), l.invert().unwrap()];
+            let mut actual = [k, l];
+            let mut scratch = [FieldElement::ZERO; 2];
+            FieldElement::batch_invert_in_place_vartime(&mut actual, &mut scratch);
+
+            assert_eq!(expected[0], actual[0].normalize());
+            assert_eq!(expected[1], actual[1].normalize());
         }
     }
 }

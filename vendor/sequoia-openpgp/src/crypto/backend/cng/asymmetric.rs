@@ -18,6 +18,7 @@ use crate::types::PublicKeyAlgorithm;
 use crate::types::{Curve, HashAlgorithm};
 
 use num_bigint_dig::{traits::ModInverse, BigInt, BigUint};
+use num_integer::Integer;
 use win_crypto_ng as cng;
 
 impl TryFrom<&Protected> for Box<ed25519_dalek::SigningKey> {
@@ -36,13 +37,30 @@ impl TryFrom<&Protected> for Box<ed25519_dalek::SigningKey> {
     }
 }
 
+impl TryFrom<&Protected> for Box<cx448::SigningKey> {
+    type Error = anyhow::Error;
+
+    fn try_from(value: &Protected) -> Result<Self> {
+        if value.len() != cx448::SECRET_KEY_LENGTH {
+            return Err(crate::Error::InvalidArgument(
+                "Bad Ed448 secret length".into()).into());
+        }
+        Ok(Box::new(cx448::SigningKey::from(
+            cx448::SecretKey::from_slice(value.as_ref()))))
+    }
+}
+
 impl Asymmetric for super::Backend {
     fn supports_algo(algo: PublicKeyAlgorithm) -> bool {
         use PublicKeyAlgorithm::*;
         #[allow(deprecated)]
         match algo {
+            X25519 | Ed25519 | X448 | Ed448 |
             RSAEncryptSign | RSAEncrypt | RSASign | DSA | ECDH | ECDSA | EdDSA
                 => true,
+            MLDSA65_Ed25519 | MLDSA87_Ed448 => false,
+            SLHDSA128s | SLHDSA128f | SLHDSA256s => false,
+            MLKEM768_X25519 | MLKEM1024_X448 => false,
             ElGamalEncrypt | ElGamalEncryptSign | Private(_) | Unknown(_)
                 => false,
         }
@@ -53,7 +71,7 @@ impl Asymmetric for super::Backend {
         match curve {
             NistP256 | NistP384 | NistP521 | Ed25519 | Cv25519
                 => true,
-            BrainpoolP256 | BrainpoolP512 | Unknown(_)
+            BrainpoolP256 | BrainpoolP384 | BrainpoolP512 | Unknown(_)
                 => false,
         }
     }
@@ -124,9 +142,11 @@ impl Asymmetric for super::Backend {
     }
 
     fn ed25519_generate_key() -> Result<(Protected, [u8; 32])> {
-        let mut rng = cng::random::RandomNumberGenerator::system_preferred();
-        let pair = ed25519_dalek::SigningKey::generate(&mut rng);
-        Ok((pair.to_bytes().into(), pair.verifying_key().to_bytes()))
+        let mut secret = Protected::new(ed25519_dalek::SECRET_KEY_LENGTH);
+        crate::crypto::random(&mut secret)?;
+
+        let public = Self::ed25519_derive_public(&secret)?;
+        Ok((secret, public))
     }
 
     fn ed25519_derive_public(secret: &Protected) -> Result<[u8; 32]> {
@@ -140,7 +160,7 @@ impl Asymmetric for super::Backend {
                     -> Result<[u8; 64]> {
         use ed25519_dalek::{SigningKey, Signer};
         let secret: Box<SigningKey> = secret.try_into()?;
-        Ok(secret.sign(digest).to_bytes().try_into()?)
+        Ok(secret.sign(digest).to_bytes())
     }
 
     fn ed25519_verify(public: &[u8; 32], digest: &[u8], signature: &[u8; 64])
@@ -150,12 +170,72 @@ impl Asymmetric for super::Backend {
         let public = VerifyingKey::from_bytes(public).map_err(|e| {
             Error::InvalidKey(e.to_string())
         })?;
-        let signature = signature.as_ref().try_into().map_err(|e: std::array::TryFromSliceError| {
-            Error::InvalidArgument(e.to_string())
-        })?;
-
         let signature = Signature::from_bytes(signature);
         Ok(public.verify(digest, &signature).is_ok())
+    }
+
+    fn x448_generate_key() -> Result<(Protected, [u8; 56])> {
+        use cx448::x448::{Secret, PublicKey};
+
+        let mut rng = cng::random::RandomNumberGenerator::system_preferred();
+        let secret = Secret::new(&mut rng);
+        let public = PublicKey::from(&secret);
+
+        Ok(((&secret.as_bytes()[..]).into(), *public.as_bytes()))
+    }
+
+    fn x448_derive_public(secret: &Protected) -> Result<[u8; 56]> {
+        use cx448::x448::{PublicKey, Secret};
+
+        let secret = Secret::from(<[u8; 56]>::try_from(&secret[..])?);
+        Ok(*PublicKey::from(&secret).as_bytes())
+    }
+
+    fn x448_shared_point(secret: &Protected, public: &[u8; 56])
+                         -> Result<Protected> {
+        use cx448::x448::{Secret, PublicKey};
+
+        let secret = Secret::from(<[u8; 56]>::try_from(&secret[..])?);
+        let public = PublicKey::from_bytes(public)
+            .ok_or_else(|| Error::InvalidKey(
+                "Invalid X448 public key".into()))?;
+        let shared = secret.as_diffie_hellman(&public)
+            .ok_or_else(|| Error::InvalidKey(
+                "X448 DH failed: low-order point".into()))?;
+        Ok((&shared.as_bytes()[..]).into())
+    }
+
+    fn ed448_generate_key() -> Result<(Protected, [u8; 57])> {
+        let rng = cng::random::RandomNumberGenerator::system_preferred();
+        let pair = cx448::SigningKey::generate(rng);
+        Ok(((&pair.as_bytes()[..]).into(), pair.verifying_key().to_bytes()))
+    }
+
+    fn ed448_derive_public(secret: &Protected) -> Result<[u8; 57]> {
+        use cx448::SigningKey;
+        let secret: Box<SigningKey> = secret.try_into()?;
+        let public = secret.verifying_key();
+        Ok(public.to_bytes())
+    }
+
+    fn ed448_sign(secret: &Protected, _public: &[u8; 57], digest: &[u8])
+                  -> Result<[u8; 114]> {
+        use cx448::SigningKey;
+        let secret: Box<SigningKey> = secret.try_into()?;
+        Ok(secret.sign_raw(digest).to_bytes())
+    }
+
+    fn ed448_verify(public: &[u8; 57], digest: &[u8], signature: &[u8; 114])
+                    -> Result<bool> {
+        use cx448::{VerifyingKey, Signature};
+
+        let public = VerifyingKey::from_bytes(public).map_err(|e| {
+            Error::InvalidKey(e.to_string())
+        })?;
+        let signature = Signature::from_bytes(signature).map_err(|e| {
+            Error::BadSignature(e.to_string())
+        })?;
+        Ok(public.verify_raw(&signature, digest).is_ok())
     }
 
     fn dsa_generate_key(p_bits: usize)
@@ -165,8 +245,270 @@ impl Asymmetric for super::Backend {
         // didn't figure out how to do that properly, see
         // https://github.com/emgre/win-crypto-ng/issues/47
         let _ = p_bits;
+        #[allow(deprecated)]
         Err(Error::UnsupportedPublicKeyAlgorithm(
-            PublicKeyAlgorithm::ElGamalEncrypt).into())
+            PublicKeyAlgorithm::DSA).into())
+    }
+
+    fn dsa_sign(x: &ProtectedMPI,
+                p: &MPI, q: &MPI, g: &MPI, y: &MPI,
+                digest: &[u8])
+                -> Result<(MPI, MPI)>
+    {
+        use cng::key_blob::{DsaKeyPrivateV2Payload, DsaKeyPrivateV2Blob};
+        use cng::key_blob::{DsaKeyPrivatePayload, DsaKeyPrivateBlob};
+        use cng::asymmetric::{
+            AsymmetricAlgorithm,
+            AsymmetricAlgorithmId,
+            AsymmetricKey,
+            Dsa,
+            DsaPrivateBlob,
+            Private,
+            signature::Signer,
+        };
+        use cng::helpers::Blob;
+
+        let y = y.value_padded(p.value().len())
+            .map_err(|e| Error::InvalidKey(e.to_string()))?;
+
+        if y.len() > 3072 / 8 {
+            return Err(Error::InvalidOperation(
+                "DSA keys are supported up to 3072-bits".to_string()).into()
+            );
+        }
+
+        enum Version { V1, V2 }
+        // 1024-bit DSA keys are handled differently
+        let version = if y.len() <= 128 { Version::V1 } else { Version::V2 };
+
+        let blob: DsaPrivateBlob = match version {
+            Version::V1 => {
+                let mut group = [0; 20];
+                if let Ok(v) = q.value_padded(group.len()) {
+                    group[..].copy_from_slice(&v);
+                } else {
+                    return Err(Error::InvalidOperation(
+                        "DSA keys' group parameter exceeds 160 bits"
+                            .to_string()).into());
+                }
+
+                DsaPrivateBlob::V1(Blob::<DsaKeyPrivateBlob>::clone_from_parts(
+                    &winapi::shared::bcrypt::BCRYPT_DSA_KEY_BLOB {
+                        dwMagic: winapi::shared::bcrypt::BCRYPT_DSA_PUBLIC_MAGIC,
+                        cbKey: y.len() as u32,
+                        Count: [0; 4], // unused
+                        Seed: [0; 20], // unused
+                        q: group,
+                    },
+                    &DsaKeyPrivatePayload {
+                        modulus: p.value(),
+                        generator: g.value(),
+                        public: &y,
+                        priv_exp: x.value(),
+                    },
+                ))
+            },
+            Version::V2 => {
+                // https://github.com/dotnet/runtime/blob/67d74fca70d4670ad503e23dba9d6bc8a1b5909e/src/libraries/Common/src/System/Security/Cryptography/DSACng.ImportExport.cs#L276-L282
+                let hash = match q.value().len() {
+                    20 => 0,
+                    32 => 1,
+                    64 => 2,
+                    _ => return Err(Error::InvalidOperation(
+                        "CNG accepts DSA q with length of either length of 20, 32 or 64".into())
+                                    .into()),
+                };
+
+                // We don't use counter/seed values so set them to 0.
+                // CNG pre-checks that the seed is at least |Q| long,
+                // so we can't use an empty buffer here.
+                let (count, seed) = ([0x0; 4], vec![0x0; q.value().len()]);
+
+                let group_size = std::cmp::min(q.value().len(), 32);
+                let key_size = y.len();
+
+                DsaPrivateBlob::V2(Blob::<DsaKeyPrivateV2Blob>::clone_from_parts(
+                    &winapi::shared::bcrypt::BCRYPT_DSA_KEY_BLOB_V2 {
+                        dwMagic: winapi::shared::bcrypt::BCRYPT_DSA_PRIVATE_MAGIC_V2,
+                        Count: count,
+                        // Size of the prime number q.
+                        // Currently, if the key is less than 128
+                        // bits, q is 20 bytes long.
+                        // If the key exceeds 256 bits, q is 32 bytes long.
+                        cbGroupSize: group_size as u32,
+                        cbKey: key_size as u32,
+                        cbSeedLength: seed.len() as u32,
+                        hashAlgorithm: hash,
+                        standardVersion: 1, // FIPS 186-3
+
+                    },
+                    &DsaKeyPrivateV2Payload {
+                        seed: &seed,
+                        group: &q.value_padded(group_size)?,
+                        modulus: &p.value_padded(key_size)?,
+                        generator: &g.value_padded(key_size)?,
+                        public: &y,
+                        priv_exp: &x.value_padded(group_size),
+                    },
+                ))
+            },
+        };
+
+        use win_crypto_ng::asymmetric::{Import};
+
+        let provider = AsymmetricAlgorithm::open(AsymmetricAlgorithmId::Dsa)?;
+        let pair = AsymmetricKey::<Dsa, Private>::import(
+            Dsa,
+            &provider,
+            blob
+        )?;
+
+        // CNG accepts only hash and Q of equal length. Either trim the
+        // digest or pad it with zeroes (since it's treated as a
+        // big-endian number).
+        // See https://github.com/dotnet/runtime/blob/67d74fca70d4670ad503e23dba9d6bc8a1b5909e/src/libraries/Common/src/System/Security/Cryptography/DSACng.SignVerify.cs#L148.
+        let digest = pad_truncating(&digest, q.value().len());
+        assert_eq!(q.value().len(), digest.len());
+
+        let sig = pair.sign(&digest, None)?;
+
+        // https://tools.ietf.org/html/rfc8032#section-5.1.6
+        let (r, s) = sig.split_at(sig.len() / 2);
+        Ok((mpi::MPI::new(r), mpi::MPI::new(s)))
+    }
+
+    fn dsa_verify(p: &MPI, q: &MPI, g: &MPI, y: &MPI,
+                  digest: &[u8],
+                  r: &MPI, s: &MPI)
+                  -> Result<bool>
+    {
+        use cng::key_blob::{DsaKeyPublicPayload, DsaKeyPublicBlob};
+        use cng::key_blob::{DsaKeyPublicV2Payload, DsaKeyPublicV2Blob};
+        use cng::asymmetric::{
+            AsymmetricAlgorithm,
+            AsymmetricAlgorithmId,
+            AsymmetricKey,
+            Dsa,
+            DsaPublicBlob,
+            Public,
+            signature::Verifier,
+        };
+        use cng::helpers::Blob;
+
+        let y = y.value_padded(p.value().len())
+            .map_err(|e| Error::InvalidKey(e.to_string()))?;
+
+        if y.len() > 3072 / 8 {
+            return Err(Error::InvalidOperation(
+                "DSA keys are supported up to 3072-bits".to_string()).into()
+            );
+        }
+
+        // CNG expects full-sized signatures
+        let field_sz = q.value().len();
+        let mut signature = vec![0u8; 2 * field_sz];
+
+        // We need to zero-pad them at the front, because
+        // the MPI encoding drops leading zero bytes.
+        fn bad(e: impl ToString) -> anyhow::Error {
+            Error::BadSignature(e.to_string()).into()
+        }
+        signature[..field_sz].copy_from_slice(
+            &r.value_padded(field_sz).map_err(bad)?);
+        signature[field_sz..].copy_from_slice(
+            &s.value_padded(field_sz).map_err(bad)?);
+
+        enum Version { V1, V2 }
+        // 1024-bit DSA keys are handled differently
+        let version = if y.len() <= 128 { Version::V1 } else { Version::V2 };
+
+        let blob: DsaPublicBlob = match version {
+            Version::V1 => {
+                let mut group = [0; 20];
+                if let Ok(v) = q.value_padded(group.len()) {
+                    group[..].copy_from_slice(&v);
+                } else {
+                    return Err(Error::InvalidOperation(
+                        "DSA keys' group parameter exceeds 160 bits"
+                            .to_string()).into());
+                }
+
+                DsaPublicBlob::V1(Blob::<DsaKeyPublicBlob>::clone_from_parts(
+                    &winapi::shared::bcrypt::BCRYPT_DSA_KEY_BLOB {
+                        dwMagic: winapi::shared::bcrypt::BCRYPT_DSA_PUBLIC_MAGIC,
+                        cbKey: y.len() as u32,
+                        Count: [0; 4], // unused
+                        Seed: [0; 20], // unused
+                        q: group,
+                    },
+                    &DsaKeyPublicPayload {
+                        modulus: p.value(),
+                        generator: g.value(),
+                        public: &y,
+                    },
+                ))
+            },
+            Version::V2 => {
+                // https://github.com/dotnet/runtime/blob/67d74fca70d4670ad503e23dba9d6bc8a1b5909e/src/libraries/Common/src/System/Security/Cryptography/DSACng.ImportExport.cs#L276-L282
+                let hash = match q.value().len() {
+                    20 => 0,
+                    32 => 1,
+                    64 => 2,
+                    _ => return Err(Error::InvalidOperation(
+                        "CNG accepts DSA q with length of either length of 20, 32 or 64".into())
+                                    .into()),
+                };
+
+                // We don't use counter/seed values so set them to 0.
+                // CNG pre-checks that the seed is at least |Q| long,
+                // so we can't use an empty buffer here.
+                let (count, seed) = ([0x0; 4], vec![0x0; q.value().len()]);
+
+                DsaPublicBlob::V2(Blob::<DsaKeyPublicV2Blob>::clone_from_parts(
+                    &winapi::shared::bcrypt::BCRYPT_DSA_KEY_BLOB_V2 {
+                        dwMagic: winapi::shared::bcrypt::BCRYPT_DSA_PUBLIC_MAGIC_V2,
+                        Count: count,
+                        // Size of the prime number q .
+                        // Currently, if the key is less than 128
+                        // bits, q is 20 bytes long.
+                        // If the key exceeds 256 bits, q is 32 bytes long.
+                        cbGroupSize: q.value().len() as u32,
+                        cbKey: y.len() as u32,
+                        // https://csrc.nist.gov/csrc/media/publications/fips/186/3/archive/2009-06-25/documents/fips_186-3.pdf
+                        // Length of the seed used to generate the
+                        // prime number q.
+                        cbSeedLength: seed.len() as u32,
+                        hashAlgorithm: hash,
+                        standardVersion: 1, // FIPS 186-3
+
+                    },
+                    &DsaKeyPublicV2Payload {
+                        seed: &seed,
+                        group: q.value(),
+                        modulus: p.value(),
+                        generator: g.value(),
+                        public: &y,
+                    },
+                ))
+            },
+        };
+
+        use win_crypto_ng::asymmetric::Import;
+        let provider = AsymmetricAlgorithm::open(AsymmetricAlgorithmId::Dsa)?;
+        let key = AsymmetricKey::<Dsa, Public>::import(
+            Dsa,
+            &provider,
+            blob
+        )?;
+
+        // CNG accepts only hash and Q of equal length. Either trim the
+        // digest or pad it with zeroes (since it's treated as a
+        // big-endian number).
+        // See https://github.com/dotnet/runtime/blob/67d74fca70d4670ad503e23dba9d6bc8a1b5909e/src/libraries/Common/src/System/Security/Cryptography/DSACng.SignVerify.cs#L148.
+        let digest = pad_truncating(&digest, q.value().len());
+        assert_eq!(q.value().len(), digest.len());
+
+        Ok(key.verify(&digest, &signature, None).map(|_| true)?)
     }
 }
 
@@ -203,12 +545,12 @@ impl KeyPair {
                         }
                     )?;
 
-                    // As described in [Section 5.2.2 and 5.2.3 of RFC 4880],
+                    // As described in [Section 5.2.2 and 5.2.3 of RFC 9580],
                     // to verify the signature, we need to encode the
                     // signature data in a PKCS1-v1.5 packet.
                     //
-                    //   [Section 5.2.2 and 5.2.3 of RFC 4880]:
-                    //   https://tools.ietf.org/html/rfc4880#section-5.2.2
+                    //   [Section 5.2.2 and 5.2.3 of RFC 9580]:
+                    //   https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.2
                     let hash = hash_algo.try_into()?;
                     let padding = SignaturePadding::pkcs1(hash);
                     let sig = key.sign(digest, Some(padding))?;
@@ -226,10 +568,7 @@ impl KeyPair {
                     // allows leading zeros to be stripped.
                     // Padding has to be unconditional; otherwise we have a
                     // secret-dependent branch.
-                    let curve_bits = curve.bits().ok_or_else(||
-                        Error::UnsupportedEllipticCurve(curve.clone())
-                    )?;
-                    let curve_bytes = (curve_bits + 7) / 8;
+                    let curve_bytes = curve.field_size()?;
                     let secret = scalar.value_padded(curve_bytes);
 
                     use cng::asymmetric::{ecc::{NistP256, NistP384, NistP521}, Ecdsa};
@@ -278,126 +617,6 @@ impl KeyPair {
                     }
                 },
 
-                (PublicKeyAlgorithm::DSA,
-                    mpi:: PublicKey::DSA { y, p, q, g },
-                    mpi::SecretKeyMaterial::DSA { x },
-                ) => {
-                    use win_crypto_ng::key_blob::{DsaKeyPrivateV2Payload, DsaKeyPrivateV2Blob};
-                    use win_crypto_ng::key_blob::{DsaKeyPrivatePayload, DsaKeyPrivateBlob};
-                    use win_crypto_ng::asymmetric::{Dsa, DsaPrivateBlob};
-                    use win_crypto_ng::helpers::Blob;
-
-                    let y = y.value_padded(p.value().len())
-                        .map_err(|e| Error::InvalidKey(e.to_string()))?;
-
-                    if y.len() > 3072 / 8 {
-                        return Err(Error::InvalidOperation(
-                            "DSA keys are supported up to 3072-bits".to_string()).into()
-                        );
-                    }
-
-                    enum Version { V1, V2 }
-                    // 1024-bit DSA keys are handled differently
-                    let version = if y.len() <= 128 { Version::V1 } else { Version::V2 };
-
-                    let blob: DsaPrivateBlob = match version {
-                        Version::V1 => {
-                            let mut group = [0; 20];
-                            if let Ok(v) = q.value_padded(group.len()) {
-                                group[..].copy_from_slice(&v);
-                            } else {
-                                return Err(Error::InvalidOperation(
-                                    "DSA keys' group parameter exceeds 160 bits"
-                                        .to_string()).into());
-                            }
-
-                            DsaPrivateBlob::V1(Blob::<DsaKeyPrivateBlob>::clone_from_parts(
-                                &winapi::shared::bcrypt::BCRYPT_DSA_KEY_BLOB {
-                                    dwMagic: winapi::shared::bcrypt::BCRYPT_DSA_PUBLIC_MAGIC,
-                                    cbKey: y.len() as u32,
-                                    Count: [0; 4], // unused
-                                    Seed: [0; 20], // unused
-                                    q: group,
-                                },
-                                &DsaKeyPrivatePayload {
-                                    modulus: p.value(),
-                                    generator: g.value(),
-                                    public: &y,
-                                    priv_exp: x.value(),
-                                },
-                            ))
-                        },
-                        Version::V2 => {
-                            // https://github.com/dotnet/runtime/blob/67d74fca70d4670ad503e23dba9d6bc8a1b5909e/src/libraries/Common/src/System/Security/Cryptography/DSACng.ImportExport.cs#L276-L282
-                            let hash = match q.value().len() {
-                                20 => 0,
-                                32 => 1,
-                                64 => 2,
-                                _ => return Err(Error::InvalidOperation(
-                                    "CNG accepts DSA q with length of either length of 20, 32 or 64".into())
-                                    .into()),
-                            };
-
-                            // We don't use counter/seed values so set them to 0.
-                            // CNG pre-checks that the seed is at least |Q| long,
-                            // so we can't use an empty buffer here.
-                            let (count, seed) = ([0x0; 4], vec![0x0; q.value().len()]);
-
-                            let group_size = std::cmp::min(q.value().len(), 32);
-                            let key_size = y.len();
-
-                            DsaPrivateBlob::V2(Blob::<DsaKeyPrivateV2Blob>::clone_from_parts(
-                                &winapi::shared::bcrypt::BCRYPT_DSA_KEY_BLOB_V2 {
-                                    dwMagic: winapi::shared::bcrypt::BCRYPT_DSA_PRIVATE_MAGIC_V2,
-                                    Count: count,
-                                    // Size of the prime number q.
-                                    // Currently, if the key is less than 128
-                                    // bits, q is 20 bytes long.
-                                    // If the key exceeds 256 bits, q is 32 bytes long.
-                                    cbGroupSize: group_size as u32,
-                                    cbKey: key_size as u32,
-                                    cbSeedLength: seed.len() as u32,
-                                    hashAlgorithm: hash,
-                                    standardVersion: 1, // FIPS 186-3
-
-                                },
-                                &DsaKeyPrivateV2Payload {
-                                    seed: &seed,
-                                    group: &q.value_padded(group_size)?,
-                                    modulus: &p.value_padded(key_size)?,
-                                    generator: &g.value_padded(key_size)?,
-                                    public: &y,
-                                    priv_exp: &x.value_padded(group_size),
-                                },
-                            ))
-                        },
-                    };
-
-                    use win_crypto_ng::asymmetric::{Import};
-
-                    let provider = AsymmetricAlgorithm::open(AsymmetricAlgorithmId::Dsa)?;
-                    let pair = AsymmetricKey::<Dsa, Private>::import(
-                        Dsa,
-                        &provider,
-                        blob
-                    )?;
-
-                    // CNG accepts only hash and Q of equal length. Either trim the
-                    // digest or pad it with zeroes (since it's treated as a
-                    // big-endian number).
-                    // See https://github.com/dotnet/runtime/blob/67d74fca70d4670ad503e23dba9d6bc8a1b5909e/src/libraries/Common/src/System/Security/Cryptography/DSACng.SignVerify.cs#L148.
-                    let digest = pad_truncating(&digest, q.value().len());
-                    assert_eq!(q.value().len(), digest.len());
-
-                    let sig = pair.sign(&digest, None)?;
-
-                    // https://tools.ietf.org/html/rfc8032#section-5.1.6
-                    let (r, s) = sig.split_at(sig.len() / 2);
-                    mpi::Signature::DSA {
-                        r: mpi::MPI::new(r),
-                        s: mpi::MPI::new(s),
-                    }
-                },
                 (pk_algo, _, _) => Err(Error::InvalidOperation(format!(
                     "unsupported combination of algorithm {:?}, key {:?}, \
                      and secret key {:?}",
@@ -415,6 +634,7 @@ impl KeyPair {
     ) -> Result<SessionKey> {
         use crate::PublicKeyAlgorithm::*;
 
+        #[allow(deprecated)]
         Ok(match (self.public().mpis(), secret, ciphertext) {
             (mpi::PublicKey::RSA { ref e, ref n },
              mpi::SecretKeyMaterial::RSA { ref p, ref q, ref d, .. },
@@ -517,12 +737,18 @@ impl<P: key::KeyParts, R: key::KeyRole> Key<P, R> {
 
             ECDH => crate::crypto::ecdh::encrypt(self.parts_as_public(), data),
 
-            RSASign | DSA | ECDSA | EdDSA =>
+            RSASign | DSA | ECDSA | EdDSA | Ed25519 | Ed448
+                | MLDSA65_Ed25519 | MLDSA87_Ed448
+                | SLHDSA128s | SLHDSA128f | SLHDSA256s =>
                 Err(Error::InvalidOperation(
                     format!("{} is not an encryption algorithm", self.pk_algo())
                 ).into()),
 
+            X25519 | // Handled in common code.
+            X448 | // Handled in common code.
             ElGamalEncrypt | ElGamalEncryptSign |
+            MLKEM768_X25519 | // Handled in common code.
+            MLKEM1024_X448 | // Handled in common code.
             Private(_) | Unknown(_) =>
                 Err(Error::UnsupportedPublicKeyAlgorithm(self.pk_algo()).into()),
         }
@@ -561,135 +787,18 @@ impl<P: key::KeyParts, R: key::KeyRole> Key<P, R> {
                     }
                 )?;
 
-                // As described in [Section 5.2.2 and 5.2.3 of RFC 4880],
+                // As described in [Section 5.2.2 and 5.2.3 of RFC 9580],
                 // to verify the signature, we need to encode the
                 // signature data in a PKCS1-v1.5 packet.
                 //
-                //   [Section 5.2.2 and 5.2.3 of RFC 4880]:
-                //   https://tools.ietf.org/html/rfc4880#section-5.2.2
+                //   [Section 5.2.2 and 5.2.3 of RFC 9580]:
+                //   https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.2
                 let hash = hash_algo.try_into()?;
                 let padding = SignaturePadding::pkcs1(hash);
 
                 key.verify(digest, &s, Some(padding)).map(|_| true)?
             },
-            (mpi::PublicKey::DSA { y, p, q, g }, mpi::Signature::DSA { r, s }) => {
-                use win_crypto_ng::key_blob::{DsaKeyPublicPayload, DsaKeyPublicBlob};
-                use win_crypto_ng::key_blob::{DsaKeyPublicV2Payload, DsaKeyPublicV2Blob};
-                use win_crypto_ng::asymmetric::{Dsa, DsaPublicBlob};
-                use win_crypto_ng::helpers::Blob;
 
-                let y = y.value_padded(p.value().len())
-                    .map_err(|e| Error::InvalidKey(e.to_string()))?;
-
-                if y.len() > 3072 / 8 {
-                    return Err(Error::InvalidOperation(
-                        "DSA keys are supported up to 3072-bits".to_string()).into()
-                    );
-                }
-
-                // CNG expects full-sized signatures
-                let field_sz = q.value().len();
-                let mut signature = vec![0u8; 2 * field_sz];
-
-                // We need to zero-pad them at the front, because
-                // the MPI encoding drops leading zero bytes.
-                signature[..field_sz].copy_from_slice(
-                    &r.value_padded(field_sz).map_err(bad)?);
-                signature[field_sz..].copy_from_slice(
-                    &s.value_padded(field_sz).map_err(bad)?);
-
-                enum Version { V1, V2 }
-                // 1024-bit DSA keys are handled differently
-                let version = if y.len() <= 128 { Version::V1 } else { Version::V2 };
-
-                let blob: DsaPublicBlob = match version {
-                    Version::V1 => {
-                        let mut group = [0; 20];
-                        if let Ok(v) = q.value_padded(group.len()) {
-                            group[..].copy_from_slice(&v);
-                        } else {
-                            return Err(Error::InvalidOperation(
-                                "DSA keys' group parameter exceeds 160 bits"
-                                    .to_string()).into());
-                        }
-
-                        DsaPublicBlob::V1(Blob::<DsaKeyPublicBlob>::clone_from_parts(
-                            &winapi::shared::bcrypt::BCRYPT_DSA_KEY_BLOB {
-                                dwMagic: winapi::shared::bcrypt::BCRYPT_DSA_PUBLIC_MAGIC,
-                                cbKey: y.len() as u32,
-                                Count: [0; 4], // unused
-                                Seed: [0; 20], // unused
-                                q: group,
-                            },
-                            &DsaKeyPublicPayload {
-                                modulus: p.value(),
-                                generator: g.value(),
-                                public: &y,
-                            },
-                        ))
-                    },
-                    Version::V2 => {
-                        // https://github.com/dotnet/runtime/blob/67d74fca70d4670ad503e23dba9d6bc8a1b5909e/src/libraries/Common/src/System/Security/Cryptography/DSACng.ImportExport.cs#L276-L282
-                        let hash = match q.value().len() {
-                            20 => 0,
-                            32 => 1,
-                            64 => 2,
-                            _ => return Err(Error::InvalidOperation(
-                                "CNG accepts DSA q with length of either length of 20, 32 or 64".into())
-                                .into()),
-                        };
-
-                        // We don't use counter/seed values so set them to 0.
-                        // CNG pre-checks that the seed is at least |Q| long,
-                        // so we can't use an empty buffer here.
-                        let (count, seed) = ([0x0; 4], vec![0x0; q.value().len()]);
-
-                        DsaPublicBlob::V2(Blob::<DsaKeyPublicV2Blob>::clone_from_parts(
-                            &winapi::shared::bcrypt::BCRYPT_DSA_KEY_BLOB_V2 {
-                                dwMagic: winapi::shared::bcrypt::BCRYPT_DSA_PUBLIC_MAGIC_V2,
-                                Count: count,
-                                // Size of the prime number q .
-                                // Currently, if the key is less than 128
-                                // bits, q is 20 bytes long.
-                                // If the key exceeds 256 bits, q is 32 bytes long.
-                                cbGroupSize: q.value().len() as u32,
-                                cbKey: y.len() as u32,
-                                // https://csrc.nist.gov/csrc/media/publications/fips/186/3/archive/2009-06-25/documents/fips_186-3.pdf
-                                // Length of the seed used to generate the
-                                // prime number q.
-                                cbSeedLength: seed.len() as u32,
-                                hashAlgorithm: hash,
-                                standardVersion: 1, // FIPS 186-3
-
-                            },
-                            &DsaKeyPublicV2Payload {
-                                seed: &seed,
-                                group: q.value(),
-                                modulus: p.value(),
-                                generator: g.value(),
-                                public: &y,
-                            },
-                        ))
-                    },
-                };
-
-                use win_crypto_ng::asymmetric::Import;
-                let provider = AsymmetricAlgorithm::open(AsymmetricAlgorithmId::Dsa)?;
-                let key = AsymmetricKey::<Dsa, Public>::import(
-                    Dsa,
-                    &provider,
-                    blob
-                )?;
-
-                // CNG accepts only hash and Q of equal length. Either trim the
-                // digest or pad it with zeroes (since it's treated as a
-                // big-endian number).
-                // See https://github.com/dotnet/runtime/blob/67d74fca70d4670ad503e23dba9d6bc8a1b5909e/src/libraries/Common/src/System/Security/Cryptography/DSACng.SignVerify.cs#L148.
-                let digest = pad_truncating(&digest, q.value().len());
-                assert_eq!(q.value().len(), digest.len());
-
-                key.verify(&digest, &signature, None).map(|_| true)?
-            },
             (mpi::PublicKey::ECDSA { curve, q }, mpi::Signature::ECDSA { s, r }) =>
             {
                 let (x, y) = q.decode_point(curve)?;
@@ -760,11 +869,11 @@ impl<R> Key4<SecretParts, R>
 where
     R: key::KeyRole,
 {
-    /// Creates a new OpenPGP public key packet for an existing RSA key.
+    /// Creates a new OpenPGP secret key packet for an existing RSA key.
     ///
-    /// The RSA key will use public exponent `e` and modulo `n`. The key will
-    /// have it's creation date set to `ctime` or the current time if `None`
-    /// is given.
+    /// The RSA key will use the secret exponent `d`, derived from the
+    /// secret primes `p` and `q`.  The key will have its creation
+    /// date set to `ctime` or the current time if `None` is given.
     pub fn import_secret_rsa<T>(d: &[u8], p: &[u8], q: &[u8], ctime: T) -> Result<Self>
     where
         T: Into<Option<SystemTime>>,
@@ -778,9 +887,19 @@ where
         let n = big_p.clone() * big_q.clone();
 
         let big_d = BigUint::from_bytes_be(d);
-        let big_phi = (big_p.clone() - 1u32) * (big_q.clone() - 1u32);
-        let e = big_d.mod_inverse(big_phi) // e ≡ d⁻¹ (mod 𝜙)
-            .and_then(|x: BigInt| x.to_biguint())
+
+        // Compute e ≡ d⁻¹ (lcm(p-1, q-1))
+        let big_p_minus_1 = big_p.clone() - 1u32;
+        let big_q_minus_1 = big_q.clone() - 1u32;
+
+        let big_phi = big_p_minus_1.clone() * big_q_minus_1.clone();
+
+        let gcd = big_p_minus_1.gcd(&big_q_minus_1);
+
+        let m = big_phi / gcd;
+
+        let e = big_d.mod_inverse(m)
+            .and_then(|x| x.to_biguint())
             .ok_or_else(|| Error::MalformedMPI("RSA: `d` and `(p-1)(q-1)` aren't coprime".into()))?;
 
         let u: BigUint = big_p.mod_inverse(big_q) // RFC 4880: u ≡ p⁻¹ (mod q)
@@ -817,8 +936,8 @@ where
             n: mpi::MPI::new(blob.modulus()).into(),
         };
 
-        let p = mpi::MPI::new(blob.prime1());
-        let q = mpi::MPI::new(blob.prime2());
+        let p = mpi::ProtectedMPI::from(blob.prime1());
+        let q = mpi::ProtectedMPI::from(blob.prime2());
         // RSA prime generation in CNG returns them in arbitrary order but
         // RFC 4880 expects `p < q`
         let (p, q) = rsa_sort_pq(p, q);
@@ -830,8 +949,8 @@ where
             .expect("CNG to generate a valid RSA key (where p, q are coprime)");
 
         let private = mpi::SecretKeyMaterial::RSA {
-            p: p.into(),
-            q: q.into(),
+            p: p,
+            q: q,
             d: blob.priv_exp().into(),
             u: u.to_bytes_be().into(),
         };
@@ -890,13 +1009,13 @@ where
                 let field_sz = cng_curve.key_bits() as usize;
 
                 let q = mpi::MPI::new_point(blob.x(), blob.y(), field_sz);
-                let scalar = mpi::MPI::new(blob.d());
+                let scalar = mpi::ProtectedMPI::from(blob.d());
 
                 if for_signing {
                     Ok((
                         PublicKeyAlgorithm::ECDSA,
                         mpi::PublicKey::ECDSA { curve, q },
-                        mpi::SecretKeyMaterial::ECDSA { scalar: scalar.into() },
+                        mpi::SecretKeyMaterial::ECDSA { scalar },
                     ))
                 } else {
                     let hash =
@@ -907,7 +1026,7 @@ where
                     Ok((
                         PublicKeyAlgorithm::ECDH,
                         mpi::PublicKey::ECDH { curve, q, hash, sym },
-                        mpi::SecretKeyMaterial::ECDH { scalar: scalar.into() },
+                        mpi::SecretKeyMaterial::ECDH { scalar },
                     ))
                 }
             },
@@ -932,8 +1051,8 @@ fn round_up_to_multiple_of(n: usize, m: usize) -> usize {
 /// explicit abstraction.  The reason is that the function's
 /// expression also "works" (as in it compiles) for byte slices, but
 /// does the wrong thing, see [`crate::crypto::rsa_sort_raw_pq`].
-fn rsa_sort_pq(p: mpi::MPI, q: mpi::MPI)
-               -> (mpi::MPI, mpi::MPI)
+fn rsa_sort_pq(p: mpi::ProtectedMPI, q: mpi::ProtectedMPI)
+               -> (mpi::ProtectedMPI, mpi::ProtectedMPI)
 {
     if p < q {
         (p, q)

@@ -2,7 +2,6 @@ use std::cmp;
 use std::convert::{TryFrom, TryInto};
 use std::fmt;
 use std::time::{SystemTime, Duration as SystemDuration, UNIX_EPOCH};
-use std::u32;
 
 #[cfg(test)]
 use quickcheck::{Arbitrary, Gen};
@@ -15,9 +14,9 @@ use crate::{
 /// A timestamp representable by OpenPGP.
 ///
 /// OpenPGP timestamps are represented as `u32` containing the number of seconds
-/// elapsed since midnight, 1 January 1970 UTC ([Section 3.5 of RFC 4880]).
+/// elapsed since midnight, 1 January 1970 UTC ([Section 3.5 of RFC 9580]).
 ///
-/// They cannot express dates further than 7th February of 2106 or earlier than
+/// They cannot express dates further than 7th February 2106 or earlier than
 /// the [UNIX epoch]. Unlike Unix's `time_t`, OpenPGP's timestamp is unsigned so
 /// it rolls over in 2106, not 2038.
 ///
@@ -41,11 +40,11 @@ use crate::{
 ///
 /// # fn main() -> Result<()> {
 /// let (cert, _) =
-///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+///     CertBuilder::general_purpose(Some("alice@example.org"))
 ///     .generate()?;
 ///
 /// let subkey = cert.keys().subkeys().next().unwrap();
-/// let packets = subkey.bundle().self_signatures2().next().unwrap().hashed_area();
+/// let packets = subkey.bundle().self_signatures().next().unwrap().hashed_area();
 ///
 /// match packets.subpacket(SubpacketTag::SignatureCreationTime).unwrap().value() {
 ///     SubpacketValue::SignatureCreationTime(ts) => assert!(u32::from(*ts) > 0),
@@ -58,7 +57,7 @@ use crate::{
 /// # Ok(()) }
 /// ```
 ///
-/// [Section 3.5 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3.5
+/// [Section 3.5 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.5
 /// [UNIX epoch]: https://en.wikipedia.org/wiki/Unix_time
 /// [`Timestamp::round_down`]: crate::types::Timestamp::round_down()
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -82,10 +81,10 @@ impl TryFrom<SystemTime> for Timestamp {
 
     fn try_from(t: SystemTime) -> Result<Self> {
         match t.duration_since(std::time::UNIX_EPOCH) {
-            Ok(d) if d.as_secs() <= std::u32::MAX as u64 =>
+            Ok(d) if d.as_secs() <= u32::MAX as u64 =>
                 Ok(Timestamp(d.as_secs() as u32)),
             _ => Err(Error::InvalidArgument(
-                format!("Time exceeds u32 epoch: {:?}", t))
+                format!("time {:?} is not representable in OpenPGP", t))
                      .into()),
         }
     }
@@ -226,7 +225,7 @@ impl Timestamp {
     /// };
     ///
     /// assert!(sign_with_p(21).is_ok());
-    /// assert!(sign_with_p(22).is_ok());  // Rounded to bob's cert's creation time.
+    /// assert!(sign_with_p(22).is_ok());  // Rounded to Bob's cert's creation time.
     /// assert!(sign_with_p(32).is_err()); // Invalid precision
     /// # Ok(()) }
     /// ```
@@ -304,7 +303,7 @@ impl TryFrom<SystemDuration> for Duration {
     type Error = anyhow::Error;
 
     fn try_from(d: SystemDuration) -> Result<Self> {
-        if d.as_secs() <= std::u32::MAX as u64 {
+        if d.as_secs() <= u32::MAX as u64 {
             Ok(Duration(d.as_secs() as u32))
         } else {
             Err(Error::InvalidArgument(
@@ -451,7 +450,7 @@ impl Duration {
                     None => Ok(rounded)
                 }
             } else {
-                Ok(Self(std::u32::MAX))
+                Ok(Self(u32::MAX))
             }
         } else {
             Err(Error::InvalidArgument(

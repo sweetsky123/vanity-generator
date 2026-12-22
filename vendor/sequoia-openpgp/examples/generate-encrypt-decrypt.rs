@@ -1,4 +1,4 @@
-/// Generates a key, then encrypts and decrypts a message.
+//! Generates a key, then encrypts and decrypts a message.
 
 use std::io::{self, Write};
 
@@ -58,7 +58,7 @@ fn encrypt(p: &dyn Policy, sink: &mut (dyn Write + Send + Sync),
     let message = Message::new(sink);
 
     // We want to encrypt a literal data packet.
-    let message = Encryptor2::for_recipients(message, recipients)
+    let message = Encryptor::for_recipients(message, recipients)
         .build()?;
 
     // Emit a literal data packet.
@@ -115,13 +115,12 @@ impl<'a> VerificationHelper for Helper<'a> {
 }
 
 impl<'a> DecryptionHelper for Helper<'a> {
-    fn decrypt<D>(&mut self,
-                  pkesks: &[openpgp::packet::PKESK],
-                  _skesks: &[openpgp::packet::SKESK],
-                  sym_algo: Option<SymmetricAlgorithm>,
-                  mut decrypt: D)
-                  -> openpgp::Result<Option<openpgp::Fingerprint>>
-        where D: FnMut(SymmetricAlgorithm, &SessionKey) -> bool
+    fn decrypt(&mut self,
+               pkesks: &[openpgp::packet::PKESK],
+               _skesks: &[openpgp::packet::SKESK],
+               sym_algo: Option<SymmetricAlgorithm>,
+               decrypt: &mut dyn FnMut(Option<SymmetricAlgorithm>, &SessionKey) -> bool)
+               -> openpgp::Result<Option<Cert>>
     {
         let key = self.secret.keys().unencrypted_secret()
             .with_policy(self.policy, None)

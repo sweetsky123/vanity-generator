@@ -10,7 +10,7 @@ use crate::{
     Result,
 };
 use crate::crypto::SessionKey;
-use crate::crypto::ecdh::{encrypt_wrap, decrypt_unwrap2};
+use crate::crypto::ecdh::{encrypt_wrap, decrypt_unwrap};
 use crate::crypto::mem::Protected;
 use crate::crypto::mpi::{
     MPI,
@@ -35,14 +35,14 @@ pub fn encrypt<R>(recipient: &Key<key::PublicParts, R>,
                 Err(Error::InvalidArgument("implemented elsewhere".into()).into()),
 
             // N/A
-            Curve::Unknown(_) if ! curve.is_brainpoolp384() =>
+            Curve::Unknown(_) =>
                 Err(Error::UnsupportedEllipticCurve(curve.clone()).into()),
             Curve::Ed25519 =>
                 Err(Error::UnsupportedEllipticCurve(curve.clone()).into()),
 
             Curve::NistP256 | Curve::NistP384 | Curve::NistP521 |
             Curve::BrainpoolP256 |
-            Curve::Unknown(_) | // XXX: this is BrainpoolP384
+            Curve::BrainpoolP384 |
             Curve::BrainpoolP512 => {
                 // Obtain the recipient public key R
                 let R = &q.value();
@@ -57,7 +57,7 @@ pub fn encrypt<R>(recipient: &Key<key::PublicParts, R>,
                 let S: Protected = v.agree(&R, 32, b"", "Raw")?.into();
                 let Sx: Protected = S[..field_size].into();
 
-                encrypt_wrap(recipient, session_key,
+                encrypt_wrap(recipient.role_as_subordinate(), session_key,
                              MPI::new_point(&Vx.to_bin()?, &Vy.to_bin()?,
                                             field_size * 8),
                              &Sx.into())
@@ -87,7 +87,7 @@ pub fn decrypt<R>(recipient: &Key<key::PublicParts, R>,
                     Err(Error::InvalidArgument("implemented elsewhere".into()).into()),
 
                 // N/A
-                Curve::Unknown(_) if ! curve.is_brainpoolp384() => return
+                Curve::Unknown(_) => return
                     Err(Error::UnsupportedEllipticCurve(curve.clone()).into()),
                 Curve::Ed25519 => return
                     Err(Error::UnsupportedEllipticCurve(curve.clone()).into()),
@@ -95,7 +95,7 @@ pub fn decrypt<R>(recipient: &Key<key::PublicParts, R>,
 
                 Curve::NistP256 | Curve::NistP384 | Curve::NistP521 |
                 Curve::BrainpoolP256 |
-                Curve::Unknown(_) | // XXX: this is BrainpoolP384
+                Curve::BrainpoolP384 |
                 Curve::BrainpoolP512 => {
                     // Get the public part V of the ephemeral key.
                     let V = &e.value();
@@ -111,8 +111,8 @@ pub fn decrypt<R>(recipient: &Key<key::PublicParts, R>,
                 },
             };
 
-            decrypt_unwrap2(recipient.role_as_unspecified(), &S, ciphertext,
-                            plaintext_len)
+            decrypt_unwrap(recipient.role_as_unspecified(), &S, ciphertext,
+                           plaintext_len)
         }
 
         _ =>

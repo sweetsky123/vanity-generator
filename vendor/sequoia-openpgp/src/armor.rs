@@ -1,9 +1,9 @@
 //! ASCII Armor.
 //!
 //! This module deals with ASCII Armored data (see [Section 6 of RFC
-//! 4880]).
+//! 9580]).
 //!
-//!   [Section 6 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-6
+//!   [Section 6 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-6
 //!
 //! # Scope
 //!
@@ -46,6 +46,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as base64std;
 use base64::engine::general_purpose::STANDARD_NO_PAD as base64nopad;
 
+use crate::Profile;
 use crate::packet::prelude::*;
 use crate::packet::header::{BodyLength, CTBNew, CTBOld};
 use crate::parse::Cookie;
@@ -61,17 +62,64 @@ use crc::Crc;
 const TRACE: bool = false;
 
 /// The encoded output stream must be represented in lines of no more
-/// than 76 characters each (see (see [RFC 4880, section
-/// 6.3](https://tools.ietf.org/html/rfc4880#section-6.3).  GnuPG uses
-/// 64.
+/// than 76 characters each (see [Section 6 of RFC 9580]).  GnuPG
+/// uses 64.
+///
+/// [Section 6 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-6
 pub(crate) const LINE_LENGTH: usize = 64;
 
 const LINE_ENDING: &str = "\n";
 
-/// Specifies the type of data (see [RFC 4880, section 6.2]).
+/// RFC 9580 does not define a limit on the length of armor headers.
 ///
-/// [RFC 4880, section 6.2]: https://tools.ietf.org/html/rfc4880#section-6.2
+///   While there is a limit of 76 characters for the base64 data
+///   (Section 6), there is no limit for the length of Armor Headers.
+///
+///   https://www.rfc-editor.org/rfc/rfc9580.html#section-6.2.2
+///
+/// We need to buffer the armor headers.  To avoid an OOM error we
+/// define a limit on the *combined* size of the headers.  This limit
+/// includes the trailing newline.
+const HEADERS_THRESHOLD: usize = 4 * 1024 * 1024;
+
+// Carefully read a line of input.  This is a macro, because
+// lifetimes.
+//
+// We're careful to not buffer an unbounded amount of data
+// while looking for a new line.
+macro_rules! read_line {
+    ($source:expr, $limit:expr) => {{
+        let limit: usize = $limit;
+
+        // We read $limit + 1 bytes.  If the returned buffer contains
+        // limit or fewer bytes, then we encountered an EOF.
+        let data = $source.data(limit + 1)?;
+        let data = &data[..data.len().min(limit + 1)];
+        if let Some(nl) = data
+            .iter()
+            .take(limit)
+            .position(|c| *c == b'\n')
+        {
+            // Return the data including the newline.
+            Ok(&data[..nl + 1])
+        } else {
+            if data.len() == limit + 1 {
+                // Not EOF.
+                Err(Error::new(ErrorKind::InvalidInput,
+                               "ASCII-armor header is too long"))
+            } else {
+                // EOF => return the rest.
+                Ok(data)
+            }
+        }
+    }}
+}
+
+/// Specifies the type of data (see [Section 6.2 of RFC 9580]).
+///
+/// [Section 6.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-6.2
 #[derive(Copy, Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Kind {
     /// A generic OpenPGP message.  (Since its structure hasn't been
     /// validated, in this crate's terminology, this is just a
@@ -123,9 +171,9 @@ enum Label {
     Signature,
     /// A message using the Cleartext Signature Framework.
     ///
-    /// See [Section 7 of RFC 4880].
+    /// See [Section 7 of RFC 9580].
     ///
-    ///   [Section 7 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-7
+    ///   [Section 7 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-7
     CleartextSignature,
     /// A generic file.  This is a GnuPG extension.
     File,
@@ -150,8 +198,12 @@ impl TryFrom<Label> for Kind {
 impl Label {
     /// Detects the header returning the kind and length of the
     /// header.
-    fn detect_header(blurb: &[u8]) -> Option<(Self, usize)> {
-        let (leading_dashes, rest) = dash_prefix(blurb);
+    fn detect_header(blurb: &[u8], mode: &ReaderMode) -> Option<(Self, usize)> {
+        let (leading_dashes, rest) = dash_prefix(blurb, mode);
+        if matches!(mode, ReaderMode::Strict(_)) && leading_dashes.len() != 5 {
+            // We expect exactly five dashes.
+            return None;
+        }
 
         // Skip over "BEGIN PGP "
         if ! rest.starts_with(b"BEGIN PGP ") {
@@ -176,7 +228,12 @@ impl Label {
             return None;
         };
 
-        let (trailing_dashes, _) = dash_prefix(&rest[kind.blurb().len()..]);
+        let (trailing_dashes, _) = dash_prefix(&rest[kind.blurb().len()..], mode);
+        if matches!(mode, ReaderMode::Strict(_)) && leading_dashes.len() != 5 {
+            // We expect exactly five dashes.
+            return None;
+        }
+
         Some((kind,
               leading_dashes.len()
               + b"BEGIN PGP ".len() + kind.blurb().len()
@@ -198,10 +255,14 @@ impl Label {
 
 impl Kind {
     /// Detects the footer returning length of the footer.
-    fn detect_footer(&self, blurb: &[u8]) -> Option<usize> {
+    fn detect_footer(&self, blurb: &[u8], mode: &ReaderMode) -> Option<usize> {
         tracer!(TRACE, "armor::Kind::detect_footer");
         t!("Looking for footer in {:?}", String::from_utf8_lossy(blurb));
-        let (leading_dashes, rest) = dash_prefix(blurb);
+        let (leading_dashes, rest) = dash_prefix(blurb, mode);
+        if matches!(mode, ReaderMode::Strict(_)) && leading_dashes.len() != 5 {
+            // We expect exactly five dashes.
+            return None;
+        }
 
         // Skip over "END PGP "
         if ! rest.starts_with(b"END PGP ") {
@@ -214,10 +275,37 @@ impl Kind {
             return None;
         }
 
-        let (trailing_dashes, _) = dash_prefix(&rest[ident.len()..]);
-        Some(leading_dashes.len()
-             + b"END PGP ".len() + ident.len()
-             + trailing_dashes.len())
+        let (trailing_dashes, _) = dash_prefix(&rest[ident.len()..], mode);
+        if matches!(mode, ReaderMode::Strict(_)) && leading_dashes.len() != 5 {
+            // We expect exactly five dashes.
+            return None;
+        }
+
+        let mut len = leading_dashes.len()
+            + b"END PGP ".len() + ident.len()
+            + trailing_dashes.len();
+
+        // Skip trailing whitespace.
+        while blurb.get(len) == Some(&b' ') {
+            len += 1;
+        }
+        if blurb.get(len) == Some(&b'\n') {
+            len += 1;
+        } else if blurb.get(len) == Some(&b'\r')
+            && blurb.get(len + 1) == Some(&b'\n')
+        {
+            len += 2;
+        } else if matches!(mode, ReaderMode::Strict(_)) {
+            // In strict mode, we expect the END PGP line to end in a
+            // newline or the end of the file.  We already check for a
+            // newline and didn't find one.  If we're not at the end
+            // of the fine, then abort.
+            if blurb.get(len).is_some() {
+                return None;
+            }
+        }
+
+        Some(len)
     }
 
     fn blurb(&self) -> &str {
@@ -242,6 +330,7 @@ impl Kind {
 /// A filter that applies ASCII Armor to the data written to it.
 pub struct Writer<W: Write> {
     sink: W,
+    profile: Option<Profile>,
     kind: Kind,
     stash: Vec<u8>,
     column: usize,
@@ -315,6 +404,7 @@ impl<W: Write> Writer<W> {
     {
         let mut w = Writer {
             sink: inner,
+            profile: None,
             kind,
             stash: Vec::<u8>::with_capacity(2),
             column: 0,
@@ -338,6 +428,48 @@ impl<W: Write> Writer<W> {
         }
 
         Ok(w)
+    }
+
+    /// Sets the version of OpenPGP to generate ASCII Armor for.
+    ///
+    /// This function can only be called once.  Calling it repeatedly
+    /// will return an error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{Read, Write, Cursor};
+    /// use sequoia_openpgp as openpgp;
+    /// use openpgp::armor::{Writer, Kind};
+    ///
+    /// # fn main() -> std::io::Result<()> {
+    /// let mut writer = Writer::new(Vec::new(), Kind::File)?;
+    ///
+    /// writer.set_profile(openpgp::Profile::RFC9580)?;
+    /// writer.set_profile(openpgp::Profile::RFC9580).unwrap_err();
+    /// writer.set_profile(openpgp::Profile::RFC4880).unwrap_err();
+    ///
+    /// writer.write_all(b"Hello world!")?;
+    /// let buffer = writer.finalize()?;
+    /// assert_eq!(
+    ///     String::from_utf8_lossy(&buffer),
+    ///     "-----BEGIN PGP ARMORED FILE-----
+    ///
+    /// SGVsbG8gd29ybGQh
+    /// -----END PGP ARMORED FILE-----
+    /// ");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_profile(&mut self, profile: Profile) -> Result<()> {
+        if self.profile.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "profile already selected"));
+        }
+
+        self.profile = Some(profile);
+        Ok(())
     }
 
     /// Returns a reference to the inner writer.
@@ -403,14 +535,22 @@ impl<W: Write> Writer<W> {
             write!(self.sink, "{}", LINE_ENDING)?;
         }
 
-        // 24-bit CRC
-        let crc = self.crc.finalize();
-        let bytes = &crc.to_be_bytes()[1..4];
+        match self.profile {
+            None | Some(Profile::RFC4880) => {
+                // 24-bit CRC
+                let crc = self.crc.finalize();
+                let bytes = &crc.to_be_bytes()[1..4];
 
-        // CRC and footer.
-        write!(self.sink, "={}{}{}{}",
-               base64nopad.encode(&bytes),
-               LINE_ENDING, self.kind.end(), LINE_ENDING)?;
+                // Emit the CRC line.
+                write!(self.sink, "={}{}",
+                       base64nopad.encode(&bytes), LINE_ENDING)?;
+            },
+
+            Some(Profile::RFC9580) => (),
+        }
+
+        // Finally, emit the footer.
+        write!(self.sink, "{}{}", self.kind.end(), LINE_ENDING)?;
 
         self.dirty = false;
         crate::vec_truncate(&mut self.scratch, 0);
@@ -433,8 +573,14 @@ impl<W: Write> Write for Writer<W> {
         self.finalize_headers()?;
         assert!(self.dirty);
 
-        // Update CRC on the unencoded data.
-        self.crc.update(buf);
+        match self.profile {
+            None | Some(Profile::RFC4880) => {
+                // Update CRC on the unencoded data.
+                self.crc.update(buf);
+            },
+
+            Some(Profile::RFC9580) => (),
+        }
 
         let mut input = buf;
         let mut written = 0;
@@ -508,12 +654,26 @@ impl<W: Write> Write for Writer<W> {
 
 /// How an ArmorReader should act.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum ReaderMode {
+    /// Makes the armor reader operate in strict mode.
+    ///
+    /// In strict mode, all formatting errors are rejected.  For
+    /// instance, when pasting an ASCII-armor block into a document,
+    /// the dashes are sometimes transformed into en-dashes or
+    /// em-dashes.  Or each line of the ASCII-armor block is prefixed
+    /// with an email line quote character (e.g., `> `).  In this
+    /// mode, such malformed ASCII-armor blocks are ignored.
+    ///
+    /// If a `Kind` is specified, then only ASCII Armor blocks with
+    /// the appropriate header are recognized.
+    Strict(Option<Kind>),
+
     /// Makes the armor reader tolerant of simple errors.
     ///
     /// The armor reader will be tolerant of common formatting errors,
     /// such as incorrect line folding, but the armor header line
-    /// (e.g., `----- BEGIN PGP MESSAGE -----`) and the footer must be
+    /// (e.g., `-----BEGIN PGP MESSAGE-----`) and the footer must be
     /// intact.
     ///
     /// If a Kind is specified, then only ASCII Armor blocks with the
@@ -614,21 +774,6 @@ impl Default for CSFTransformer {
 }
 
 impl<'a> Reader<'a> {
-    /// Constructs a new filter for the given type of data.
-    ///
-    /// This function is deprecated and will be removed in version
-    /// 2.0. Please use [`Reader::from_reader`][].
-    #[deprecated = "Use Reader::from_reader. `new` will be removed in version 2.0"]
-    pub fn new<R, M>(inner: R, mode: M) -> Self
-        where R: 'a + Read + Send + Sync,
-              M: Into<Option<ReaderMode>>
-    {
-        Self::from_cookie_reader(
-            Box::new(buffered_reader::Generic::with_cookie(inner, None,
-                                                           Default::default())),
-            mode, Default::default())
-    }
-
     /// Constructs a new `Reader` from the given `BufferedReader`.
     pub fn from_buffered_reader<R, M>(reader: R, mode: M) -> Result<Self>
     where
@@ -645,20 +790,23 @@ impl<'a> Reader<'a> {
     /// damaged.  For example, copying data manually from one program
     /// to another might introduce or drop newlines.
     ///
-    /// By default, the reader operates in tolerant mode.  It will
-    /// ignore common formatting errors but the header and footer
-    /// lines must be intact.
+    /// By default, the reader operates in tolerant mode
+    /// ([`ReaderMode::Tolerant`]).  This is helpful in contexts where
+    /// the user may copy and paste the ASCII armor block.  For
+    /// instance, sometimes `-`s are reformatted to en-dashes or
+    /// em-dashes.  Or each line of the ASCII-armor block is prefixed
+    /// with an email line quote character (e.g., `> `).  This mode
+    /// corrects for that.
     ///
-    /// To select stricter mode, specify the kind argument for
-    /// tolerant mode.  In this mode only ASCII Armor blocks with the
-    /// appropriate header are recognized.
+    /// Specify [`ReaderMode::Strict`] to accept only accept
+    /// ASCII-armor that is strictly correct.
     ///
-    /// There is also very tolerant mode that is appropriate when
-    /// reading text that the user cut and pasted into a text area.
-    /// This mode of operation is CPU intense, particularly on large
-    /// text files.
+    /// There is also very tolerant mode
+    /// ([`ReaderMode::VeryTolerant`]), which can recover when the
+    /// ASCII-armor header is damaged or missing.  This mode of
+    /// operation is CPU intense, particularly on large text files.
     ///
-    ///   [ASCII Armor]: https://tools.ietf.org/html/rfc4880#section-6.2
+    ///   [ASCII Armor]: https://www.rfc-editor.org/rfc/rfc9580.html#section-6.2
     ///
     /// # Examples
     ///
@@ -685,7 +833,7 @@ impl<'a> Reader<'a> {
     /// # }
     /// ```
     ///
-    /// Or, in strict mode:
+    /// Or, in the default, tolerant mode:
     ///
     /// ```
     /// use std::io::{self, Result, Read};
@@ -837,7 +985,6 @@ impl<'a> Reader<'a> {
 
 impl<'a> Reader<'a> {
     /// Consumes the header if not already done.
-    #[allow(clippy::nonminimal_bool)]
     fn initialize(&mut self) -> Result<()> {
         tracer!(TRACE, "armor::Reader::initialize");
         t!("self.initialized is {:?}", self.initialized);
@@ -846,8 +993,13 @@ impl<'a> Reader<'a> {
         // The range of the first 6 bits of a message is limited.
         // Save cpu cycles by only considering base64 data that starts
         // with one of those characters.
-        lazy_static::lazy_static!{
-            static ref START_CHARS_VERY_TOLERANT: Vec<u8> = {
+        fn start_chars_very_tolerant() -> &'static [u8] {
+            use std::sync::OnceLock;
+
+            static START_CHARS_VERY_TOLERANT: OnceLock<Vec<u8>>
+                = OnceLock::new();
+
+            START_CHARS_VERY_TOLERANT.get_or_init(|| {
                 let mut valid_start = Vec::new();
                 for &tag in &[ Tag::PKESK, Tag::SKESK,
                               Tag::OnePassSig, Tag::Signature,
@@ -884,9 +1036,16 @@ impl<'a> Reader<'a> {
                 valid_start.sort_unstable();
                 valid_start.dedup();
                 valid_start
-            };
+            })
+        }
 
-            static ref START_CHARS_TOLERANT: Vec<u8> = {
+        fn start_chars_tolerant() -> &'static [u8] {
+            use std::sync::OnceLock;
+
+            static START_CHARS_TOLERANT: OnceLock<Vec<u8>>
+                = OnceLock::new();
+
+            START_CHARS_TOLERANT.get_or_init(|| {
                 let mut valid_start = Vec::new();
                 // Add all first bytes of Unicode characters from the
                 // "Dash Punctuation" category.
@@ -902,16 +1061,20 @@ impl<'a> Reader<'a> {
                 valid_start.sort_unstable();
                 valid_start.dedup();
                 valid_start
-            };
+            })
+        }
+
+        fn start_chars_strict() -> &'static [u8] {
+            &[b'-']
         }
 
         // Look for the Armor Header Line, skipping any garbage in the
         // process.
         let mut found_blob = false;
-        let start_chars = if self.mode != ReaderMode::VeryTolerant {
-            &START_CHARS_TOLERANT[..]
-        } else {
-            &START_CHARS_VERY_TOLERANT[..]
+        let start_chars = match self.mode {
+            ReaderMode::Strict(_) => start_chars_strict(),
+            ReaderMode::Tolerant(_) => start_chars_tolerant(),
+            ReaderMode::VeryTolerant => start_chars_very_tolerant(),
         };
 
         let mut lines = 0;
@@ -924,21 +1087,25 @@ impl<'a> Reader<'a> {
             }
             lines += 1;
 
-            // Ignore leading whitespace, etc.
-            while matches!(self.source.data_hard(1)?[0],
-                // Skip some whitespace (previously .is_ascii_whitespace())
-                b' ' | b'\t' | b'\r' | b'\n' |
-                // Also skip common quote characters
-                b'>' | b'|' | b']' | b'}' )
-            {
-                let c = self.source.data(1)?[0];
-                if c == b'\n' {
-                    // We found a newline while walking whitespace, reset prefix
-                    crate::vec_truncate(&mut prefix, 0);
-                } else {
-                    prefix.push(self.source.data_hard(1)?[0]);
+            if ! matches!(self.mode, ReaderMode::Strict(_)) {
+                // Ignore leading whitespace, and email line quote
+                // characters.
+                while matches!(
+                    self.source.data_hard(1)?[0],
+                    // Skip some whitespace (previously .is_ascii_whitespace())
+                    b' ' | b'\t' | b'\r' | b'\n' |
+                    // Also skip common quote characters
+                    b'>' | b'|' | b']' | b'}' )
+                {
+                    let c = self.source.data(1)?[0];
+                    if c == b'\n' {
+                        // We found a newline while walking whitespace, reset prefix
+                        crate::vec_truncate(&mut prefix, 0);
+                    } else {
+                        prefix.push(self.source.data_hard(1)?[0]);
+                    }
+                    self.source.consume(1);
                 }
-                self.source.consume(1);
             }
 
             // Don't bother if the first byte is not plausible.
@@ -963,7 +1130,9 @@ impl<'a> Reader<'a> {
                 }
 
                 // Possible ASCII-armor header.
-                if let Some((label, len)) = Label::detect_header(input) {
+                if let Some((label, len))
+                    = Label::detect_header(input, &self.mode)
+                {
                     t!("Found the label {:?}", label);
                     if label == Label::CleartextSignature && ! self.enable_csft
                     {
@@ -994,10 +1163,11 @@ impl<'a> Reader<'a> {
                     let kind = Kind::try_from(label)
                         .expect("cleartext signature handled above");
 
-                    let mut expected_kind = None;
-                    if let ReaderMode::Tolerant(Some(kind)) = self.mode {
-                        expected_kind = Some(kind);
-                    }
+                    let expected_kind = match self.mode {
+                        ReaderMode::Strict(kind) => kind,
+                        ReaderMode::Tolerant(kind) => kind,
+                        ReaderMode::VeryTolerant => None,
+                    };
 
                     if expected_kind == None {
                         // Found any!
@@ -1010,6 +1180,10 @@ impl<'a> Reader<'a> {
                         self.kind = Some(kind);
                         break 'search len;
                     }
+
+                    t!("Expected kind {:?} does not match found kind {:?}, \
+                        skipping this ASCII-armor block",
+                       expected_kind, kind);
                 }
 
                 if self.mode == ReaderMode::VeryTolerant {
@@ -1044,13 +1218,44 @@ impl<'a> Reader<'a> {
         // We consumed the header above, but not any trailing
         // whitespace and the trailing new line.  We do that now.
         // Other data between the header and the new line are not
-        // allowed.  But, instead of failing, we try to recover, by
-        // stopping at the first non-whitespace character.
-        let n = {
-            let line = self.source.read_to(b'\n')?;
-            line.iter().position(|&c| {
-                !c.is_ascii_whitespace()
-            }).unwrap_or(line.len())
+        // allowed.
+        let n = loop {
+            let c = self.source.data_hard(1)?[0];
+            match c {
+                b'\n' => break 1,
+                b'\r' => {
+                    // Check for a following \n.  If so, skip it too.
+                    //
+                    // We need to specially handle this case as in
+                    // strict mode we error out if we encounter
+                    // non-whitespace characters.
+                    let n = self.source.data(2)?.get(1);
+                    if n == Some(&b'\n') {
+                        break 2;
+                    } else if matches!(self.mode, ReaderMode::Strict(_)) {
+                        return Err(
+                            Error::new(ErrorKind::InvalidInput,
+                                       "ASCII-armor header is followed by junk"));
+                    }
+                }
+                b' ' | b'\t' => {
+                    // Skip whitespace.
+                }
+                _ => {
+                    if matches!(self.mode, ReaderMode::Strict(_)) {
+                        return Err(
+                            Error::new(ErrorKind::InvalidInput,
+                                       "ASCII-armor header is followed by junk"));
+                    } else {
+                        // In non-strict mode, instead of failing, we try to
+                        // recover by stopping at the first non-whitespace
+                        // character.
+                        break 0;
+                    }
+                }
+            }
+
+            self.source.consume(1);
         };
         self.source.consume(n);
         t!("consumed {} bytes of whitespace", n);
@@ -1078,6 +1283,9 @@ impl<'a> Reader<'a> {
         // length is not prefix.len(), but this.
         let mut prefix_len = None;
         let mut lines = 0;
+        // Add one for the empty line that separates the headers from
+        // the body.
+        let mut header_bytes_left = HEADERS_THRESHOLD + 1;
         loop {
             // Skip any known prefix on lines.
             //
@@ -1091,28 +1299,39 @@ impl<'a> Reader<'a> {
             self.source.consume(n);
 
             // Buffer the next line.
-            let line = self.source.read_to(b'\n')?;
+            let line = read_line!(self.source, header_bytes_left)?;
             n = line.len();
-            t!("{}: {:?}", lines, String::from_utf8_lossy(&line));
             lines += 1;
-
-            let line = str::from_utf8(line);
-            // Ignore---don't error out---lines that are not valid UTF8.
-            if line.is_err() {
-                // Buffer the next line and the prefix that is going
-                // to be consumed in the next iteration.
-                let next_prefix =
-                    &self.source.data_hard(n + self.prefix.len())?
-                        [n..n + self.prefix.len()];
-                if self.prefix != next_prefix {
-                    return Err(
-                        Error::new(ErrorKind::InvalidInput,
-                                   "Inconsistent quoting of armored data"));
-                }
-                continue;
+            if header_bytes_left < n {
+                return Err(Error::new(ErrorKind::InvalidInput,
+                                      "ASCII-armor headers are too large"));
+            } else {
+                header_bytes_left -= n;
             }
 
-            let line = line.unwrap();
+            let line = match str::from_utf8(line) {
+                Err(err) => {
+                    // The line contains invalid UTF-8.
+                    if matches!(self.mode, ReaderMode::Strict(_)) {
+                        return Err(Error::new(ErrorKind::InvalidInput, err));
+                    } else {
+                        // Ignore---don't error out.
+
+                        // Buffer the next line and the prefix that is going
+                        // to be consumed in the next iteration.
+                        let next_prefix =
+                            &self.source.data_hard(n + self.prefix.len())?
+                            [n..n + self.prefix.len()];
+                        if self.prefix != next_prefix {
+                            return Err(
+                                Error::new(ErrorKind::InvalidInput,
+                                           "Inconsistent quoting of armored data"));
+                        }
+                        continue;
+                    }
+                }
+                Ok(line) => line,
+            };
 
             // The line almost certainly ends with \n: the only reason
             // it couldn't is if we encountered EOF.  We need to strip
@@ -1140,6 +1359,11 @@ impl<'a> Reader<'a> {
                     // key-value pair.  It seems more likely that
                     // we're just missing a newline and this invalid
                     // header is actually part of the body.
+                    if matches!(self.mode, ReaderMode::Strict(_)) {
+                        return Err(
+                            Error::new(ErrorKind::InvalidInput,
+                                       "Header not followed by newline"));
+                    }
                     n = 0;
                     break;
                 }
@@ -1335,7 +1559,9 @@ impl<'a> Reader<'a> {
                     } else {
                         got
                     };
-                    if let Some(footer_len) = kind.detect_footer(got) {
+                    if let Some(footer_len)
+                        = kind.detect_footer(got, &self.mode)
+                    {
                         footer_len
                     } else {
                         return Err(Error::new(ErrorKind::InvalidInput,
@@ -1403,7 +1629,7 @@ impl<'a> Reader<'a> {
                                         armored data").into());
                     }
 
-                    let (dashes, rest) = dash_prefix(line);
+                    let (dashes, rest) = dash_prefix(line, &self.mode);
                     if dashes.len() > 2 // XXX: heuristic...
                         && rest.starts_with(b"BEGIN PGP SIGNATURE")
                     {
@@ -1462,7 +1688,8 @@ impl<'a> Reader<'a> {
                 }
 
                 // Now, we have the whole text.
-                let mut literal = Literal::new(DataFormat::Text);
+                // XXX: We optimistically assume that it is UTF-8 encoded.
+                let mut literal = Literal::new(DataFormat::Unicode);
                 literal.set_body(text);
                 literal
             };
@@ -1506,7 +1733,7 @@ impl<'a> Reader<'a> {
             let mut opss = Vec::with_capacity(sigs.len());
             for p in sigs.iter().rev() {
                 if let Packet::Signature(sig) = p {
-                    if let Ok(ops) = OnePassSig3::try_from(sig) {
+                    if let Ok(ops) = OnePassSig::try_from(sig) {
                         opss.push(ops);
                     }
                 }
@@ -1642,6 +1869,7 @@ impl<'a> Reader<'a> {
                     Err(err) => {
                         // Don't return yet, because we may have
                         // actually read something.
+                        t!("Queuing read error: {}", err);
                         self.error = Some(err);
                         break;
                     },
@@ -1677,7 +1905,7 @@ impl<'a> Reader<'a> {
                 return Err(self.error.take().unwrap());
             }
             if !hard && amount_buffered == 0 {
-                t!("No data data buffered, returning error");
+                t!("No data buffered, returning error");
                 return Err(self.error.take().unwrap());
             }
         }
@@ -1821,7 +2049,7 @@ fn dashes() -> impl Iterator<Item = char> {
 ///
 /// Accepts any character from Unicode's "Dash Punctuation" category.
 /// Assumes that the prefix containing the dashes is ASCII or UTF-8.
-fn dash_prefix(d: &[u8]) -> (&[u8], &[u8]) {
+fn dash_prefix<'a>(d: &'a [u8], mode: &ReaderMode) -> (&'a [u8], &'a [u8]) {
     // First, compute a valid UTF-8 prefix.
     let p = match std::str::from_utf8(d) {
         Ok(u) => u,
@@ -1829,36 +2057,46 @@ fn dash_prefix(d: &[u8]) -> (&[u8], &[u8]) {
             .expect("valid up to this point"),
     };
     let mut prefix_len = 0;
-    for c in p.chars() {
-        // Keep going while we see characters from the Category "Dash
-        // Punctuation".
-        match c {
-            '\u{002D}' // - (Hyphen-Minus)
-                | '\u{058A}' // ֊ (Armenian Hyphen)
-                | '\u{05BE}' // ־ (Hebrew Punctuation Maqaf)
-                | '\u{1400}' // ᐀ (Canadian Syllabics Hyphen)
-                | '\u{1806}' // ᠆ (Mongolian Todo Soft Hyphen)
-                | '\u{2010}' // ‐ (Hyphen)
-                | '\u{2011}' // ‑ (Non-Breaking Hyphen)
-                | '\u{2012}' // ‒ (Figure Dash)
-                | '\u{2013}' // – (En Dash)
-                | '\u{2014}' // — (Em Dash)
-                | '\u{2015}' // ― (Horizontal Bar)
-                | '\u{2E17}' // ⸗ (Double Oblique Hyphen)
-                | '\u{2E1A}' // ⸚ (Hyphen with Diaeresis)
-                | '\u{2E3A}' // ⸺ (Two-Em Dash)
-                | '\u{2E3B}' // ⸻ (Three-Em Dash)
-                | '\u{2E40}' // ⹀ (Double Hyphen)
-                | '\u{301C}' // 〜 (Wave Dash)
-                | '\u{3030}' // 〰 (Wavy Dash)
-                | '\u{30A0}' // ゠ (Katakana-Hiragana Double Hyphen)
-                | '\u{FE31}' // ︱ (Presentation Form For Vertical Em Dash)
-                | '\u{FE32}' // ︲ (Presentation Form For Vertical En Dash)
-                | '\u{FE58}' // ﹘ (Small Em Dash)
-                | '\u{FE63}' // ﹣ (Small Hyphen-Minus)
-                | '\u{FF0D}' // － (Fullwidth Hyphen-Minus)
-              => prefix_len += c.len_utf8(),
-            _ => break,
+    if matches!(mode, ReaderMode::Strict(_)) {
+        for c in p.chars() {
+            if c == '-' {
+                prefix_len += 1;
+            } else {
+                break;
+            }
+        }
+    } else {
+        for c in p.chars() {
+            // Keep going while we see characters from the Category "Dash
+            // Punctuation".
+            match c {
+                '\u{002D}' // - (Hyphen-Minus)
+                    | '\u{058A}' // ֊ (Armenian Hyphen)
+                    | '\u{05BE}' // ־ (Hebrew Punctuation Maqaf)
+                    | '\u{1400}' // ᐀ (Canadian Syllabics Hyphen)
+                    | '\u{1806}' // ᠆ (Mongolian Todo Soft Hyphen)
+                    | '\u{2010}' // ‐ (Hyphen)
+                    | '\u{2011}' // ‑ (Non-Breaking Hyphen)
+                    | '\u{2012}' // ‒ (Figure Dash)
+                    | '\u{2013}' // – (En Dash)
+                    | '\u{2014}' // — (Em Dash)
+                    | '\u{2015}' // ― (Horizontal Bar)
+                    | '\u{2E17}' // ⸗ (Double Oblique Hyphen)
+                    | '\u{2E1A}' // ⸚ (Hyphen with Diaeresis)
+                    | '\u{2E3A}' // ⸺ (Two-Em Dash)
+                    | '\u{2E3B}' // ⸻ (Three-Em Dash)
+                    | '\u{2E40}' // ⹀ (Double Hyphen)
+                    | '\u{301C}' // 〜 (Wave Dash)
+                    | '\u{3030}' // 〰 (Wavy Dash)
+                    | '\u{30A0}' // ゠ (Katakana-Hiragana Double Hyphen)
+                    | '\u{FE31}' // ︱ (Presentation Form For Vertical Em Dash)
+                    | '\u{FE32}' // ︲ (Presentation Form For Vertical En Dash)
+                    | '\u{FE58}' // ﹘ (Small Em Dash)
+                    | '\u{FE63}' // ﹣ (Small Hyphen-Minus)
+                    | '\u{FF0D}' // － (Fullwidth Hyphen-Minus)
+                    => prefix_len += c.len_utf8(),
+                _ => break,
+            }
         }
     }
 
@@ -1867,6 +2105,8 @@ fn dash_prefix(d: &[u8]) -> (&[u8], &[u8]) {
 
 #[cfg(test)]
 mod test {
+    use super::*;
+
     use std::io::{Cursor, Read, Write};
     use super::Kind;
     use super::Writer;
@@ -1908,7 +2148,7 @@ mod test {
             eprintln!("Test {}", i);
             let mut w =
                 Writer::new(Vec::new(), Kind::File).unwrap();
-            w.write(&[]).unwrap();  // Avoid zero-length optimization.
+            let _ = w.write(&[]).unwrap();  // Avoid zero-length optimization.
             w.write_all(bin).unwrap();
             let buf = w.finalize().unwrap();
             assert_eq!(String::from_utf8_lossy(&buf),
@@ -1920,9 +2160,9 @@ mod test {
     fn enarmor_bytewise() {
         for (bin, asc) in TEST_BIN.iter().zip(TEST_ASC.iter()) {
             let mut w = Writer::new(Vec::new(), Kind::File).unwrap();
-            w.write(&[]).unwrap();  // Avoid zero-length optimization.
+            let _ = w.write(&[]).unwrap();  // Avoid zero-length optimization.
             for b in bin.iter() {
-                w.write(&[*b]).unwrap();
+                w.write_all(&[*b]).unwrap();
             }
             let buf = w.finalize().unwrap();
             assert_eq!(String::from_utf8_lossy(&buf),
@@ -1940,7 +2180,7 @@ mod test {
         // However, if the user insists, we will encode a zero-byte
         // string.
         let mut w = Writer::new(Vec::new(), Kind::File).unwrap();
-        w.write(&[]).unwrap();
+        let _ = w.write(&[]).unwrap();
         let buf = w.finalize().unwrap();
         assert_eq!(
             &buf[..],
@@ -1954,17 +2194,40 @@ mod test {
 
     #[test]
     fn dearmor_robust() {
+        // The test vectors should all be decoded in very tolerant
+        // mode.  All errors are rejected in strict mode.
         for (i, reference) in LITERAL_BIN.iter().enumerate() {
-            for test in &[LITERAL_ASC[i],
-                          LITERAL_NO_HEADER_WITH_CHKSUM_ASC[i],
-                          LITERAL_NO_HEADER_ASC[i],
-                          LITERAL_NO_NEWLINES_ASC[i]] {
+            for (j, (test, strict)) in [
+                (LITERAL_ASC[i], true),
+                (LITERAL_NO_HEADER_WITH_CHKSUM_ASC[i], false),
+                (LITERAL_NO_HEADER_ASC[i], false),
+                (LITERAL_NO_NEWLINES_ASC[i], false),
+            ].into_iter().enumerate() {
+                eprintln!("Input {}, encoding {}, strict: {:?}",
+                          i, j, strict);
+
                 let mut r = Reader::from_reader(Cursor::new(test),
                                         ReaderMode::VeryTolerant);
                 let mut dearmored = Vec::<u8>::new();
                 r.read_to_end(&mut dearmored).unwrap();
 
+                eprintln!("Reference: {:?}", String::from_utf8_lossy(reference));
+                eprintln!("Got: {:?}", String::from_utf8_lossy(&dearmored));
+
                 assert_eq!(&dearmored, reference);
+
+                // Try again in strict mode.
+                let mut r = Reader::from_reader(Cursor::new(test),
+                                                ReaderMode::Strict(None));
+                let mut dearmored = Vec::<u8>::new();
+                let result = r.read_to_end(&mut dearmored);
+                if strict && result.is_err() {
+                    panic!("Strict mode should accept good input (test {} / {})",
+                           i, j);
+                } else if ! strict && result.is_ok() {
+                    panic!("Strict mode shouldn't accept errors (test {} / {})",
+                           i, j);
+                }
             }
         }
     }
@@ -1972,8 +2235,133 @@ mod test {
     #[test]
     fn dearmor_binary() {
         for bin in TEST_BIN.iter() {
+            for mode in [
+                ReaderMode::Strict(Some(Kind::Message)),
+                ReaderMode::Tolerant(Some(Kind::Message)),
+            ] {
+                eprintln!("Mode: {:?}", mode);
+
+                let mut r = Reader::from_reader(
+                    Cursor::new(bin), mode);
+                let mut buf = [0; 5];
+                let e = r.read(&mut buf);
+                assert!(e.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn dearmor_end_pgp_has_no_newline() {
+        // The END PGP line must be a complete line and the "END PGP
+        // ..."  string may only be followed by whitespace.  Per RFC
+        // 9580:
+        //
+        //   6.2.3. Armor Tail Line
+        //
+        //   The Armor Tail Line is composed in the same manner as the
+        //   Armor Header Line, except the string "BEGIN" is replaced
+        //   by the string "END".
+        //
+        //   https://www.rfc-editor.org/rfc/rfc9580.html#section-6.2.3
+        //
+        //   6.2.1. Armor Header Line
+        //
+        //   Note that all of these Armor Header Lines are to consist
+        //   of a complete line. Therefore, the header lines MUST
+        //   start at the beginning of a line and MUST NOT have text
+        //   other than whitespace following them on the same line.
+        //
+        //   https://www.rfc-editor.org/rfc/rfc9580.html#section-6.2.1
+
+        // If extra is None, we check the input as is.  If it is Some,
+        // we remove the newline and any whitespace and then append
+        // its value.
+        let check = |mode: ReaderMode, mut base: &[u8],
+                     extra: Option<&[u8]>, success: bool|
+        {
+            eprintln!("Mode: {:?}, extra: {:?}, expect success: {}",
+                      mode, extra.map(|e| String::from_utf8_lossy(e)),
+                      success);
+
+            let mut file_;
+            let file = if let Some(extra) = extra {
+                // Strip any trailing new lines.
+                while let Some(&b'\n') = base.get(base.len() - 1) {
+                    base = &base[..base.len() - 1];
+                }
+
+                // Make sure the last byte is a -.
+                assert_eq!(base.get(base.len() - 1), Some(&b'-'));
+
+                if base.is_empty() {
+                    base
+                } else {
+                    // Add the extra trailing data.
+                    file_ = base.to_vec();
+                    file_.extend_from_slice(extra);
+                    &file_
+                }
+            } else {
+                base
+            };
+
+            eprintln!("File: {:?}", String::from_utf8_lossy(&file));
+
             let mut r = Reader::from_reader(
-                Cursor::new(bin), ReaderMode::Tolerant(Some(Kind::Message)));
+                Cursor::new(&file), mode);
+            let mut buf = Vec::new();
+            let result = r.read_to_end(&mut buf);
+            if success {
+                result.expect("Can dearmor");
+            } else {
+                result.expect_err("Shouldn't be able to dearmor");
+            }
+        };
+
+        for &file in TEST_ASC {
+            for mode in [
+                ReaderMode::Strict(Some(Kind::File)),
+                ReaderMode::Tolerant(Some(Kind::File)),
+                ReaderMode::VeryTolerant,
+            ] {
+                for extra in &[
+                    // As is.
+                    None,
+                    // Just remove the final \n.
+                    Some(&b""[..]),
+                    // Remove the final \n and add some whitespace.
+                    Some(b"    "),
+                ] {
+                    check(mode, file, *extra, true);
+                }
+            }
+        }
+
+        // Append some junk after the -----.  strict mode should
+        // reject this.
+        for &file in TEST_ASC {
+            for mode in [
+                ReaderMode::Strict(Some(Kind::File)),
+                ReaderMode::Tolerant(Some(Kind::File)),
+                ReaderMode::VeryTolerant,
+            ] {
+                check(mode, file, Some(b"foo"),
+                      ! matches!(mode, ReaderMode::Strict(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn dearmor_wrong_kind() {
+        for mode in [
+            ReaderMode::Strict(Some(Kind::Message)),
+            ReaderMode::Tolerant(Some(Kind::Message)),
+        ] {
+            eprintln!("Mode: {:?}", mode);
+
+            let mut r = Reader::from_reader(
+                Cursor::new(&include_bytes!("../tests/data/armor/test-0.asc")[..]),
+                mode);
             let mut buf = [0; 5];
             let e = r.read(&mut buf);
             assert!(e.is_err());
@@ -1981,91 +2369,119 @@ mod test {
     }
 
     #[test]
-    fn dearmor_wrong_kind() {
-        let mut r = Reader::from_reader(
-            Cursor::new(&include_bytes!("../tests/data/armor/test-0.asc")[..]),
-            ReaderMode::Tolerant(Some(Kind::Message)));
-        let mut buf = [0; 5];
-        let e = r.read(&mut buf);
-        assert!(e.is_err());
-    }
-
-    #[test]
     fn dearmor_wrong_crc() {
-        let mut r = Reader::from_reader(
-            Cursor::new(
-                &include_bytes!("../tests/data/armor/test-0.bad-crc.asc")[..]),
-            ReaderMode::Tolerant(Some(Kind::File)));
-        let mut buf = [0; 5];
-        let e = r.read(&mut buf);
-        // Quoting RFC4880++:
-        //
-        // > An implementation MUST NOT reject an OpenPGP object when
-        // > the CRC24 footer is present, missing, malformed, or
-        // > disagrees with the computed CRC24 sum.
-        assert!(e.is_ok());
+        for mode in [
+            ReaderMode::Strict(Some(Kind::File)),
+            ReaderMode::Tolerant(Some(Kind::File)),
+        ] {
+            eprintln!("Mode: {:?}", mode);
+
+            let mut r = Reader::from_reader(
+                Cursor::new(
+                    &include_bytes!("../tests/data/armor/test-0.bad-crc.asc")[..]),
+                mode);
+            let mut buf = [0; 5];
+            let e = r.read(&mut buf);
+            // Quoting RFC4880++:
+            //
+            // > An implementation MUST NOT reject an OpenPGP object when
+            // > the CRC24 footer is present, missing, malformed, or
+            // > disagrees with the computed CRC24 sum.
+            assert!(e.is_ok());
+        }
     }
 
     #[test]
     fn dearmor_wrong_footer() {
-        let mut r = Reader::from_reader(
-            Cursor::new(
-                &include_bytes!("../tests/data/armor/test-2.bad-footer.asc")[..]
-            ),
-            ReaderMode::Tolerant(Some(Kind::File)));
-        let mut read = 0;
-        loop {
-            let mut buf = [0; 5];
-            match r.read(&mut buf) {
-                Ok(0) => panic!("Reached EOF, but expected an error!"),
-                Ok(r) => read += r,
-                Err(_) => break,
+        for mode in [
+            ReaderMode::Strict(Some(Kind::File)),
+            ReaderMode::Tolerant(Some(Kind::File)),
+        ] {
+            eprintln!("Mode: {:?}", mode);
+
+            let mut r = Reader::from_reader(
+                Cursor::new(
+                    &include_bytes!("../tests/data/armor/test-2.bad-footer.asc")[..]
+                ),
+                mode);
+            let mut read = 0;
+            loop {
+                let mut buf = [0; 5];
+                match r.read(&mut buf) {
+                    Ok(0) => panic!("Reached EOF, but expected an error!"),
+                    Ok(r) => read += r,
+                    Err(_) => break,
+                }
             }
+            assert!(read <= 2);
         }
-        assert!(read <= 2);
     }
 
     #[test]
     fn dearmor_no_crc() {
-        let mut r = Reader::from_reader(
-            Cursor::new(
-                &include_bytes!("../tests/data/armor/test-1.no-crc.asc")[..]),
-            ReaderMode::Tolerant(Some(Kind::File)));
-        let mut buf = [0; 5];
-        let e = r.read(&mut buf);
-        assert!(e.unwrap() == 1 && buf[0] == 0xde);
+        for mode in [
+            ReaderMode::Strict(Some(Kind::File)),
+            ReaderMode::Tolerant(Some(Kind::File)),
+            ReaderMode::VeryTolerant,
+        ] {
+            eprintln!("Mode: {:?}", mode);
+
+            let mut r = Reader::from_reader(
+                Cursor::new(
+                    &include_bytes!("../tests/data/armor/test-1.no-crc.asc")[..]),
+                mode);
+            let mut buf = [0; 5];
+            let e = r.read(&mut buf);
+            assert!(e.unwrap() == 1 && buf[0] == 0xde);
+        }
     }
 
     #[test]
     fn dearmor_with_header() {
-        let mut r = Reader::from_reader(
-            Cursor::new(
-                &include_bytes!("../tests/data/armor/test-3.with-headers.asc")[..]
-            ),
-            ReaderMode::Tolerant(Some(Kind::File)));
-        assert_eq!(r.headers().unwrap(),
-                   &[("Comment".into(), "Some Header".into()),
-                     ("Comment".into(), "Another one".into())]);
-        let mut buf = [0; 5];
-        let e = r.read(&mut buf);
-        assert!(e.is_ok());
-        assert_eq!(e.unwrap(), 3);
-        assert_eq!(&buf[..3], TEST_BIN[3]);
+        for mode in [
+            ReaderMode::Strict(Some(Kind::File)),
+            ReaderMode::Tolerant(Some(Kind::File)),
+            ReaderMode::VeryTolerant,
+        ] {
+            eprintln!("Mode: {:?}", mode);
+
+            let mut r = Reader::from_reader(
+                Cursor::new(
+                    &include_bytes!("../tests/data/armor/test-3.with-headers.asc")[..]
+                ),
+                mode);
+            assert_eq!(r.headers().unwrap(),
+                       &[("Comment".into(), "Some Header".into()),
+                         ("Comment".into(), "Another one".into())]);
+            let mut buf = [0; 5];
+            let e = r.read(&mut buf);
+            assert!(e.is_ok());
+            assert_eq!(e.unwrap(), 3);
+            assert_eq!(&buf[..3], TEST_BIN[3]);
+        }
     }
 
     #[test]
     fn dearmor_any() {
-        let mut r = Reader::from_reader(
-            Cursor::new(
-                &include_bytes!("../tests/data/armor/test-3.with-headers.asc")[..]
-            ),
-            ReaderMode::VeryTolerant);
-        let mut buf = [0; 5];
-        let e = r.read(&mut buf);
-        assert_eq!(r.kind(), Some(Kind::File));
-        assert!(e.is_ok());
-        assert_eq!(e.unwrap(), 3);
-        assert_eq!(&buf[..3], TEST_BIN[3]);
+        for mode in [
+            ReaderMode::Strict(Some(Kind::File)),
+            ReaderMode::Tolerant(Some(Kind::File)),
+            ReaderMode::VeryTolerant,
+        ] {
+            eprintln!("Mode: {:?}", mode);
+
+            let mut r = Reader::from_reader(
+                Cursor::new(
+                    &include_bytes!("../tests/data/armor/test-3.with-headers.asc")[..]
+                ),
+                mode);
+            let mut buf = [0; 5];
+            let e = r.read(&mut buf);
+            assert_eq!(r.kind(), Some(Kind::File));
+            assert!(e.is_ok());
+            assert_eq!(e.unwrap(), 3);
+            assert_eq!(&buf[..3], TEST_BIN[3]);
+        }
     }
 
     #[test]
@@ -2075,123 +2491,236 @@ mod test {
         // Slap some garbage in front and make sure it still reads ok.
         let mut b: Vec<u8> = "Some\ngarbage\nlines\n\t\r  ".into();
         b.extend_from_slice(armored);
-        let mut r = Reader::from_reader(Cursor::new(b), ReaderMode::VeryTolerant);
-        let mut buf = [0; 5];
-        let e = r.read(&mut buf);
-        assert_eq!(r.kind(), Some(Kind::File));
-        assert!(e.is_ok());
-        assert_eq!(e.unwrap(), 3);
-        assert_eq!(&buf[..3], TEST_BIN[3]);
+        eprintln!("Input:\n{}\n>>>EOF", String::from_utf8_lossy(&b));
+
+        for (mode, ok) in [
+            // Strict mode requires the starting ---- ... ----- not be
+            // preceded by anything.
+            (ReaderMode::Strict(Some(Kind::File)), false),
+            (ReaderMode::Tolerant(Some(Kind::File)), true),
+            (ReaderMode::VeryTolerant, true),
+        ] {
+            eprintln!("Mode: {:?}", mode);
+
+            let mut r = Reader::from_reader(Cursor::new(&b), mode);
+            let mut buf = [0; 5];
+            let e = r.read(&mut buf);
+            if ok {
+                let read = e.expect("Can parse");
+                assert_eq!(read, 3);
+                assert_eq!(&buf[..3], TEST_BIN[3]);
+                assert_eq!(r.kind(), Some(Kind::File));
+            } else {
+                e.expect_err("Should reject junk");
+            }
+        }
 
         // Again, but this time add a non-whitespace character in the
         // line of the header.
-        let mut b: Vec<u8> = "Some\ngarbage\nlines\n\t.\r  ".into();
+        let mut b: Vec<u8> = "More\ngarbage\nlines\n\t.\r  ".into();
         b.extend_from_slice(armored);
-        let mut r = Reader::from_reader(Cursor::new(b), ReaderMode::VeryTolerant);
-        let mut buf = [0; 5];
-        let e = r.read(&mut buf);
-        assert!(e.is_err());
+        eprintln!("Input:\n{}\n>>>EOF", String::from_utf8_lossy(&b));
+
+        for (mode, ok) in [
+            // Strict mode and tolerant mode require the starting ----
+            // ... ----- not be preceded by any non-whitespace
+            // characters.
+            (ReaderMode::Strict(Some(Kind::File)), false),
+            (ReaderMode::Tolerant(Some(Kind::File)), false),
+            (ReaderMode::VeryTolerant, false),
+        ] {
+            eprintln!("Mode: {:?}", mode);
+
+            let mut r = Reader::from_reader(Cursor::new(&b), mode);
+            let mut buf = [0; 5];
+            let e = r.read(&mut buf);
+            if ok {
+                let read = e.expect("Can parse");
+                assert_eq!(read, 3);
+                assert_eq!(&buf[..3], TEST_BIN[3]);
+                assert_eq!(r.kind(), Some(Kind::File));
+            } else {
+                e.expect_err("Should reject junk");
+            }
+        }
     }
 
     #[test]
     fn dearmor() {
-        for (bin, asc) in TEST_BIN.iter().zip(TEST_ASC.iter()) {
-            let mut r = Reader::from_reader(
-                Cursor::new(asc),
-                ReaderMode::Tolerant(Some(Kind::File)));
-            let mut dearmored = Vec::<u8>::new();
-            r.read_to_end(&mut dearmored).unwrap();
+        for mode in [
+            ReaderMode::Strict(Some(Kind::File)),
+            ReaderMode::Tolerant(Some(Kind::File)),
+            ReaderMode::VeryTolerant,
+        ] {
+            eprintln!("Mode: {:?}", mode);
 
-            assert_eq!(&dearmored, bin);
+            for (bin, asc) in TEST_BIN.iter().zip(TEST_ASC.iter()) {
+                let mut r = Reader::from_reader(
+                    Cursor::new(asc),
+                    mode);
+                let mut dearmored = Vec::<u8>::new();
+                r.read_to_end(&mut dearmored).unwrap();
+
+                assert_eq!(&dearmored, bin);
+            }
         }
     }
 
     #[test]
     fn dearmor_bytewise() {
-        for (bin, asc) in TEST_BIN.iter().zip(TEST_ASC.iter()) {
-            let r = Reader::from_reader(
-                Cursor::new(asc),
-                ReaderMode::Tolerant(Some(Kind::File)));
-            let mut dearmored = Vec::<u8>::new();
-            for c in r.bytes() {
-                dearmored.push(c.unwrap());
-            }
+        for mode in [
+            ReaderMode::Strict(Some(Kind::File)),
+            ReaderMode::Tolerant(Some(Kind::File)),
+            ReaderMode::VeryTolerant,
+        ] {
+            eprintln!("Mode: {:?}", mode);
 
-            assert_eq!(&dearmored, bin);
+            for (bin, asc) in TEST_BIN.iter().zip(TEST_ASC.iter()) {
+                let r = Reader::from_reader(
+                    Cursor::new(asc),
+                    mode);
+                let mut dearmored = Vec::<u8>::new();
+                #[allow(clippy::unbuffered_bytes, reason = "data is in-memory")]
+                for c in r.bytes() {
+                    dearmored.push(c.unwrap());
+                }
+
+                assert_eq!(&dearmored, bin);
+            }
         }
     }
 
     #[test]
     fn dearmor_yuge() {
-        let yuge_key = crate::tests::key("yuge-key-so-yuge-the-yugest.asc");
-        let mut r = Reader::from_reader(Cursor::new(yuge_key),
-                                ReaderMode::VeryTolerant);
-        let mut dearmored = Vec::<u8>::new();
-        r.read_to_end(&mut dearmored).unwrap();
+        for mode in [
+            ReaderMode::Strict(Some(Kind::SecretKey)),
+            ReaderMode::Tolerant(Some(Kind::SecretKey)),
+            ReaderMode::VeryTolerant,
+        ] {
+            eprintln!("Mode: {:?}", mode);
 
-        let r = Reader::from_reader(Cursor::new(yuge_key),
-                            ReaderMode::VeryTolerant);
-        let mut dearmored = Vec::<u8>::new();
-        for c in r.bytes() {
-            dearmored.push(c.unwrap());
+            let yuge_key = crate::tests::key("yuge-key-so-yuge-the-yugest.asc");
+            let mut r = Reader::from_reader(Cursor::new(yuge_key), mode);
+            let mut dearmored = Vec::<u8>::new();
+            r.read_to_end(&mut dearmored)
+                .expect("Can read");
+
+            let r = Reader::from_reader(Cursor::new(yuge_key), mode);
+            let mut dearmored = Vec::<u8>::new();
+            #[allow(clippy::unbuffered_bytes, reason = "data is in-memory")]
+            for c in r.bytes() {
+                dearmored.push(c.unwrap());
+            }
         }
     }
 
     #[test]
     fn dearmor_quoted() {
-        let mut r = Reader::from_reader(
-            Cursor::new(
-                &include_bytes!("../tests/data/armor/test-3.with-headers-quoted.asc")[..]
-            ),
-            ReaderMode::VeryTolerant);
-        let mut buf = [0; 5];
-        let e = r.read(&mut buf);
-        assert_eq!(r.kind(), Some(Kind::File));
-        assert!(e.is_ok());
-        assert_eq!(e.unwrap(), 3);
-        assert_eq!(&buf[..3], TEST_BIN[3]);
+        // Strict mode doesn't handle email line quote characters.
+        // The other modes do handle them.
+        for (mode, ok) in [
+            (ReaderMode::Strict(Some(Kind::File)), false),
+            (ReaderMode::Tolerant(Some(Kind::File)), true),
+            (ReaderMode::VeryTolerant, true),
+        ] {
+            eprintln!("Mode: {:?}", mode);
+
+            let mut r = Reader::from_reader(
+                Cursor::new(
+                    &include_bytes!("../tests/data/armor/test-3.with-headers-quoted.asc")[..]
+                ),
+                mode);
+            let mut buf = [0; 5];
+            let e = r.read(&mut buf);
+            if ok {
+                assert!(e.is_ok());
+                assert_eq!(r.kind(), Some(Kind::File));
+                assert_eq!(e.unwrap(), 3);
+                assert_eq!(&buf[..3], TEST_BIN[3]);
+            } else {
+                e.expect_err("Should reject junk");
+            }
+        }
     }
 
     #[test]
     fn dearmor_quoted_stripped() {
-        let mut r = Reader::from_reader(
-            Cursor::new(
-                &include_bytes!("../tests/data/armor/test-3.with-headers-quoted-stripped.asc")[..]
-            ),
-            ReaderMode::VeryTolerant);
-        let mut buf = [0; 5];
-        let e = r.read(&mut buf);
-        assert_eq!(r.kind(), Some(Kind::File));
-        assert!(e.is_ok());
-        assert_eq!(e.unwrap(), 3);
-        assert_eq!(&buf[..3], TEST_BIN[3]);
+        // Strict mode doesn't handle email line quote characters.
+        // The other modes do handle them.
+        for (mode, ok) in [
+            (ReaderMode::Strict(Some(Kind::File)), false),
+            (ReaderMode::Tolerant(Some(Kind::File)), true),
+            (ReaderMode::VeryTolerant, true),
+        ] {
+            eprintln!("Mode: {:?}", mode);
+
+            let mut r = Reader::from_reader(
+                Cursor::new(
+                    &include_bytes!("../tests/data/armor/test-3.with-headers-quoted-stripped.asc")[..]
+                ),
+                mode);
+            let mut buf = [0; 5];
+            let e = r.read(&mut buf);
+            if ok {
+                assert!(e.is_ok());
+                assert_eq!(r.kind(), Some(Kind::File));
+                assert_eq!(e.unwrap(), 3);
+                assert_eq!(&buf[..3], TEST_BIN[3]);
+            } else {
+                e.expect_err("Should reject junk");
+            }
+        }
     }
 
     #[test]
     fn dearmor_quoted_a_lot() {
-        let mut r = Reader::from_reader(
-            Cursor::new(
-                &include_bytes!("../tests/data/armor/test-3.with-headers-quoted-a-lot.asc")[..]
-            ),
-            ReaderMode::VeryTolerant);
-        let mut buf = [0; 5];
-        let e = r.read(&mut buf);
-        assert_eq!(r.kind(), Some(Kind::File));
-        assert!(e.is_ok());
-        assert_eq!(e.unwrap(), 3);
-        assert_eq!(&buf[..3], TEST_BIN[3]);
+        // Strict mode doesn't handle email line quote characters.
+        // The other modes do handle them.
+        for (mode, ok) in [
+            (ReaderMode::Strict(Some(Kind::File)), false),
+            (ReaderMode::Tolerant(Some(Kind::File)), true),
+            (ReaderMode::VeryTolerant, true),
+        ] {
+            eprintln!("Mode: {:?}", mode);
+
+            let mut r = Reader::from_reader(
+                Cursor::new(
+                    &include_bytes!("../tests/data/armor/test-3.with-headers-quoted-a-lot.asc")[..]
+                ),
+                mode);
+            let mut buf = [0; 5];
+            let e = r.read(&mut buf);
+            if ok {
+                assert!(e.is_ok());
+                assert_eq!(r.kind(), Some(Kind::File));
+                assert_eq!(e.unwrap(), 3);
+                assert_eq!(&buf[..3], TEST_BIN[3]);
+            } else {
+                e.expect_err("Should reject junk");
+            }
+        }
     }
 
     #[test]
     fn dearmor_quoted_badly() {
-        let mut r = Reader::from_reader(
-            Cursor::new(
-                &include_bytes!("../tests/data/armor/test-3.with-headers-quoted-badly.asc")[..]
-            ),
-            ReaderMode::VeryTolerant);
-        let mut buf = [0; 5];
-        let e = r.read(&mut buf);
-        assert!(e.is_err());
+        // Inconsistent quoting.
+        for mode in [
+            ReaderMode::Strict(Some(Kind::File)),
+            ReaderMode::Tolerant(Some(Kind::File)),
+            ReaderMode::VeryTolerant,
+        ] {
+            eprintln!("Mode: {:?}", mode);
+
+            let mut r = Reader::from_reader(
+                Cursor::new(
+                    &include_bytes!("../tests/data/armor/test-3.with-headers-quoted-badly.asc")[..]
+                ),
+                mode);
+
+            let mut buf = [0; 5];
+            let e = r.read(&mut buf);
+            assert!(e.is_err());
+        }
     }
 
     quickcheck! {
@@ -2207,18 +2736,26 @@ mod test {
             w.write_all(&payload).unwrap();
             let encoded = w.finalize().unwrap();
 
-            let mut recovered = Vec::new();
+            let mut recovered_strict = Vec::new();
+            Reader::from_reader(Cursor::new(&encoded),
+                        ReaderMode::Strict(Some(kind)))
+                .read_to_end(&mut recovered_strict)
+                .unwrap();
+
+            let mut recovered_tolerant = Vec::new();
             Reader::from_reader(Cursor::new(&encoded),
                         ReaderMode::Tolerant(Some(kind)))
-                .read_to_end(&mut recovered)
+                .read_to_end(&mut recovered_tolerant)
                 .unwrap();
 
-            let mut recovered_any = Vec::new();
+            let mut recovered_very_tolerant = Vec::new();
             Reader::from_reader(Cursor::new(&encoded), ReaderMode::VeryTolerant)
-                .read_to_end(&mut recovered_any)
+                .read_to_end(&mut recovered_very_tolerant)
                 .unwrap();
 
-            payload == recovered && payload == recovered_any
+            payload == recovered_strict
+                && payload == recovered_tolerant
+                && payload == recovered_very_tolerant
         }
     }
 
@@ -2230,8 +2767,8 @@ mod test {
         let mut r = Reader::from_bytes(crate::tests::file("armor/test-1.asc"),
                                        None);
         let mut buf = Vec::new();
-        r.read(&mut buf).unwrap();
-        r.read(&mut buf).unwrap();
+        assert_eq!(r.read(&mut buf).unwrap(), 0);
+        assert_eq!(r.read(&mut buf).unwrap(), 0);
     }
 
     /// Crash in armor parser due to indexing not aligned with UTF-8
@@ -2312,22 +2849,54 @@ mod test {
     /// A certificate was mangled turning -- into n-dash, --- into
     /// m-dash.  Fun with Unicode.
     #[test]
-    fn issue_610() {
-        let mut buf = Vec::new();
-        // First, we now accept any dash character, not only '-'.
-        let mut reader = Reader::from_bytes(
-            crate::tests::file("armor/test-3.unicode-dashes.asc"), None);
-        reader.read_to_end(&mut buf).unwrap();
+    fn wrong_dashes() {
+        for (mode, ok) in [
+            (ReaderMode::Strict(Some(Kind::File)), false),
+            (ReaderMode::Tolerant(Some(Kind::File)), true),
+            (ReaderMode::VeryTolerant, true),
+        ] {
+            eprintln!("Mode: {:?}", mode);
 
-        // Second, the transformation changed the number of dashes.
-        let mut reader = Reader::from_bytes(
-            crate::tests::file("armor/test-3.unbalanced-dashes.asc"), None);
-        reader.read_to_end(&mut buf).unwrap();
+            let mut buf = Vec::new();
+            // First, we now accept any dash character, not only '-'.
+            let mut r = Reader::from_bytes(
+                crate::tests::file("armor/test-3.unicode-dashes.asc"), mode);
+            let e = r.read_to_end(&mut buf);
+            if ok {
+                assert!(e.is_ok());
+                assert_eq!(r.kind(), Some(Kind::File));
+                assert_eq!(e.unwrap(), 3);
+                assert_eq!(&buf[..3], TEST_BIN[3]);
+            } else {
+                e.expect_err("Should reject junk");
+            }
 
-        // Third, as it is not about the dashes, we even accept none.
-        let mut reader = Reader::from_bytes(
-            crate::tests::file("armor/test-3.no-dashes.asc"), None);
-        reader.read_to_end(&mut buf).unwrap();
+            // Second, the transformation changed the number of dashes.
+            let mut r = Reader::from_bytes(
+                crate::tests::file("armor/test-3.unbalanced-dashes.asc"), mode);
+            let e = r.read_to_end(&mut buf);
+            if ok {
+                assert!(e.is_ok());
+                assert_eq!(r.kind(), Some(Kind::File));
+                assert_eq!(e.unwrap(), 3);
+                assert_eq!(&buf[..3], TEST_BIN[3]);
+            } else {
+                e.expect_err("Should reject junk");
+            }
+
+            // Third, as it is not about the dashes, we even accept none.
+            let mut r = Reader::from_bytes(
+                crate::tests::file("armor/test-3.no-dashes.asc"), mode);
+            let e = r.read_to_end(&mut buf);
+            if ok {
+                assert!(e.is_ok());
+                assert_eq!(r.kind(), Some(Kind::File));
+                assert_eq!(e.unwrap(), 3);
+                assert_eq!(&buf[..3], TEST_BIN[3]);
+            } else {
+                e.expect_err("Should reject junk");
+            }
+        }
     }
 
     /// Tests the transformation of a cleartext signed message into a
@@ -2356,10 +2925,12 @@ mod test {
             reader.read_to_end(&mut buf)?;
 
             let message = crate::Message::from_bytes(&buf)?;
-            assert_eq!(message.children().count(), 3);
+            assert_eq!(message.packets().children().count(), 3);
 
             // First, an one-pass-signature packet.
-            if let Some(Packet::OnePassSig(ops)) = message.path_ref(&[0]) {
+            if let Some(Packet::OnePassSig(ops)) =
+                message.packets().path_ref(&[0])
+            {
                 assert_eq!(ops.hash_algo(), hash);
             } else {
                 panic!("expected an OPS packet");
@@ -2369,7 +2940,9 @@ mod test {
             assert_eq!(message.body().unwrap().body(), reference.as_ref());
 
             // And, the signature.
-            if let Some(Packet::Signature(sig)) = message.path_ref(&[2]) {
+            if let Some(Packet::Signature(sig)) =
+                message.packets().path_ref(&[2])
+            {
                 assert_eq!(sig.hash_algo(), hash);
             } else {
                 panic!("expected an signature packet");
@@ -2406,19 +2979,167 @@ mod test {
               assert_eq!(reference.pop(), Some(b'\n'));
               reference
           }, HashAlgorithm::SHA256)?;
-        f(crate::tests::message("a-cypherpunks-manifesto.txt.cleartext.sig"),
-          {
-              // The test vector, created by GnuPG, does not preserve
-              // the final newline.
-              //
-              // The transformation process trims trailing whitespace,
-              // and the manifesto has a trailing whitespace right at
-              // the end.
-              let mut manifesto = crate::tests::manifesto().to_vec();
-              assert_eq!(manifesto.pop(), Some(b'\n'));
-              assert_eq!(manifesto.pop(), Some(b' '));
-              manifesto
-          }, HashAlgorithm::SHA256)?;
+        f(crate::tests::file("crypto-refresh/cleartext-signed-message.txt"),
+          crate::tests::file("crypto-refresh/cleartext-signed-message.txt.plain"),
+          HashAlgorithm::SHA512)?;
         Ok(())
+    }
+
+    #[test]
+    fn reject_long_headers() -> Result<()> {
+        // Make sure that we reject headers that are too long.  In
+        // this test we have a single header line that exceeds the
+        // threshold.
+
+        let mut good = 0;
+        let mut too_long = 0;
+
+        eprintln!("Max header length: {} bytes", HEADERS_THRESHOLD);
+
+        for i in 0..7 {
+            let key = "Key";
+            let divider = ": ";
+            let value: String = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9']
+                .into_iter()
+                .cycle()
+                .take(HEADERS_THRESHOLD - key.len() - divider.len() + i - 3)
+                .collect();
+            let newline = "\n";
+
+            eprintln!("Header: {} + {} + {} + {} = {} bytes",
+                      key.len(), divider.len(), value.len(), newline.len(),
+                      key.len() + divider.len() + value.len() + newline.len());
+
+            let mut writer = Writer::with_headers(Vec::new(), Kind::File,
+                                                  vec![(key, value.clone())])?;
+            writer.write_all(b"Hello world!")?;
+            let encoded = writer.finalize()?;
+
+            eprintln!("Encoded {} bytes", encoded.len());
+
+            let mut reader = Reader::from_bytes(
+                &encoded, ReaderMode::Strict(None));
+            let mut decoded = Vec::new();
+            let result = reader.read_to_end(&mut decoded);
+            match result {
+                Ok(_) => {
+                    eprintln!("Accepted");
+                    good += 1;
+                    assert!(key.len() + divider.len() + value.len()
+                            + newline.len()
+                            <= HEADERS_THRESHOLD);
+                }
+                Err(err) => {
+                    eprintln!("Rejected: {}", err);
+                    too_long += 1;
+                    assert!(key.len() + divider.len() + value.len()
+                            + newline.len()
+                            > HEADERS_THRESHOLD);
+                }
+            }
+        }
+
+        // Make sure we cover both cases.
+        eprintln!("{} good, {} too long", good, too_long);
+        assert!(good > 0);
+        assert!(too_long > 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn reject_too_large_header() -> Result<()> {
+        // Make sure that we reject headers that are too long.  In
+        // this test we have many short lines, but combined they
+        // exceed the threshold.
+
+        let key = "Key";
+        let divider = ": ";
+        let value = "0123456789";
+        let header_len = key.len() + divider.len() + value.len()
+            + LINE_ENDING.len() /* New line. */;
+
+        let mut headers = Vec::new();
+        let mut bytes = 0;
+        while bytes <= HEADERS_THRESHOLD {
+            headers.push((key.to_string(), value.to_string()));
+            bytes += header_len;
+        }
+
+        eprintln!("Headers: {} lines and {} bytes ({} more than limit)",
+                  headers.len(), bytes, bytes - HEADERS_THRESHOLD);
+
+        // First try headers that are just under the threshold:
+        let mut writer = Writer::with_headers(
+            Vec::new(), Kind::File, headers[1..].to_vec())?;
+        writer.write_all(b"Hello world!")?;
+        let encoded = writer.finalize()?;
+
+        eprintln!("Encoded {} bytes", encoded.len());
+
+        let mut reader = Reader::from_bytes(
+            &encoded, ReaderMode::Strict(None));
+        let mut decoded = Vec::new();
+        reader.read_to_end(&mut decoded)
+            .expect("Should accept large, but not too large headers");
+
+        // Then try headers that are just a bit too long.
+        let mut writer = Writer::with_headers(
+            Vec::new(), Kind::File, headers)?;
+        writer.write_all(b"Hello world!")?;
+        let encoded = writer.finalize()?;
+
+        eprintln!("Encoded {} bytes", encoded.len());
+
+        let mut reader = Reader::from_bytes(
+            &encoded, ReaderMode::Strict(None));
+        let mut decoded = Vec::new();
+        reader.read_to_end(&mut decoded)
+            .expect_err("Should reject too large headers");
+
+        Ok(())
+    }
+
+    #[test]
+    fn armor_prefix() {
+        // Test that parsing the prefix of an ASCII armor fails and
+        // doesn't panic.
+
+        let headers = [
+            ("Key", "value"),
+            ("a", "loooooooooooooooooooooooooooooooooooooooooooooooooooooooooooonger value"),
+        ];
+
+        let value: Vec<u8> = [b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9']
+            .into_iter()
+            .cycle()
+            .take(128)
+            .collect();
+
+        let header_len = Kind::File.begin().len();
+        let footer_len = Kind::File.end().len();
+
+        // Try varying number of headers.
+        for i in 0..headers.len() + 1 {
+            let mut writer = Writer::with_headers(
+                Vec::new(), Kind::File, headers[..i].to_vec())
+                .expect("can create an armor writer");
+            writer.write_all(&value)
+                .expect("can write to armor writer");
+            let encoded = writer.finalize()
+                .expect("can write to armor writer");
+
+            for j in header_len - 1..encoded.len() - footer_len + 1 {
+                let bytes = &encoded[..j];
+
+                eprintln!("Trying: {:?}", String::from_utf8_lossy(bytes));
+
+                let mut reader = Reader::from_bytes(
+                    bytes, ReaderMode::Tolerant(None));
+                let mut decoded = Vec::new();
+                reader.read_to_end(&mut decoded)
+                    .expect_err("Should reject armor without a footer");
+            }
+        }
     }
 }

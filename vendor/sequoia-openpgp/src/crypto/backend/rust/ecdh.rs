@@ -10,14 +10,12 @@ use p256::elliptic_curve::{
 use crate::{Error, Result};
 use crate::crypto::SessionKey;
 use crate::crypto::mem::Protected;
-use crate::crypto::ecdh::{encrypt_wrap, decrypt_unwrap2};
+use crate::crypto::ecdh::{encrypt_wrap, decrypt_unwrap};
 use crate::crypto::mpi::{self, Ciphertext, SecretKeyMaterial, MPI};
 use crate::packet::{key, Key};
 use crate::types::Curve;
 
 use super::GenericArrayExt;
-
-const CURVE25519_SIZE: usize = 32;
 
 /// Wraps a session key using Elliptic Curve Diffie-Hellman.
 #[allow(non_snake_case)]
@@ -105,7 +103,7 @@ pub fn encrypt<R>(recipient: &Key<key::PublicParts, R>,
             return Err(Error::UnsupportedEllipticCurve(curve.clone()).into()),
     };
 
-    encrypt_wrap(recipient, session_key, VB, &shared)
+    encrypt_wrap(recipient.role_as_subordinate(), session_key, VB, &shared)
 }
 
 /// Unwraps a session key using Elliptic Curve Diffie-Hellman.
@@ -181,6 +179,6 @@ pub fn decrypt<R>(recipient: &Key<key::PublicParts, R>,
         },
     };
 
-    decrypt_unwrap2(recipient.role_as_unspecified(), &S, ciphertext,
-                    plaintext_len)
+    decrypt_unwrap(recipient.role_as_unspecified(), &S, ciphertext,
+                   plaintext_len)
 }

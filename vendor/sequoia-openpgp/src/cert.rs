@@ -60,8 +60,8 @@
 //! ## `Cert`
 //!
 //! The [`Cert`] data structure closely mirrors the transferable
-//! public key (`TPK`) data structure described in [Section 11.1] of
-//! RFC 4880: it contains the certificate's `Component`s and their
+//! public key (`TPK`) data structure described in [Section 10.1 of
+//! RFC 9580]: it contains the certificate's `Component`s and their
 //! associated signatures.
 //!
 //! ## `Component`s
@@ -108,7 +108,7 @@
 //! `ComponentBundle`, and that would create a self-referential data
 //! structure, which is currently not supported in Rust.
 //!
-//! [Section 11.1]: https://tools.ietf.org/html/rfc4880#section-11.1
+//! [Section 10.1 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-10.1
 //! [`ComponentBundle`]: bundle::ComponentBundle
 //! [`ComponentAmalgamation`]: amalgamation::ComponentAmalgamation
 //! [`Parser` implementation]: struct.Cert.html#impl-Parse%3C%27a%2C%20Cert%3E
@@ -127,14 +127,12 @@
 //! [`Signature::verify_userid_revocation`]: crate::packet::Signature::verify_userid_revocation()
 //! [`Signature::verify_user_attribute_revocation`]: crate::packet::Signature::verify_user_attribute_revocation()
 
-use std::io;
 use std::collections::btree_map::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::collections::hash_map::DefaultHasher;
 use std::cmp::Ordering;
 use std::convert::TryFrom;
 use std::hash::Hasher;
-use std::path::Path;
 use std::mem;
 use std::fmt;
 use std::time;
@@ -144,7 +142,6 @@ use buffered_reader::BufferedReader;
 use crate::{
     crypto::{
         Signer,
-        hash::Digest,
     },
     Error,
     Result,
@@ -234,8 +231,7 @@ fn canonical_signature_order(a: Option<time::SystemTime>, b: Option<time::System
     a.cmp(&b).reverse()
 }
 
-/// Compares two signatures by creation time using the MPIs as tie
-/// breaker.
+/// Compares two signatures by creation time using the MPIs as tie-breaker.
 ///
 /// Useful to sort signatures so that the most recent ones are at the
 /// front.
@@ -271,27 +267,31 @@ impl fmt::Display for Cert {
 /// instance, by its fingerprint, then the primary User ID's
 /// self signature is checked.  If the subpacket is also not there,
 /// then the direct key signature is checked.  This policy and its
-/// justification are described in [Section 5.2.3.3] of RFC 4880.
+/// justification are described in [Section 5.2.3.10 of RFC 9580].
 ///
 /// Note: User IDs may be stripped.  For instance, the [WKD] standard
 /// requires User IDs that are unrelated to the WKD's domain be
 /// stripped from the certificate prior to publication.  As such, any
 /// User ID may be considered the primary User ID.  Consequently, if
 /// any User ID includes a particular subpacket, then all User IDs
-/// should include it.  Furthermore, RFC 4880bis allows certificates
-/// [without any User ID packets].  To handle this case, certificates
-/// should also create a direct key signature with this information.
+/// should include it.  Furthermore, [Section 10.1.1 of RFC 9580]
+/// allows certificates without any User ID packets.  To handle this
+/// case, certificates should also create a direct key signature with
+/// this information.
 ///
-/// [Section 5.2.3.3]: https://tools.ietf.org/html/rfc4880#section-5.2.3.3
+/// [Section 5.2.3.10 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.10
+/// [Section 10.1.1 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-10.1.1
 /// [WKD]: https://tools.ietf.org/html/draft-koch-openpgp-webkey-service-09#section-5
-/// [without any User ID packets]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-09#section-11.1
 ///
 /// # Algorithm Preferences
 ///
 /// Algorithms are ordered with the most preferred algorithm first.
-/// According to RFC 4880, if an algorithm is not listed, then the
+/// If an algorithm is not listed, then the
 /// implementation should assume that it is not supported by the
-/// certificate holder's software.
+/// certificate holder's software (see e.g. [Section 5.2.3.15 of RFC
+/// 9580]).
+///
+/// [Section 5.2.3.15 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.15
 ///
 /// # Examples
 ///
@@ -305,7 +305,7 @@ impl fmt::Display for Cert {
 /// let p = &StandardPolicy::new();
 ///
 /// # let (cert, _) =
-/// #     CertBuilder::general_purpose(None, Some("alice@example.org"))
+/// #     CertBuilder::general_purpose(Some("alice@example.org"))
 /// #     .generate()?;
 /// match cert.with_policy(p, None)?.primary_userid()?.preferred_symmetric_algorithms() {
 ///     Some(algos) => {
@@ -334,31 +334,32 @@ pub trait Preferences<'a>: seal::Sealed {
     /// Returns the supported symmetric algorithms ordered by
     /// preference.
     ///
-    /// The algorithms are ordered according by the certificate
+    /// The algorithms are ordered according to the certificate
     /// holder's preference.
     fn preferred_symmetric_algorithms(&self)
         -> Option<&'a [SymmetricAlgorithm]>;
 
     /// Returns the supported hash algorithms ordered by preference.
     ///
-    /// The algorithms are ordered according by the certificate
+    /// The algorithms are ordered according to the certificate
     /// holder's preference.
     fn preferred_hash_algorithms(&self) -> Option<&'a [HashAlgorithm]>;
 
     /// Returns the supported compression algorithms ordered by
     /// preference.
     ///
-    /// The algorithms are ordered according by the certificate
+    /// The algorithms are ordered according to the certificate
     /// holder's preference.
     fn preferred_compression_algorithms(&self)
         -> Option<&'a [CompressionAlgorithm]>;
 
-    /// Returns the supported AEAD algorithms ordered by preference.
+    /// Returns the supported AEAD ciphersuites ordered by preference.
     ///
-    /// The algorithms are ordered according by the certificate holder's
+    /// The algorithms are ordered according to the certificate holder's
     /// preference.
-    #[deprecated]
-    fn preferred_aead_algorithms(&self) -> Option<&'a [AEADAlgorithm]>;
+    fn preferred_aead_ciphersuites(
+        &self)
+        -> Option<&'a [(SymmetricAlgorithm, AEADAlgorithm)]>;
 
     /// Returns the certificate holder's keyserver preferences.
     fn key_server_preferences(&self) -> Option<KeyServerPreferences>;
@@ -378,12 +379,12 @@ pub trait Preferences<'a>: seal::Sealed {
 /// A collection of components and their associated signatures.
 ///
 /// The `Cert` data structure mirrors the [TPK and TSK data
-/// structures] defined in RFC 4880.  Specifically, it contains
+/// structures] defined in RFC 9580.  Specifically, it contains
 /// components ([`Key`]s, [`UserID`]s, and [`UserAttribute`]s), their
 /// associated self signatures, self revocations, third-party
 /// signatures, and third-party revocations, as well as useful methods.
 ///
-/// [TPK and TSK data structures]: https://tools.ietf.org/html/rfc4880#section-11
+/// [TPK and TSK data structures]: https://www.rfc-editor.org/rfc/rfc9580.html#section-10
 /// [`Key`]: crate::packet::Key
 /// [`UserID`]: crate::packet::UserID
 /// [`UserAttribute`]: crate::packet::user_attribute::UserAttribute
@@ -419,7 +420,7 @@ pub trait Preferences<'a>: seal::Sealed {
 /// valid signatures that only differ in their unhashed data.
 ///
 /// [their `Eq` implementation]: crate::packet::Signature#a-note-on-equality
-/// [the unhashed data]: https://tools.ietf.org/html/rfc4880#section-5.2.3
+/// [the unhashed data]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3
 ///
 /// Self signatures and self revocations are checked for validity by
 /// making sure that the signature is *mathematically* correct.  At
@@ -494,7 +495,7 @@ pub trait Preferences<'a>: seal::Sealed {
 ///
 /// # fn main() -> Result<()> {
 /// fn identity_filter(cert: &Cert) -> Result<Cert> {
-///     // Iterate over all of the Cert components, pushing packets we
+///     // Iterate over all the Cert components, pushing packets we
 ///     // want to keep into the accumulator.
 ///     let mut acc = Vec::new();
 ///
@@ -510,7 +511,7 @@ pub trait Preferences<'a>: seal::Sealed {
 ///     for c in cert.userids() {
 ///         acc.push(c.userid().clone().into());
 ///         for s in c.self_signatures()   { acc.push(s.clone().into()) }
-///         for s in c.attestations()      { acc.push(s.clone().into()) }
+///         for s in c.approvals()         { acc.push(s.clone().into()) }
 ///         for s in c.certifications()    { acc.push(s.clone().into()) }
 ///         for s in c.self_revocations()  { acc.push(s.clone().into()) }
 ///         for s in c.other_revocations() { acc.push(s.clone().into()) }
@@ -520,7 +521,7 @@ pub trait Preferences<'a>: seal::Sealed {
 ///     for c in cert.user_attributes() {
 ///         acc.push(c.user_attribute().clone().into());
 ///         for s in c.self_signatures()   { acc.push(s.clone().into()) }
-///         for s in c.attestations()      { acc.push(s.clone().into()) }
+///         for s in c.approvals()         { acc.push(s.clone().into()) }
 ///         for s in c.certifications()    { acc.push(s.clone().into()) }
 ///         for s in c.self_revocations()  { acc.push(s.clone().into()) }
 ///         for s in c.other_revocations() { acc.push(s.clone().into()) }
@@ -552,7 +553,7 @@ pub trait Preferences<'a>: seal::Sealed {
 /// }
 ///
 /// let (cert, _) =
-///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+///     CertBuilder::general_purpose(Some("alice@example.org"))
 ///     .generate()?;
 /// assert_eq!(cert, identity_filter(&cert)?);
 /// #     Ok(())
@@ -562,7 +563,7 @@ pub trait Preferences<'a>: seal::Sealed {
 /// # A note on equality
 ///
 /// We define equality on `Cert` as the equality of the serialized
-/// form as defined by RFC 4880.  That is, two certs are considered
+/// form as defined by RFC 9580.  That is, two certs are considered
 /// equal if and only if their serialized forms are equal, modulo the
 /// OpenPGP packet framing (see [`Packet`#a-note-on-equality]).
 ///
@@ -578,7 +579,7 @@ pub trait Preferences<'a>: seal::Sealed {
 ///
 /// // Generate a cert with secrets.
 /// let (cert_with_secrets, _) =
-///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+///     CertBuilder::general_purpose(Some("alice@example.org"))
 ///     .generate()?;
 ///
 /// // Derive a cert without secrets.
@@ -662,37 +663,7 @@ impl<'a> Parse<'a, Cert> for Cert {
     where
         R: BufferedReader<Cookie> + 'a,
     {
-        Cert::try_from(PacketParser::from_buffered_reader(reader)?)
-    }
-
-    /// Parses and returns a certificate.
-    ///
-    /// The reader must return an OpenPGP-encoded certificate.
-    ///
-    /// If `reader` contains multiple certificates, this returns an
-    /// error.  Use [`CertParser`] if you want to parse a keyring.
-    fn from_reader<R: io::Read + Send + Sync>(reader: R) -> Result<Self> {
-        Cert::try_from(PacketParser::from_reader(reader)?)
-    }
-
-    /// Parses and returns a certificate.
-    ///
-    /// The file must contain an OpenPGP-encoded certificate.
-    ///
-    /// If the file contains multiple certificates, this returns an
-    /// error.  Use [`CertParser`] if you want to parse a keyring.
-    fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
-        Cert::try_from(PacketParser::from_file(path)?)
-    }
-
-    /// Parses and returns a certificate.
-    ///
-    /// `buf` must contain an OpenPGP-encoded certificate.
-    ///
-    /// If `buf` contains multiple certificates, this returns an
-    /// error.  Use [`CertParser`] if you want to parse a keyring.
-    fn from_bytes<D: AsRef<[u8]> + ?Sized + Send + Sync>(data: &'a D) -> Result<Self> {
-        Cert::try_from(PacketParser::from_bytes(data)?)
+        Cert::try_from(PacketParser::from_buffered_reader(reader.into_boxed())?)
     }
 }
 
@@ -730,7 +701,7 @@ impl Cert {
     /// #     Ok(())
     /// # }
     /// ```
-    pub fn primary_key(&self) -> PrimaryKeyAmalgamation<key::PublicParts>
+    pub fn primary_key(&self) -> PrimaryKeyAmalgamation<'_, key::PublicParts>
     {
         PrimaryKeyAmalgamation::new(self)
     }
@@ -777,20 +748,20 @@ impl Cert {
     /// let p = &StandardPolicy::new();
     ///
     /// let (cert, rev) =
-    ///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///     CertBuilder::general_purpose(Some("alice@example.org"))
     ///     .generate()?;
     ///
     /// assert_eq!(cert.revocation_status(p, None), RevocationStatus::NotAsFarAsWeKnow);
     ///
     /// // Merge the revocation certificate.  `cert` is now considered
     /// // to be revoked.
-    /// let cert = cert.insert_packets(rev.clone())?;
+    /// let cert = cert.insert_packets(rev.clone())?.0;
     /// assert_eq!(cert.revocation_status(p, None),
     ///            RevocationStatus::Revoked(vec![&rev.into()]));
     /// #     Ok(())
     /// # }
     /// ```
-    pub fn revocation_status<T>(&self, policy: &dyn Policy, t: T) -> RevocationStatus
+    pub fn revocation_status<T>(&self, policy: &dyn Policy, t: T) -> RevocationStatus<'_>
         where T: Into<Option<time::SystemTime>>
     {
         let t = t.into();
@@ -809,7 +780,8 @@ impl Cert {
                 _ => ()
             }
         }
-        self.primary_key().bundle()._revocation_status(policy, t, true, sig)
+        self.primary_key().bundle().revocation_status_intern(
+            policy, t, true, sig)
     }
 
     /// Generates a revocation certificate.
@@ -858,7 +830,7 @@ impl Cert {
     /// let rev = cert.revoke(&mut keypair,
     ///                       ReasonForRevocation::KeyCompromised,
     ///                       b"It was the maid :/")?;
-    /// let cert = cert.insert_packets(rev)?;
+    /// let cert = cert.insert_packets(rev)?.0;
     /// if let RevocationStatus::Revoked(revs) = cert.revocation_status(p, None) {
     ///     assert_eq!(revs.len(), 1);
     ///     let rev = revs[0];
@@ -900,7 +872,7 @@ impl Cert {
         let sigs = primary.set_validity_period_as_of(primary_signer,
                                                      expiration,
                                                      now)?;
-        self.insert_packets(sigs)
+        Ok(self.insert_packets(sigs)?.0)
     }
 
     /// Sets the certificate to expire at the specified time.
@@ -947,7 +919,7 @@ impl Cert {
     /// let sigs = cert.set_expiration_time(p, None, &mut keypair,
     ///                                     Some(time::SystemTime::now()))?;
     ///
-    /// let cert = cert.insert_packets(sigs)?;
+    /// let cert = cert.insert_packets(sigs)?.0;
     /// assert!(cert.with_policy(p, None)?.alive().is_err());
     /// # Ok(())
     /// # }
@@ -990,21 +962,21 @@ impl Cert {
     /// #
     /// # fn main() -> openpgp::Result<()> {
     /// # let (cert, rev) =
-    /// #     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #     CertBuilder::general_purpose(Some("alice@example.org"))
     /// #     .generate()?;
     /// println!("{}'s User IDs:", cert.fingerprint());
     /// for ua in cert.userids() {
-    ///     println!("  {}", String::from_utf8_lossy(ua.value()));
+    ///     println!("  {}", ua.userid());
     /// }
     /// # // Add a User ID without a binding signature and make sure
     /// # // it is still returned.
     /// # let userid = UserID::from("alice@example.net");
-    /// # let cert = cert.insert_packets(userid)?;
+    /// # let cert = cert.insert_packets(userid)?.0;
     /// # assert_eq!(cert.userids().count(), 2);
     /// #     Ok(())
     /// # }
     /// ```
-    pub fn userids(&self) -> UserIDAmalgamationIter {
+    pub fn userids(&self) -> UserIDAmalgamationIter<'_> {
         ComponentAmalgamationIter::new(self, self.userids.iter())
     }
 
@@ -1024,7 +996,7 @@ impl Cert {
     /// #
     /// # fn main() -> openpgp::Result<()> {
     /// # let (cert, rev) =
-    /// #     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #     CertBuilder::general_purpose(Some("alice@example.org"))
     /// #     .generate()?;
     /// println!("{}'s has {} User Attributes.",
     ///          cert.fingerprint(),
@@ -1033,7 +1005,7 @@ impl Cert {
     /// #     Ok(())
     /// # }
     /// ```
-    pub fn user_attributes(&self) -> UserAttributeAmalgamationIter {
+    pub fn user_attributes(&self) -> UserAttributeAmalgamationIter<'_> {
         ComponentAmalgamationIter::new(self, self.user_attributes.iter())
     }
 
@@ -1084,7 +1056,7 @@ impl Cert {
     /// #
     /// # // Make sure that we keep all keys even if they don't have
     /// # // any self signatures.
-    /// # let packets = cert.into_packets2()
+    /// # let packets = cert.into_packets()
     /// #     .filter(|p| p.tag() != Tag::Signature)
     /// #     .collect::<Vec<_>>();
     /// # let cert : Cert = packets.try_into()?;
@@ -1093,16 +1065,22 @@ impl Cert {
     /// #     Ok(())
     /// # }
     /// ```
-    pub fn keys(&self) -> KeyAmalgamationIter<key::PublicParts, key::UnspecifiedRole>
+    pub fn keys(&self) -> KeyAmalgamationIter<'_, key::PublicParts, key::UnspecifiedRole>
     {
         KeyAmalgamationIter::new(self)
     }
 
     /// Returns an iterator over the certificate's subkeys.
-    pub(crate) fn subkeys(&self) -> ComponentAmalgamationIter<Key<key::PublicParts,
-                                                      key::SubordinateRole>>
+    ///
+    /// This is used in many test.  But, its convenience and
+    /// availability made us use it here and there in the code.
+    /// Nowadays, we use it in tests, and it is merely an alias for
+    /// the public interface.  Do not use it for new tests.
+    #[cfg(test)]
+    pub(crate) fn subkeys(&self)
+        -> KeyAmalgamationIter<'_, key::PublicParts, key::SubordinateRole>
     {
-        ComponentAmalgamationIter::new(self, self.subkeys.iter())
+        self.keys().subkeys()
     }
 
     /// Returns an iterator over the certificate's unknown components.
@@ -1119,25 +1097,25 @@ impl Cert {
     /// #
     /// # fn main() -> openpgp::Result<()> {
     /// # let (cert, _) =
-    /// #     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #     CertBuilder::general_purpose(Some("alice@example.org"))
     /// #     .generate()?;
     /// # let tag = Tag::Private(61);
     /// # let unknown
     /// #     = Unknown::new(tag, openpgp::Error::UnsupportedPacketType(tag).into());
-    /// # let cert = cert.insert_packets(unknown)?;
+    /// # let cert = cert.insert_packets(unknown)?.0;
     /// println!("{}'s has {} unknown components.",
     ///          cert.fingerprint(),
     ///          cert.unknowns().count());
     /// for ua in cert.unknowns() {
     ///     println!("  Unknown component with tag {} ({}), error: {}",
-    ///              ua.tag(), u8::from(ua.tag()), ua.error());
+    ///              ua.unknown().tag(), u8::from(ua.unknown().tag()), ua.unknown().error());
     /// }
     /// # assert_eq!(cert.unknowns().count(), 1);
-    /// # assert_eq!(cert.unknowns().nth(0).unwrap().tag(), tag);
+    /// # assert_eq!(cert.unknowns().nth(0).unwrap().unknown().tag(), tag);
     /// # Ok(())
     /// # }
     /// ```
-    pub fn unknowns(&self) -> UnknownComponentAmalgamationIter {
+    pub fn unknowns(&self) -> UnknownComponentAmalgamationIter<'_> {
         ComponentAmalgamationIter::new(self, self.unknowns.iter())
     }
 
@@ -1164,7 +1142,7 @@ impl Cert {
     /// #
     /// # fn main() -> openpgp::Result<()> {
     /// # let (cert, rev) =
-    /// #     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #     CertBuilder::general_purpose(Some("alice@example.org"))
     /// #     .generate()?;
     /// println!("{}'s has {} bad signatures.",
     ///          cert.fingerprint(),
@@ -1204,11 +1182,11 @@ impl Cert {
     /// let p = &StandardPolicy::new();
     ///
     /// let (alice, _) =
-    ///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///     CertBuilder::general_purpose(Some("alice@example.org"))
     ///     .generate()?;
     /// // Make Alice a designated revoker for Bob.
     /// let (bob, _) =
-    ///     CertBuilder::general_purpose(None, Some("bob@example.org"))
+    ///     CertBuilder::general_purpose(Some("bob@example.org"))
     ///     .set_revocation_keys(vec![(&alice).into()])
     ///     .generate()?;
     ///
@@ -1218,17 +1196,17 @@ impl Cert {
     /// # Ok(()) }
     /// ```
     pub fn revocation_keys<'a>(&'a self, policy: &dyn Policy)
-        -> Box<dyn Iterator<Item = &'a RevocationKey> + 'a>
+        -> impl Iterator<Item = &'a RevocationKey> + 'a
     {
         let mut keys = std::collections::HashSet::new();
 
-        let pk_sec = self.primary_key().hash_algo_security();
+        let pk_sec = self.primary_key().key().hash_algo_security();
 
         // All user ids.
         self.userids()
             .flat_map(|ua| {
                 // All valid self-signatures.
-                let sec = ua.hash_algo_security;
+                let sec = ua.userid().hash_algo_security();
                 ua.self_signatures()
                     .filter(move |sig| {
                         policy.signature(sig, sec).is_ok()
@@ -1243,77 +1221,7 @@ impl Cert {
             .flat_map(|sig| sig.revocation_keys())
             .for_each(|rk| { keys.insert(rk); });
 
-        Box::new(keys.into_iter())
-    }
-
-    /// Converts the certificate into an iterator over a sequence of
-    /// packets.
-    ///
-    /// **WARNING**: When serializing a `Cert`, any secret key
-    /// material is dropped.  In order to serialize the secret key
-    /// material, it is first necessary to convert the `Cert` into a
-    /// [`TSK`] and serialize that.  This behavior makes it harder to
-    /// accidentally leak secret key material.  *This function is
-    /// different.* If a key contains secret key material, it is
-    /// exported as a [`SecretKey`] or [`SecretSubkey`], as
-    /// appropriate.  This means that **if you serialize the resulting
-    /// packets, the secret key material will be serialized too**.
-    ///
-    /// [`TSK`]: crate::serialize::TSK
-    /// [`SecretKey`]: Packet::SecretKey
-    /// [`SecretSubkey`]: Packet::SecretSubkey
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use sequoia_openpgp as openpgp;
-    /// # use openpgp::cert::prelude::*;
-    /// #
-    /// # fn main() -> openpgp::Result<()> {
-    /// # let (cert, _) =
-    /// #       CertBuilder::general_purpose(None, Some("alice@example.org"))
-    /// #       .generate()?;
-    /// println!("Cert contains {} packets",
-    ///          cert.into_packets().count());
-    /// #     Ok(())
-    /// # }
-    /// ```
-    #[deprecated(
-        since = "1.18.0",
-        note = "Use Cert::into_packets2() to strip secret key material \
-                or cert.into_tsk().into_packets() to serialize any \
-                secret key material")]
-    pub fn into_packets(self) -> impl Iterator<Item=Packet> + Send + Sync {
-        fn rewrite(mut p: impl Iterator<Item=Packet> + Send + Sync)
-            -> impl Iterator<Item=Packet> + Send + Sync
-        {
-            let k: Packet = match p.next().unwrap() {
-                Packet::PublicKey(k) => {
-                    if k.has_secret() {
-                        Packet::SecretKey(k.parts_into_secret().unwrap())
-                    } else {
-                        Packet::PublicKey(k)
-                    }
-                }
-                Packet::PublicSubkey(k) => {
-                    if k.has_secret() {
-                        Packet::SecretSubkey(k.parts_into_secret().unwrap())
-                    } else {
-                        Packet::PublicSubkey(k)
-                    }
-                }
-                _ => unreachable!(),
-            };
-
-            std::iter::once(k).chain(p)
-        }
-
-        rewrite(self.primary.into_packets())
-            .chain(self.userids.into_iter().flat_map(|b| b.into_packets()))
-            .chain(self.user_attributes.into_iter().flat_map(|b| b.into_packets()))
-            .chain(self.subkeys.into_iter().flat_map(|b| rewrite(b.into_packets())))
-            .chain(self.unknowns.into_iter().flat_map(|b| b.into_packets()))
-            .chain(self.bad.into_iter().map(|s| s.into()))
+        keys.into_iter()
     }
 
     /// Converts the certificate into an iterator over a sequence of
@@ -1325,7 +1233,7 @@ impl Cert {
     /// material.
     ///
     /// If you do want to preserve secret key material, use
-    /// [`Cert::into_tsk`] to opt-in to getting the secret key
+    /// [`Cert::into_tsk`] to opt in to getting the secret key
     /// material, then use [`TSK::into_packets`] to convert to a
     /// packet stream.
     ///
@@ -1337,14 +1245,14 @@ impl Cert {
     /// #
     /// # fn main() -> openpgp::Result<()> {
     /// # let (cert, _) =
-    /// #       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #       CertBuilder::general_purpose(Some("alice@example.org"))
     /// #       .generate()?;
     /// assert!(cert.is_tsk());
     /// // But:
-    /// assert!(! Cert::from_packets(cert.into_packets2())?.is_tsk());
+    /// assert!(! Cert::from_packets(cert.into_packets())?.is_tsk());
     /// # Ok(()) }
     /// ```
-    pub fn into_packets2(self) -> impl Iterator<Item=Packet> + Send + Sync {
+    pub fn into_packets(self) -> impl Iterator<Item=Packet> + Send + Sync {
         /// Strips the secret key material.
         fn rewrite(mut p: impl Iterator<Item=Packet> + Send + Sync)
             -> impl Iterator<Item=Packet> + Send + Sync
@@ -1389,12 +1297,12 @@ impl Cert {
     ///
     /// # fn main() -> openpgp::Result<()> {
     /// let (cert, rev) =
-    ///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///     CertBuilder::general_purpose(Some("alice@example.org"))
     ///     .generate()?;
     ///
     /// // We should be able to turn a certificate into a PacketPile
     /// // and back.
-    /// assert!(Cert::from_packets(cert.into_packets2()).is_ok());
+    /// assert!(Cert::from_packets(cert.into_packets()).is_ok());
     ///
     /// // But a revocation certificate is not a certificate, so this
     /// // will fail.
@@ -1429,7 +1337,7 @@ impl Cert {
     /// #
     /// # fn main() -> openpgp::Result<()> {
     /// # let (cert, _) =
-    /// #       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #       CertBuilder::general_purpose(Some("alice@example.org"))
     /// #       .generate()?;
     /// let pp = cert.into_packet_pile();
     /// # let _ : PacketPile = pp;
@@ -1495,6 +1403,7 @@ impl Cert {
 
     fn canonicalize(mut self) -> Self {
         tracer!(TRACE, "canonicalize", 0);
+        t!("Canonicalizing {}", self.primary_key().key().fingerprint());
         use SignatureType::*;
 
         // Before we do anything, we'll order and deduplicate the
@@ -1532,14 +1441,15 @@ impl Cert {
             ) => ({
                 let sigs = $binding.$sigs.take();
                 t!("check!({}, {}, {} ({:?}), {}, ...)",
-                   $desc, stringify!($binding), sigs.len(), sigs,
+                   $desc, stringify!($binding), stringify!($sigs), sigs,
                    stringify!($hash_method));
                 for sig in sigs.into_iter() {
                     // Use hash prefix as heuristic.
                     let key = self.primary.key();
-                    match sig.hash_algo().context().and_then(|mut ctx| {
+                    match sig.hash_algo().context().and_then(|ctx| {
+                        let mut ctx = ctx.for_signature(sig.version());
                         if matches!(sig.typ(), $sig_type_pat) {
-                            sig.$hash_method(&mut ctx, key, $($hash_args),*);
+                            sig.$hash_method(&mut ctx, key, $($hash_args),*)?;
                             ctx.into_digest()
                         } else {
                             Err(Error::UnsupportedSignatureType(sig.typ()).into())
@@ -1563,8 +1473,7 @@ impl Cert {
                         // Hashing failed, we likely don't support the
                         // hash algorithm, or the signature type was
                         // bad.
-                        t!("Sig {:02X}{:02X}, type = {}: \
-                            Hashing failed: {}",
+                        t!("Sig {:02X}{:02X}, type = {}: {}",
                            sig.digest_prefix()[0], sig.digest_prefix()[1],
                            sig.typ(), e);
 
@@ -1595,14 +1504,15 @@ impl Cert {
             ) => ({
                 let sigs = mem::take(&mut $binding.$sigs);
                 t!("check_3rd_party!({}, {}, {} ({:?}_, {}, {}, ...)",
-                   $desc, stringify!($binding), sigs.len(), sigs,
+                   $desc, stringify!($binding), stringify!($sigs), sigs,
                    stringify!($verify_method), stringify!($hash_method));
                 for sig in sigs {
                     // Use hash prefix as heuristic.
                     let key = self.primary.key();
-                    match sig.hash_algo().context().and_then(|mut ctx| {
+                    match sig.hash_algo().context().and_then(|ctx| {
+                        let mut ctx = ctx.for_signature(sig.version());
                         if matches!(sig.typ(), $sig_type_pat) {
-                            sig.$hash_method(&mut ctx, key, $($verify_args),*);
+                            sig.$hash_method(&mut ctx, key, $($verify_args),*)?;
                             ctx.into_digest()
                         } else {
                             Err(Error::UnsupportedSignatureType(sig.typ()).into())
@@ -1645,8 +1555,7 @@ impl Cert {
                         // Hashing failed, we likely don't support the
                         // hash algorithm, or the signature type was
                         // bad.
-                        t!("Sig {:02X}{:02X}, type = {}: \
-                            Hashing failed: {}",
+                        t!("Sig {:02X}{:02X}, type = {}: {}",
                            sig.digest_prefix()[0], sig.digest_prefix()[1],
                            sig.typ(), e);
 
@@ -1685,33 +1594,28 @@ impl Cert {
         self.bad.append(&mut self.primary.attestations.take());
 
         for ua in self.userids.iter_mut() {
-            check!(format!("userid \"{}\"",
-                           String::from_utf8_lossy(ua.userid().value())),
+            check!(format!("userid {}", ua.userid()),
                    ua, self_signatures, hash_userid_binding,
                    GenericCertification | PersonaCertification
                    | CasualCertification | PositiveCertification,
                    ua.userid());
-            check!(format!("userid \"{}\"",
-                           String::from_utf8_lossy(ua.userid().value())),
+            check!(format!("userid {}", ua.userid()),
                    ua, self_revocations, hash_userid_binding,
                    CertificationRevocation,
                    ua.userid());
-            check!(format!("userid \"{}\"",
-                           String::from_utf8_lossy(ua.userid().value())),
-                   ua, attestations, hash_userid_binding,
-                   AttestationKey,
+            check!(format!("userid {}", ua.userid()),
+                   ua, attestations, hash_userid_approval,
+                   CertificationApproval,
                    ua.userid());
             check_3rd_party!(
-                format!("userid \"{}\"",
-                        String::from_utf8_lossy(ua.userid().value())),
+                format!("userid {}", ua.userid()),
                 ua, certifications, lookup_fn,
                 verify_userid_binding, hash_userid_binding,
                 GenericCertification | PersonaCertification
                     | CasualCertification | PositiveCertification,
                 ua.userid());
             check_3rd_party!(
-                format!("userid \"{}\"",
-                        String::from_utf8_lossy(ua.userid().value())),
+                format!("userid {}", ua.userid()),
                 ua, other_revocations, lookup_fn,
                 verify_userid_revocation, hash_userid_binding,
                 CertificationRevocation,
@@ -1729,8 +1633,8 @@ impl Cert {
                    CertificationRevocation,
                    binding.user_attribute());
             check!("user attribute",
-                   binding, attestations, hash_user_attribute_binding,
-                   AttestationKey,
+                   binding, attestations, hash_user_attribute_approval,
+                   CertificationApproval,
                    binding.user_attribute());
             check_3rd_party!(
                 "user attribute",
@@ -1831,13 +1735,17 @@ impl Cert {
                       stringify!($hash_method));
                      // Use hash prefix as heuristic.
                      let key = self.primary.key();
-                     if let Ok(hash) = $sig.hash_algo().context()
-                         .and_then(|mut ctx| {
+                     match $sig.hash_algo().context()
+                         .and_then(|ctx| {
+                             let mut ctx =
+                                 ctx.for_signature($sig.version());
+
                              $sig.$hash_method(&mut ctx, key,
-                                              $($verify_args),*);
+                                              $($verify_args),*)?;
                              ctx.into_digest()
                          })
                      {
+                       Ok(hash) => {
                          if &$sig.digest_prefix()[..] == &hash[..2] {
                              t!("Sig {:02X}{:02X}, {:?} \
                                  was out of place.  Likely belongs to {}.",
@@ -1863,17 +1771,18 @@ impl Cert {
                          } else {
                              t!("Sig {:02X}{:02X}, {:?} \
                                  does not belong to {}: \
-                                 hash prefix mismatch",
+                                 hash prefix mismatch {}",
                                 $sig.digest_prefix()[0],
                                 $sig.digest_prefix()[1],
-                                $sig.typ(), $desc);
+                                $sig.typ(), $desc,
+                                crate::fmt::hex::encode(&hash));
                          }
-                     } else {
-                         t!("Sig {:02X}{:02X}, type = {} \
-                             doesn't use a supported hash algorithm: \
-                             {:?} unsupported",
-                            $sig.digest_prefix()[0], $sig.digest_prefix()[1],
-                            $sig.typ(), $sig.hash_algo());
+                       },
+                       Err(e) => {
+                           t!("Sig {:02X}{:02X}, type = {}: {}",
+                              $sig.digest_prefix()[0], $sig.digest_prefix()[1],
+                              $sig.typ(), e);
+                       },
                      }
                    }
                  });
@@ -1925,13 +1834,16 @@ impl Cert {
                     } else {
                         // Use hash prefix as heuristic.
                         let key = self.primary.key();
-                        if let Ok(hash) = $sig.hash_algo().context()
-                            .and_then(|mut ctx| {
+                        match $sig.hash_algo().context()
+                            .and_then(|ctx| {
+                                let mut ctx =
+                                    ctx.for_signature($sig.version());
                                 $sig.$hash_method(&mut ctx, key,
-                                                 $($verify_args),*);
+                                                 $($verify_args),*)?;
                                 ctx.into_digest()
                             })
                         {
+                          Ok(hash) => {
                             if &$sig.digest_prefix()[..] == &hash[..2] {
                                 t!("Sig {:02X}{:02X}, {:?} \
                                     was out of place.  Likely belongs to {}.",
@@ -1957,17 +1869,18 @@ impl Cert {
                             } else {
                                 t!("Sig {:02X}{:02X}, {:?} \
                                     does not belong to {}: \
-                                    hash prefix mismatch",
+                                    hash prefix mismatch {}",
                                    $sig.digest_prefix()[0],
                                    $sig.digest_prefix()[1],
-                                   $sig.typ(), $desc);
+                                   $sig.typ(), $desc,
+                                   crate::fmt::hex::encode(&hash));
                             }
-                        } else {
-                            t!("Sig {:02X}{:02X}, type = {} \
-                                doesn't use a supported hash algorithm: \
-                                {:?} unsupported",
+                          },
+                          Err(e) => {
+                            t!("Sig {:02X}{:02X}, type = {}: {}",
                                $sig.digest_prefix()[0], $sig.digest_prefix()[1],
-                               $sig.typ(), $sig.hash_algo());
+                               $sig.typ(), e);
+                          },
                         }
                     }
                   }
@@ -2002,15 +1915,11 @@ impl Cert {
                     | CasualCertification | PositiveCertification =>
                 {
                     for binding in self.userids.iter_mut() {
-                        check_one!(format!("userid \"{}\"",
-                                           String::from_utf8_lossy(
-                                               binding.userid().value())),
+                        check_one!(format!("userid {}", binding.userid()),
                                    binding.self_signatures, sig,
                                    hash_userid_binding, binding.userid());
                         check_one_3rd_party!(
-                            format!("userid \"{}\"",
-                                    String::from_utf8_lossy(
-                                        binding.userid().value())),
+                            format!("userid {}", binding.userid()),
                             binding.certifications, sig, lookup_fn,
                             verify_userid_binding, hash_userid_binding,
                             binding.userid());
@@ -2030,35 +1939,29 @@ impl Cert {
                     }
                 },
 
-                crate::types::SignatureType::AttestationKey => {
+                crate::types::SignatureType::CertificationApproval => {
                     for binding in self.userids.iter_mut() {
-                        check_one!(format!("userid \"{}\"",
-                                           String::from_utf8_lossy(
-                                               binding.userid().value())),
+                        check_one!(format!("userid {}", binding.userid()),
                                    binding.attestations, sig,
-                                   hash_userid_binding, binding.userid());
+                                   hash_userid_approval, binding.userid());
                     }
 
                     for binding in self.user_attributes.iter_mut() {
                         check_one!("user attribute",
                                    binding.attestations, sig,
-                                   hash_user_attribute_binding,
+                                   hash_user_attribute_approval,
                                    binding.user_attribute());
                     }
                 },
 
                 CertificationRevocation => {
                     for binding in self.userids.iter_mut() {
-                        check_one!(format!("userid \"{}\"",
-                                           String::from_utf8_lossy(
-                                               binding.userid().value())),
+                        check_one!(format!("userid {}", binding.userid()),
                                    binding.self_revocations, sig,
                                    hash_userid_binding,
                                    binding.userid());
                         check_one_3rd_party!(
-                            format!("userid \"{}\"",
-                                    String::from_utf8_lossy(
-                                        binding.userid().value())),
+                            format!("userid {}", binding.userid()),
                             binding.other_revocations, sig, lookup_fn,
                             verify_userid_revocation, hash_userid_binding,
                             binding.userid());
@@ -2184,7 +2087,7 @@ impl Cert {
     /// #
     /// # fn main() -> openpgp::Result<()> {
     /// # let (cert, _) =
-    /// #     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #     CertBuilder::general_purpose(Some("alice@example.org"))
     /// #     .generate()?;
     /// #
     /// println!("{}", cert.key_handle());
@@ -2212,7 +2115,7 @@ impl Cert {
     /// #
     /// # fn main() -> openpgp::Result<()> {
     /// # let (cert, _) =
-    /// #     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #     CertBuilder::general_purpose(Some("alice@example.org"))
     /// #     .generate()?;
     /// #
     /// println!("{}", cert.fingerprint());
@@ -2240,7 +2143,7 @@ impl Cert {
     /// #
     /// # fn main() -> openpgp::Result<()> {
     /// # let (cert, _) =
-    /// #     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #     CertBuilder::general_purpose(Some("alice@example.org"))
     /// #     .generate()?;
     /// #
     /// println!("{}", cert.keyid());
@@ -2308,7 +2211,7 @@ impl Cert {
     /// #
     /// # fn main() -> openpgp::Result<()> {
     /// # let (local, _) =
-    /// #       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #       CertBuilder::general_purpose(Some("alice@example.org"))
     /// #       .generate()?;
     /// # let keyserver = local.clone();
     /// // Merge the local version with the version from the keyserver.
@@ -2328,7 +2231,7 @@ impl Cert {
     /// # fn main() -> openpgp::Result<()> {
     /// // Create a new key.
     /// let (cert, rev) =
-    ///       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///       CertBuilder::general_purpose(Some("alice@example.org"))
     ///       .generate()?;
     /// assert!(cert.is_tsk());
     ///
@@ -2357,7 +2260,7 @@ impl Cert {
     ///
     /// // Create a new key.
     /// let (cert, rev) =
-    ///       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///       CertBuilder::general_purpose(Some("alice@example.org"))
     ///       .set_password(Some(p0.clone()))
     ///       .generate()?;
     /// assert!(cert.is_tsk());
@@ -2394,7 +2297,7 @@ impl Cert {
     /// # fn main() -> openpgp::Result<()> {
     /// // Create a new key.
     /// let (cert, rev) =
-    ///       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///       CertBuilder::general_purpose(Some("alice@example.org"))
     ///       .generate()?;
     /// assert!(cert.is_tsk());
     ///
@@ -2412,7 +2315,7 @@ impl Cert {
     ///     },
     ///     false).expect("valid");
     ///
-    /// let mut cert_a = cert.clone().into_packets2().collect::<Vec<Packet>>();
+    /// let mut cert_a = cert.clone().into_packets().collect::<Vec<Packet>>();
     /// match cert_a[1] {
     ///     Packet::Signature(ref mut sig) => {
     ///         let unhashed_area = sig.unhashed_area_mut();
@@ -2424,7 +2327,7 @@ impl Cert {
     /// };
     /// let cert_a = Cert::try_from(cert_a).expect("valid");
     ///
-    /// let mut cert_b = cert.clone().into_packets2().collect::<Vec<Packet>>();
+    /// let mut cert_b = cert.clone().into_packets().collect::<Vec<Packet>>();
     /// match cert_b[1] {
     ///     Packet::Signature(ref mut sig) => {
     ///         let unhashed_area = sig.unhashed_area_mut();
@@ -2440,7 +2343,7 @@ impl Cert {
     /// // are merged:
     /// let merged = cert_a.clone().merge_public(cert_b.clone())
     ///     .expect("same certificate")
-    ///     .into_packets2()
+    ///     .into_packets()
     ///     .collect::<Vec<Packet>>();
     /// match merged[1] {
     ///     Packet::Signature(ref sig) => {
@@ -2455,7 +2358,7 @@ impl Cert {
     /// // packets are merged:
     /// let merged = cert_b.clone().merge_public(cert_a.clone())
     ///     .expect("same certificate")
-    ///     .into_packets2()
+    ///     .into_packets()
     ///     .collect::<Vec<Packet>>();
     /// match merged[1] {
     ///     Packet::Signature(ref sig) => {
@@ -2510,7 +2413,7 @@ impl Cert {
     /// #
     /// # fn main() -> openpgp::Result<()> {
     /// # let (local, _) =
-    /// #       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #       CertBuilder::general_purpose(Some("alice@example.org"))
     /// #       .generate()?;
     /// # let other_device = local.clone();
     /// // Merge the local version with the version from your other device.
@@ -2528,7 +2431,7 @@ impl Cert {
     /// # fn main() -> openpgp::Result<()> {
     /// // Create a new key.
     /// let (cert, rev) =
-    ///       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///       CertBuilder::general_purpose(Some("alice@example.org"))
     ///       .generate()?;
     /// assert!(cert.is_tsk());
     ///
@@ -2563,7 +2466,7 @@ impl Cert {
     ///
     /// // Create a new key.
     /// let (cert, rev) =
-    ///       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///       CertBuilder::general_purpose(Some("alice@example.org"))
     ///       .set_password(Some(p0.clone()))
     ///       .generate()?;
     /// assert!(cert.is_tsk());
@@ -2600,7 +2503,7 @@ impl Cert {
     /// # fn main() -> openpgp::Result<()> {
     /// // Create a new key.
     /// let (cert, rev) =
-    ///       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///       CertBuilder::general_purpose(Some("alice@example.org"))
     ///       .generate()?;
     /// assert!(cert.is_tsk());
     ///
@@ -2618,7 +2521,7 @@ impl Cert {
     ///     },
     ///     false).expect("valid");
     ///
-    /// let mut cert_a = cert.clone().into_packets2().collect::<Vec<Packet>>();
+    /// let mut cert_a = cert.clone().into_packets().collect::<Vec<Packet>>();
     /// match cert_a[1] {
     ///     Packet::Signature(ref mut sig) => {
     ///         let unhashed_area = sig.unhashed_area_mut();
@@ -2630,7 +2533,7 @@ impl Cert {
     /// };
     /// let cert_a = Cert::try_from(cert_a).expect("valid");
     ///
-    /// let mut cert_b = cert.clone().into_packets2().collect::<Vec<Packet>>();
+    /// let mut cert_b = cert.clone().into_packets().collect::<Vec<Packet>>();
     /// match cert_b[1] {
     ///     Packet::Signature(ref mut sig) => {
     ///         let unhashed_area = sig.unhashed_area_mut();
@@ -2646,7 +2549,7 @@ impl Cert {
     /// // are merged:
     /// let merged = cert_a.clone().merge_public_and_secret(cert_b.clone())
     ///     .expect("same certificate")
-    ///     .into_packets2()
+    ///     .into_packets()
     ///     .collect::<Vec<Packet>>();
     /// match merged[1] {
     ///     Packet::Signature(ref sig) => {
@@ -2661,7 +2564,7 @@ impl Cert {
     /// // packets are merged:
     /// let merged = cert_b.clone().merge_public_and_secret(cert_a.clone())
     ///     .expect("same certificate")
-    ///     .into_packets2()
+    ///     .into_packets()
     ///     .collect::<Vec<Packet>>();
     /// match merged[1] {
     ///     Packet::Signature(ref sig) => {
@@ -2779,7 +2682,7 @@ impl Cert {
     /// updated.  Alternatively, changed means that the serialized
     /// form has changed.
     ///
-    /// [Known packets that don't belong in a TPK or TSK]: https://tools.ietf.org/html/rfc4880#section-11
+    /// [Known packets that don't belong in a TPK or TSK]: https://www.rfc-editor.org/rfc/rfc9580.html#section-10
     /// [unknown components]: Cert::unknowns()
     ///
     /// # Examples
@@ -2795,7 +2698,7 @@ impl Cert {
     /// # fn main() -> openpgp::Result<()> {
     /// // Create a new key.
     /// let (cert, rev) =
-    ///       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///       CertBuilder::general_purpose(Some("alice@example.org"))
     ///       .generate()?;
     /// assert!(cert.is_tsk());
     ///
@@ -2803,13 +2706,13 @@ impl Cert {
     /// // Merging in the certificate doesn't change it.
     /// let identical_cert = cert.clone();
     /// let (cert, changed) =
-    ///     cert.insert_packets2(identical_cert.into_tsk().into_packets())?;
+    ///     cert.insert_packets(identical_cert.into_tsk().into_packets())?;
     /// assert!(! changed);
     ///
     ///
     /// // Merge in the revocation certificate.
     /// assert_eq!(cert.primary_key().self_revocations().count(), 0);
-    /// let (cert, changed) = cert.insert_packets2(rev)?;
+    /// let (cert, changed) = cert.insert_packets(rev)?;
     /// assert!(changed);
     /// assert_eq!(cert.primary_key().self_revocations().count(), 1);
     ///
@@ -2820,16 +2723,16 @@ impl Cert {
     ///     openpgp::Error::UnsupportedPacketType(tag).into());
     ///
     /// // It shows up as an unknown component.
-    /// let (cert, changed) = cert.insert_packets2(unknown)?;
+    /// let (cert, changed) = cert.insert_packets(unknown)?;
     /// assert!(changed);
     /// assert_eq!(cert.unknowns().count(), 1);
     /// for p in cert.unknowns() {
-    ///     assert_eq!(p.tag(), tag);
+    ///     assert_eq!(p.unknown().tag(), tag);
     /// }
     ///
     ///
     /// // Try and merge a literal data packet.
-    /// let mut lit = Literal::new(DataFormat::Text);
+    /// let mut lit = Literal::new(DataFormat::Unicode);
     /// lit.set_body(b"test".to_vec());
     ///
     /// // Merging packets that are known to not belong to a
@@ -2849,11 +2752,11 @@ impl Cert {
     /// # fn main() -> openpgp::Result<()> {
     /// // Create a new key.
     /// let (cert, _) =
-    ///       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///       CertBuilder::general_purpose(Some("alice@example.org"))
     ///       .generate()?;
     /// assert!(cert.is_tsk());
     ///
-    /// // We just created the key, so all of the keys have secret key
+    /// // We just created the key, so all the keys have secret key
     /// // material.
     /// let mut pk = cert.primary_key().key().clone();
     ///
@@ -2864,11 +2767,11 @@ impl Cert {
     ///
     /// // Merge in the public key.  Recall: the packets that are
     /// // being merged into the certificate take precedence.
-    /// let (cert, changed) = cert.insert_packets2(pk)?;
+    /// let (cert, changed) = cert.insert_packets(pk)?;
     /// assert!(changed);
     ///
     /// // The secret key material is stripped.
-    /// assert!(! cert.primary_key().has_secret());
+    /// assert!(! cert.primary_key().key().has_secret());
     /// #     Ok(())
     /// # }
     /// ```
@@ -2884,7 +2787,7 @@ impl Cert {
     ///
     /// // Create a new key.
     /// let (cert, _) =
-    ///       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///       CertBuilder::general_purpose(Some("alice@example.org"))
     ///       .generate()?;
     /// assert_eq!(cert.userids().nth(0).unwrap().self_signatures().count(), 1);
     ///
@@ -2905,7 +2808,7 @@ impl Cert {
     ///
     /// // Merge in the signature.  Recall: the packets that are
     /// // being merged into the certificate take precedence.
-    /// let (cert, changed) = cert.insert_packets2(sig)?;
+    /// let (cert, changed) = cert.insert_packets(sig)?;
     /// assert!(changed);
     ///
     /// // The old binding signature is replaced.
@@ -2916,7 +2819,7 @@ impl Cert {
     ///                .subpackets(SubpacketTag::NotationData).count(), 1);
     /// # Ok(()) }
     /// ```
-    pub fn insert_packets2<I>(self, packets: I)
+    pub fn insert_packets<I>(self, packets: I)
         -> Result<(Self, bool)>
         where I: IntoIterator,
               I::Item: Into<Packet>,
@@ -2926,7 +2829,7 @@ impl Cert {
 
     /// Adds packets to the certificate with an explicit merge policy.
     ///
-    /// Like [`Cert::insert_packets2`], but also takes a function that
+    /// Like [`Cert::insert_packets`], but also takes a function that
     /// will be called on inserts and replacements that can be used to
     /// log changes to the certificate, and to influence how packets
     /// are merged.  The merge function takes two parameters, an
@@ -2961,7 +2864,7 @@ impl Cert {
     ///
     /// In the first example, we give an explicit merge function that
     /// just returns the new packet.  This policy prefers the new
-    /// packet.  This is the policy used by [`Cert::insert_packets2`].
+    /// packet.  This is the policy used by [`Cert::insert_packets`].
     ///
     /// ```
     /// use sequoia_openpgp as openpgp;
@@ -2974,7 +2877,7 @@ impl Cert {
     ///
     /// // Create a new key.
     /// let (cert, rev) =
-    ///       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///       CertBuilder::general_purpose(Some("alice@example.org"))
     ///       .set_password(Some(p0.clone()))
     ///       .generate()?;
     /// assert!(cert.is_tsk());
@@ -3011,7 +2914,7 @@ impl Cert {
     ///
     /// // Create a new key.
     /// let (cert, rev) =
-    ///       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///       CertBuilder::general_purpose(Some("alice@example.org"))
     ///       .set_password(Some(p0.clone()))
     ///       .generate()?;
     /// assert!(cert.is_tsk());
@@ -3210,18 +3113,6 @@ impl Cert {
         Cert::try_from(combined).map(|cert| (cert, changed))
     }
 
-    /// Adds packets to the certificate.
-    ///
-    /// Like [`Cert::insert_packets2`], but does not return whether
-    /// the certificate changed.
-    pub fn insert_packets<I>(self, packets: I)
-        -> Result<Self>
-        where I: IntoIterator,
-              I::Item: Into<Packet>,
-    {
-        self.insert_packets2(packets).map(|(cert, _)| cert)
-    }
-
     /// Returns whether at least one of the keys includes secret
     /// key material.
     ///
@@ -3242,7 +3133,7 @@ impl Cert {
     ///
     /// // Create a new key.
     /// let (cert, _) =
-    ///       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///       CertBuilder::general_purpose(Some("alice@example.org"))
     ///       .generate()?;
     /// assert!(cert.is_tsk());
     ///
@@ -3267,7 +3158,7 @@ impl Cert {
         if self.primary_key().has_secret() {
             return true;
         }
-        self.subkeys().any(|sk| {
+        self.keys().subkeys().any(|sk| {
             sk.key().has_secret()
         })
     }
@@ -3284,7 +3175,7 @@ impl Cert {
     ///
     /// // Create a new key.
     /// let (cert, _) =
-    ///       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///       CertBuilder::general_purpose(Some("alice@example.org"))
     ///       .generate()?;
     /// assert!(cert.is_tsk());
     ///
@@ -3325,20 +3216,20 @@ impl Cert {
     ///
     /// // Create a new key.
     /// let (cert, _) =
-    ///       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///       CertBuilder::general_purpose(Some("alice@example.org"))
     ///       .add_userid("Alice Lovelace <alice@lovelace.name>")
     ///       .generate()?;
     /// assert_eq!(cert.userids().count(), 2);
     ///
     /// let cert = cert.retain_userids(|ua| {
-    ///     if let Ok(Some(address)) = ua.email() {
+    ///     if let Ok(Some(address)) = ua.userid().email() {
     ///         address == "alice@example.org" // Only keep this one.
     ///     } else {
     ///         false                          // Drop malformed userids.
     ///     }
     /// });
     /// assert_eq!(cert.userids().count(), 1);
-    /// assert_eq!(cert.userids().nth(0).unwrap().email()?.unwrap(),
+    /// assert_eq!(cert.userids().nth(0).unwrap().userid().email()?.unwrap(),
     ///            "alice@example.org");
     /// # Ok(()) }
     /// ```
@@ -3370,7 +3261,7 @@ impl Cert {
     ///
     /// // Create a new key.
     /// let (cert, _) =
-    ///       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///       CertBuilder::general_purpose(Some("alice@example.org"))
     ///       // Add nonsensical user attribute.
     ///       .add_user_attribute(vec![0, 1, 2])
     ///       .generate()?;
@@ -3480,7 +3371,7 @@ impl Cert {
     /// let p = &StandardPolicy::new();
     ///
     /// #     let (cert, _) =
-    /// #         CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #         CertBuilder::general_purpose(Some("alice@example.org"))
     /// #         .generate()?;
     /// let vc = cert.with_policy(p, None)?;
     /// # assert!(std::ptr::eq(vc.policy(), p));
@@ -3510,7 +3401,7 @@ impl<'a> TSK<'a> {
     /// This function emits secret key packets, modulo the keys that
     /// are filtered (see [`TSK::set_filter`]).  If requested, missing
     /// secret key material is replaced by stubs (see
-    /// [`TSK::emit_secret_key_stubs`].
+    /// [`TSK::emit_secret_key_stubs`]).
     ///
     /// # Examples
     ///
@@ -3521,7 +3412,7 @@ impl<'a> TSK<'a> {
     /// #
     /// # fn main() -> openpgp::Result<()> {
     /// # let (cert, _) =
-    /// #       CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #       CertBuilder::general_purpose(Some("alice@example.org"))
     /// #       .generate()?;
     /// assert!(cert.is_tsk());
     /// let a = cert.as_tsk().to_vec()?;
@@ -3531,12 +3422,11 @@ impl<'a> TSK<'a> {
     /// assert_eq!(a, b);
     /// # Ok(()) }
     /// ```
-    pub fn into_packets(self) -> impl Iterator<Item=Packet> + 'a {
+    pub fn into_packets(self) -> impl Iterator<Item=Packet> + Send + Sync + 'a {
         /// Strips the secret key material if the filter rejects it,
         /// and optionally inserts secret key stubs.
-        use std::sync::Arc;
         fn rewrite<'a>(
-            filter: Arc<Box<dyn Fn(&key::UnspecifiedSecret) -> bool + 'a>>,
+            filter: &Box<dyn Fn(&key::UnspecifiedSecret) -> bool + Send + Sync + 'a>,
             emit_secret_key_stubs: bool,
             mut p: impl Iterator<Item=Packet> + Send + Sync)
             -> impl Iterator<Item=Packet> + Send + Sync
@@ -3585,14 +3475,13 @@ impl<'a> TSK<'a> {
         }
 
         let (cert, filter, emit_secret_key_stubs) = self.decompose();
-        let filter = Arc::new(filter);
         let cert = cert.into_owned();
 
-        rewrite(filter.clone(), emit_secret_key_stubs, cert.primary.into_packets())
+        rewrite(&filter, emit_secret_key_stubs, cert.primary.into_packets())
             .chain(cert.userids.into_iter().flat_map(|b| b.into_packets()))
             .chain(cert.user_attributes.into_iter().flat_map(|b| b.into_packets()))
             .chain(cert.subkeys.into_iter().flat_map(
-                move |b| rewrite(filter.clone(), emit_secret_key_stubs, b.into_packets())))
+                move |b| rewrite(&filter, emit_secret_key_stubs, b.into_packets())))
             .chain(cert.unknowns.into_iter().flat_map(|b| b.into_packets()))
             .chain(cert.bad.into_iter().map(|s| s.into()))
     }
@@ -3664,7 +3553,7 @@ impl TryFrom<PacketPile> for Cert {
     ///
     /// # fn main() -> openpgp::Result<()> {
     /// let (cert, rev) =
-    ///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///     CertBuilder::general_purpose(Some("alice@example.org"))
     ///     .generate()?;
     ///
     /// // We should be able to turn a certificate into a PacketPile
@@ -3681,69 +3570,6 @@ impl TryFrom<PacketPile> for Cert {
     /// ```
     fn try_from(p: PacketPile) -> Result<Self> {
         Self::from_packets(p.into_children())
-    }
-}
-
-impl From<Cert> for Vec<Packet> {
-    /// Converts the `Cert` into a `Vec<Packet>`.
-    ///
-    /// If any packets include secret key material, that secret key
-    /// material is included in the resulting `Vec<Packet>`.  In
-    /// contrast, when serializing a `Cert`, or converting a cert to
-    /// packets with [`Cert::into_packets2`], the secret key material
-    /// not included.
-    ///
-    /// Note: This will change in sequoia-openpgp version 2, which
-    /// will harmonize the behavior and not include secret key
-    /// material.
-    // XXXv2: Drop the note in the doc comment and mentioned it in the
-    // release notes.
-    fn from(cert: Cert) -> Self {
-        #[allow(deprecated)]
-        cert.into_packets().collect::<Vec<_>>()
-    }
-}
-
-/// An iterator that moves out of a `Cert`.
-///
-/// This structure is created by the `into_iter` method on [`Cert`]
-/// (provided by the [`IntoIterator`] trait).
-///
-/// [`IntoIterator`]: std::iter::IntoIterator
-// We can't use a generic type, and due to the use of closures, we
-// can't write down the concrete type.  So, just use a Box.
-pub struct IntoIter(Box<dyn Iterator<Item=Packet> + Send + Sync>);
-assert_send_and_sync!(IntoIter);
-
-impl Iterator for IntoIter {
-    type Item = Packet;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next()
-    }
-}
-
-impl IntoIterator for Cert
-{
-    type Item = Packet;
-    type IntoIter = IntoIter;
-
-    /// Converts the `Cert` into an iterator over `Packet`s.
-    ///
-    /// If any packets include secret key material, that secret key
-    /// material is included in the resulting iterator.  In contrast,
-    /// when serializing a `Cert`, or converting a cert to packets
-    /// with [`Cert::into_packets2`], the secret key material not
-    /// included.
-    ///
-    /// Note: This will change in sequoia-openpgp version 2, which
-    /// will harmonize the behavior and not include secret key
-    /// material.
-    // XXXv2: Drop the note in the doc comment and mentioned it in the
-    // release notes.
-    fn into_iter(self) -> Self::IntoIter {
-        #[allow(deprecated)]
-        IntoIter(Box::new(self.into_packets()))
     }
 }
 
@@ -3799,17 +3625,9 @@ pub struct ValidCert<'a> {
 }
 assert_send_and_sync!(ValidCert<'_>);
 
-impl<'a> std::ops::Deref for ValidCert<'a> {
-    type Target = Cert;
-
-    fn deref(&self) -> &Self::Target {
-        self.cert
-    }
-}
-
 impl<'a> fmt::Display for ValidCert<'a> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.fingerprint())
+        write!(f, "{}", self.cert().fingerprint())
     }
 }
 
@@ -3856,7 +3674,7 @@ impl<'a> ValidCert<'a> {
     ///
     /// let t = UNIX_EPOCH + Duration::from_secs(1307732220);
     /// #     let (cert, _) =
-    /// #         CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #         CertBuilder::general_purpose(Some("alice@example.org"))
     /// #         .set_creation_time(t)
     /// #         .generate()?;
     /// let vc = cert.with_policy(p, t)?;
@@ -3881,7 +3699,7 @@ impl<'a> ValidCert<'a> {
     /// let p = &StandardPolicy::new();
     ///
     /// #     let (cert, _) =
-    /// #         CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #         CertBuilder::general_purpose(Some("alice@example.org"))
     /// #         .generate()?;
     /// let vc = cert.with_policy(p, None)?;
     /// assert!(std::ptr::eq(vc.policy(), p));
@@ -3907,17 +3725,16 @@ impl<'a> ValidCert<'a> {
     /// use openpgp::policy::{StandardPolicy, NullPolicy};
     ///
     /// # fn main() -> openpgp::Result<()> {
-    /// let sp = &StandardPolicy::new();
-    /// let np = &NullPolicy::new();
-    ///
     /// #     let (cert, _) =
-    /// #         CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #         CertBuilder::general_purpose(Some("alice@example.org"))
     /// #         .generate()?;
+    /// let sp = &StandardPolicy::new();
     /// let vc = cert.with_policy(sp, None)?;
     ///
     /// // ...
     ///
     /// // Now with a different policy.
+    /// let np = unsafe { &NullPolicy::new() };
     /// let vc = vc.with_policy(np, None)?;
     /// #     Ok(())
     /// # }
@@ -3933,9 +3750,9 @@ impl<'a> ValidCert<'a> {
     /// reference time.
     ///
     /// Subpackets on direct key signatures apply to all components of
-    /// the certificate, cf. [Section 5.2.3.3 of RFC 4880].
+    /// the certificate, cf. [Section 5.2.3.10 of RFC 9580].
     ///
-    /// [Section 5.2.3.3 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-5.2.3.3
+    /// [Section 5.2.3.10 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.10
     ///
     /// # Examples
     ///
@@ -3996,7 +3813,7 @@ impl<'a> ValidCert<'a> {
     /// let p = &StandardPolicy::new();
     ///
     /// let (cert, rev) =
-    ///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///     CertBuilder::general_purpose(Some("alice@example.org"))
     ///     .generate()?;
     ///
     /// // Not revoked.
@@ -4005,7 +3822,7 @@ impl<'a> ValidCert<'a> {
     ///
     /// // Merge the revocation certificate.  `cert` is now considered
     /// // to be revoked.
-    /// let cert = cert.insert_packets(rev.clone())?;
+    /// let cert = cert.insert_packets(rev.clone())?.0;
     /// assert_eq!(cert.with_policy(p, None)?.revocation_status(),
     ///            RevocationStatus::Revoked(vec![&rev.into()]));
     /// #     Ok(())
@@ -4015,7 +3832,7 @@ impl<'a> ValidCert<'a> {
         self.cert.revocation_status(self.policy, self.time)
     }
 
-    /// Returns whether or not the certificate is alive at the
+    /// Returns whether the certificate is alive at the
     /// reference time.
     ///
     /// A certificate is considered to be alive at time `t` if the
@@ -4091,7 +3908,7 @@ impl<'a> ValidCert<'a> {
     /// #
     /// let primary = vc.primary_key();
     /// // The certificate's fingerprint *is* the primary key's fingerprint.
-    /// assert_eq!(vc.fingerprint(), primary.fingerprint());
+    /// assert_eq!(vc.cert().fingerprint(), primary.key().fingerprint());
     /// # Ok(()) }
     pub fn primary_key(&self)
         -> ValidPrimaryKeyAmalgamation<'a, key::PublicParts>
@@ -4173,7 +3990,7 @@ impl<'a> ValidCert<'a> {
     /// (currently, we order the value of the User IDs
     /// lexographically, but you shouldn't rely on this).
     ///
-    /// [marked as being the primary User ID]: https://tools.ietf.org/html/rfc4880#section-5.2.3.19
+    /// [marked as being the primary User ID]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.27
     ///
     /// # Examples
     ///
@@ -4200,7 +4017,7 @@ impl<'a> ValidCert<'a> {
     /// // There is only one User ID.  It must be the primary User ID.
     /// let vc = cert.with_policy(p, t1)?;
     /// let alice = vc.primary_userid().unwrap();
-    /// assert_eq!(alice.value(), b"Alice");
+    /// assert_eq!(alice.userid().value(), b"Alice");
     /// // By default, the primary User ID flag is set.
     /// assert!(alice.binding_signature().primary_userid().is_some());
     ///
@@ -4214,13 +4031,13 @@ impl<'a> ValidCert<'a> {
     ///     .set_primary_userid(false)?;
     /// let bob: UserID = "Bob".into();
     /// let sig = bob.bind(&mut signer, &cert, sig)?;
-    /// let cert = cert.insert_packets(vec![Packet::from(bob), sig.into()])?;
+    /// let cert = cert.insert_packets(vec![Packet::from(bob), sig.into()])?.0;
     /// # assert_eq!(cert.userids().count(), 2);
     ///
     /// // Alice should still be the primary User ID, because it has the
     /// // primary User ID flag set.
     /// let alice = cert.with_policy(p, t2)?.primary_userid().unwrap();
-    /// assert_eq!(alice.value(), b"Alice");
+    /// assert_eq!(alice.userid().value(), b"Alice");
     ///
     ///
     /// // Add another User ID, whose binding signature's creation
@@ -4229,13 +4046,13 @@ impl<'a> ValidCert<'a> {
     ///    .set_signature_creation_time(t2)?;
     /// let carol: UserID = "Carol".into();
     /// let sig = carol.bind(&mut signer, &cert, sig)?;
-    /// let cert = cert.insert_packets(vec![Packet::from(carol), sig.into()])?;
+    /// let cert = cert.insert_packets(vec![Packet::from(carol), sig.into()])?.0;
     /// # assert_eq!(cert.userids().count(), 3);
     ///
     /// // It should now be the primary User ID, because it is the
     /// // newest User ID with the primary User ID bit is set.
     /// let carol = cert.with_policy(p, t2)?.primary_userid().unwrap();
-    /// assert_eq!(carol.value(), b"Carol");
+    /// assert_eq!(carol.userid().value(), b"Carol");
     /// # Ok(()) }
     pub fn primary_userid(&self) -> Result<ValidUserIDAmalgamation<'a>>
     {
@@ -4260,7 +4077,7 @@ impl<'a> ValidCert<'a> {
     /// # let t1 = t0 + time::Duration::from_secs(1);
     /// # let t2 = t1 + time::Duration::from_secs(1);
     /// # let (cert, _) =
-    /// #     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #     CertBuilder::general_purpose(Some("alice@example.org"))
     /// #     .set_creation_time(t0)
     /// #     .generate()?;
     /// // `cert` was created at t0.  Add a second User ID at t1.
@@ -4279,7 +4096,7 @@ impl<'a> ValidCert<'a> {
     /// let binding = userid.bind(&mut signer, &cert, sig)?;
     /// // Merge it.
     /// let cert = cert.insert_packets(
-    ///     vec![Packet::from(userid), binding.into()])?;
+    ///     vec![Packet::from(userid), binding.into()])?.0;
     ///
     /// // At t0, the new User ID is not yet valid (it doesn't have a
     /// // binding signature that is live at t0).  Thus, it is not
@@ -4320,11 +4137,11 @@ impl<'a> ValidCert<'a> {
     /// let p = &StandardPolicy::new();
     ///
     /// # let (cert, _) =
-    /// #     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #     CertBuilder::general_purpose(Some("alice@example.org"))
     /// #     .generate()?;
     /// let vc = cert.with_policy(p, None)?;
     /// let ua = vc.primary_user_attribute();
-    /// # // We don't have an user attributes.  So, this should return an
+    /// # // We don't have a user attributes.  So, this should return an
     /// # // error.
     /// # assert!(ua.is_err());
     /// #     Ok(())
@@ -4354,7 +4171,7 @@ impl<'a> ValidCert<'a> {
     /// let p = &StandardPolicy::new();
     ///
     /// # let (cert, _) =
-    /// #     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    /// #     CertBuilder::general_purpose(Some("alice@example.org"))
     /// #     .generate()?;
     /// #
     /// # // Create some user attribute. Doctests do not pass cfg(test),
@@ -4363,7 +4180,7 @@ impl<'a> ValidCert<'a> {
     /// # let ua = UserAttribute::new(&[sp]);
     /// #
     /// // Add a User Attribute without a self-signature to the certificate.
-    /// let cert = cert.insert_packets(ua)?;
+    /// let cert = cert.insert_packets(ua)?.0;
     /// assert_eq!(cert.user_attributes().count(), 1);
     ///
     /// // Without a self-signature, it is definitely not valid.
@@ -4403,27 +4220,112 @@ impl<'a> ValidCert<'a> {
     /// let p = &StandardPolicy::new();
     ///
     /// let (alice, _) =
-    ///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///     CertBuilder::general_purpose(Some("alice@example.org"))
     ///     .generate()?;
     /// // Make Alice a designated revoker for Bob.
     /// let (bob, _) =
-    ///     CertBuilder::general_purpose(None, Some("bob@example.org"))
+    ///     CertBuilder::general_purpose(Some("bob@example.org"))
     ///     .set_revocation_keys(vec![(&alice).into()])
     ///     .generate()?;
     ///
     /// // Make sure Alice is listed as a designated revoker for Bob.
-    /// assert_eq!(bob.with_policy(p, None)?.revocation_keys(None)
+    /// assert_eq!(bob.with_policy(p, None)?.revocation_keys()
     ///            .collect::<Vec<&RevocationKey>>(),
     ///            vec![&(&alice).into()]);
     /// # Ok(()) }
     /// ```
-    pub fn revocation_keys<P>(&self, policy: P)
-        -> Box<dyn Iterator<Item = &'a RevocationKey> + 'a>
-    where
-        P: Into<Option<&'a dyn Policy>>,
+    pub fn revocation_keys(&self)
+        -> impl Iterator<Item = &'a RevocationKey> + 'a
     {
-        self.cert.revocation_keys(
-            policy.into().unwrap_or_else(|| self.policy()))
+        self.cert.revocation_keys(self.policy())
+    }
+
+    /// Returns the certificate's fingerprint as a `KeyHandle`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use sequoia_openpgp as openpgp;
+    /// # use openpgp::cert::prelude::*;
+    /// # use openpgp::KeyHandle;
+    /// # use openpgp::policy::StandardPolicy;
+    /// #
+    /// # fn main() -> openpgp::Result<()> {
+    /// let p = &StandardPolicy::new();
+    ///
+    /// # let (cert, _) =
+    /// #     CertBuilder::general_purpose(Some("alice@example.org"))
+    /// #     .generate()?;
+    /// #
+    /// println!("{}", cert.with_policy(p, None)?.key_handle());
+    ///
+    /// // This always returns a fingerprint.
+    /// match cert.with_policy(p, None)?.key_handle() {
+    ///     KeyHandle::Fingerprint(_) => (),
+    ///     KeyHandle::KeyID(_) => unreachable!(),
+    /// }
+    /// #
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn key_handle(&self) -> KeyHandle {
+        self.cert().key_handle()
+    }
+
+    /// Returns the certificate's fingerprint.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use sequoia_openpgp as openpgp;
+    /// # use openpgp::cert::prelude::*;
+    /// # use openpgp::policy::StandardPolicy;
+    /// #
+    /// # fn main() -> openpgp::Result<()> {
+    /// let p = &StandardPolicy::new();
+    ///
+    /// # let (cert, _) =
+    /// #     CertBuilder::general_purpose(Some("alice@example.org"))
+    /// #     .generate()?;
+    /// #
+    /// println!("{}", cert.with_policy(p, None)?.fingerprint());
+    /// #
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn fingerprint(&self) -> Fingerprint {
+        self.cert().fingerprint()
+    }
+
+    /// Returns the certificate's Key ID.
+    ///
+    /// As a general rule of thumb, you should prefer the fingerprint
+    /// as it is possible to create keys with a colliding Key ID using
+    /// a [birthday attack].
+    ///
+    /// [birthday attack]: https://nullprogram.com/blog/2019/07/22/
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use sequoia_openpgp as openpgp;
+    /// # use openpgp::cert::prelude::*;
+    /// # use openpgp::policy::StandardPolicy;
+    /// #
+    /// # fn main() -> openpgp::Result<()> {
+    /// let p = &StandardPolicy::new();
+    ///
+    /// # let (cert, _) =
+    /// #     CertBuilder::general_purpose(Some("alice@example.org"))
+    /// #     .generate()?;
+    /// #
+    /// println!("{}", cert.with_policy(p, None)?.keyid());
+    /// #
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn keyid(&self) -> KeyID {
+        self.cert().keyid()
     }
 }
 
@@ -4436,6 +4338,7 @@ macro_rules! impl_pref {
             // look on the primary User ID and then fall back to the
             // direct key signature.  We need to be careful to handle
             // the case where there are no User IDs.
+            #[allow(deprecated)]
             if let Ok(u) = self.primary_userid() {
                 u.$subpacket()
             } else if let Ok(sig) = self.direct_key_signature() {
@@ -4453,7 +4356,7 @@ impl<'a> Preferences<'a> for ValidCert<'a>
     impl_pref!(preferred_symmetric_algorithms, &'a [SymmetricAlgorithm]);
     impl_pref!(preferred_hash_algorithms, &'a [HashAlgorithm]);
     impl_pref!(preferred_compression_algorithms, &'a [CompressionAlgorithm]);
-    impl_pref!(preferred_aead_algorithms, &'a [AEADAlgorithm]);
+    impl_pref!(preferred_aead_ciphersuites, &'a [(SymmetricAlgorithm, AEADAlgorithm)]);
     impl_pref!(key_server_preferences, KeyServerPreferences);
     impl_pref!(preferred_key_server, &'a [u8]);
     impl_pref!(policy_uri, &'a [u8]);
@@ -4464,6 +4367,7 @@ impl<'a> Preferences<'a> for ValidCert<'a>
 mod test {
     use std::convert::TryInto;
 
+    use crate::crypto::PublicKeyAlgorithm;
     use crate::serialize::Serialize;
     use crate::policy::StandardPolicy as P;
     use crate::types::Curve;
@@ -4510,8 +4414,8 @@ mod test {
             assert_eq!(cert.userids.len(), 1);
             assert_eq!(cert.userids[0].userid().value(),
                        &b"Testy McTestface <testy@example.org>"[..]);
-            assert_eq!(cert.userids[0].self_signatures2().count(), 1);
-            assert_eq!(cert.userids[0].self_signatures2().next().unwrap()
+            assert_eq!(cert.userids[0].self_signatures().count(), 1);
+            assert_eq!(cert.userids[0].self_signatures().next().unwrap()
                        .digest_prefix(),
                        &[ 0xc6, 0x8f ]);
             assert_eq!(cert.user_attributes.len(), 0);
@@ -4533,8 +4437,8 @@ mod test {
             assert_eq!(cert.userids.len(), 1, "number of userids");
             assert_eq!(cert.userids[0].userid().value(),
                        &b"Testy McTestface <testy@example.org>"[..]);
-            assert_eq!(cert.userids[0].self_signatures2().count(), 1);
-            assert_eq!(cert.userids[0].self_signatures2().next().unwrap()
+            assert_eq!(cert.userids[0].self_signatures().count(), 1);
+            assert_eq!(cert.userids[0].self_signatures().next().unwrap()
                        .digest_prefix(),
                        &[ 0xc6, 0x8f ]);
 
@@ -4543,7 +4447,7 @@ mod test {
             assert_eq!(cert.subkeys.len(), 1, "number of subkeys");
             assert_eq!(cert.subkeys[0].key().creation_time(),
                        Timestamp::from(1511355130).into());
-            assert_eq!(cert.subkeys[0].self_signatures2().next().unwrap()
+            assert_eq!(cert.subkeys[0].self_signatures().next().unwrap()
                        .digest_prefix(),
                        &[ 0xb7, 0xb9 ]);
 
@@ -4559,8 +4463,8 @@ mod test {
             assert_eq!(cert.userids.len(), 1, "number of userids");
             assert_eq!(cert.userids[0].userid().value(),
                        &b"Testy McTestface <testy@example.org>"[..]);
-            assert_eq!(cert.userids[0].self_signatures2().count(), 1);
-            assert_eq!(cert.userids[0].self_signatures2().next().unwrap()
+            assert_eq!(cert.userids[0].self_signatures().count(), 1);
+            assert_eq!(cert.userids[0].self_signatures().next().unwrap()
                        .digest_prefix(),
                        &[ 0xc6, 0x8f ]);
 
@@ -4585,7 +4489,7 @@ mod test {
     #[test]
     fn merge() {
         use crate::tests::key;
-        let cert_base = Cert::from_bytes(key("bannon-base.gpg")).unwrap();
+        let cert_base = Cert::from_bytes(key("bannon-base.pgp")).unwrap();
 
         // When we merge it with itself, we should get the exact same
         // thing.
@@ -4593,18 +4497,18 @@ mod test {
         assert_eq!(cert_base, merged);
 
         let cert_add_uid_1
-            = Cert::from_bytes(key("bannon-add-uid-1-whitehouse.gov.gpg"))
+            = Cert::from_bytes(key("bannon-add-uid-1-whitehouse.gov.pgp"))
                 .unwrap();
         let cert_add_uid_2
-            = Cert::from_bytes(key("bannon-add-uid-2-fox.com.gpg"))
+            = Cert::from_bytes(key("bannon-add-uid-2-fox.com.pgp"))
                 .unwrap();
         // Duplicate user id, but with a different self-sig.
         let cert_add_uid_3
-            = Cert::from_bytes(key("bannon-add-uid-3-whitehouse.gov-dup.gpg"))
+            = Cert::from_bytes(key("bannon-add-uid-3-whitehouse.gov-dup.pgp"))
                 .unwrap();
 
         let cert_all_uids
-            = Cert::from_bytes(key("bannon-all-uids.gpg"))
+            = Cert::from_bytes(key("bannon-all-uids.pgp"))
             .unwrap();
         // We have four User ID packets, but one has the same User ID,
         // just with a different self-signature.
@@ -4624,14 +4528,14 @@ mod test {
         assert_eq!(cert_all_uids, merged);
 
         let cert_add_subkey_1
-            = Cert::from_bytes(key("bannon-add-subkey-1.gpg")).unwrap();
+            = Cert::from_bytes(key("bannon-add-subkey-1.pgp")).unwrap();
         let cert_add_subkey_2
-            = Cert::from_bytes(key("bannon-add-subkey-2.gpg")).unwrap();
+            = Cert::from_bytes(key("bannon-add-subkey-2.pgp")).unwrap();
         let cert_add_subkey_3
-            = Cert::from_bytes(key("bannon-add-subkey-3.gpg")).unwrap();
+            = Cert::from_bytes(key("bannon-add-subkey-3.pgp")).unwrap();
 
         let cert_all_subkeys
-            = Cert::from_bytes(key("bannon-all-subkeys.gpg")).unwrap();
+            = Cert::from_bytes(key("bannon-all-subkeys.pgp")).unwrap();
 
         // Merge the first user, then the second, then the third.
         let merged = cert_base.clone().merge_public_and_secret(cert_add_subkey_1.clone()).unwrap()
@@ -4659,7 +4563,7 @@ mod test {
         assert_eq!(cert_all_subkeys, merged);
 
         let cert_all
-            = Cert::from_bytes(key("bannon-all-uids-subkeys.gpg"))
+            = Cert::from_bytes(key("bannon-all-uids-subkeys.pgp"))
             .unwrap();
 
         // Merge all the subkeys with all the uids.
@@ -4687,33 +4591,33 @@ mod test {
 
         // Certifications.
         let cert_donald_signs_base
-            = Cert::from_bytes(key("bannon-the-donald-signs-base.gpg"))
+            = Cert::from_bytes(key("bannon-the-donald-signs-base.pgp"))
             .unwrap();
         let cert_donald_signs_all
-            = Cert::from_bytes(key("bannon-the-donald-signs-all-uids.gpg"))
+            = Cert::from_bytes(key("bannon-the-donald-signs-all-uids.pgp"))
             .unwrap();
         let cert_ivanka_signs_base
-            = Cert::from_bytes(key("bannon-ivanka-signs-base.gpg"))
+            = Cert::from_bytes(key("bannon-ivanka-signs-base.pgp"))
             .unwrap();
         let cert_ivanka_signs_all
-            = Cert::from_bytes(key("bannon-ivanka-signs-all-uids.gpg"))
+            = Cert::from_bytes(key("bannon-ivanka-signs-all-uids.pgp"))
             .unwrap();
 
         assert!(cert_donald_signs_base.userids.len() == 1);
-        assert!(cert_donald_signs_base.userids[0].self_signatures2().count() == 1);
+        assert!(cert_donald_signs_base.userids[0].self_signatures().count() == 1);
         assert!(cert_base.userids[0].certifications.is_empty());
         assert!(cert_donald_signs_base.userids[0].certifications.len() == 1);
 
         let merged = cert_donald_signs_base.clone()
             .merge_public_and_secret(cert_ivanka_signs_base.clone()).unwrap();
         assert!(merged.userids.len() == 1);
-        assert!(merged.userids[0].self_signatures2().count() == 1);
+        assert!(merged.userids[0].self_signatures().count() == 1);
         assert!(merged.userids[0].certifications.len() == 2);
 
         let merged = cert_donald_signs_base.clone()
             .merge_public_and_secret(cert_donald_signs_all.clone()).unwrap();
         assert!(merged.userids.len() == 3);
-        assert!(merged.userids[0].self_signatures2().count() == 1);
+        assert!(merged.userids[0].self_signatures().count() == 1);
         // There should be two certifications from the Donald on the
         // first user id.
         assert!(merged.userids[0].certifications.len() == 2);
@@ -4725,7 +4629,7 @@ mod test {
             .merge_public_and_secret(cert_ivanka_signs_base.clone()).unwrap()
             .merge_public_and_secret(cert_ivanka_signs_all.clone()).unwrap();
         assert!(merged.userids.len() == 3);
-        assert!(merged.userids[0].self_signatures2().count() == 1);
+        assert!(merged.userids[0].self_signatures().count() == 1);
         // There should be two certifications from each of the Donald
         // and Ivanka on the first user id, and one each on the rest.
         assert!(merged.userids[0].certifications.len() == 4);
@@ -4743,7 +4647,7 @@ mod test {
             .merge_public_and_secret(cert_donald_signs_all.clone()).unwrap()
             .merge_public_and_secret(cert_ivanka_signs_all.clone()).unwrap();
         assert!(merged.userids.len() == 3);
-        assert!(merged.userids[0].self_signatures2().count() == 1);
+        assert!(merged.userids[0].self_signatures().count() == 1);
         // There should be two certifications from each of the Donald
         // and Ivanka on the first user id, and one each on the rest.
         assert!(merged.userids[0].certifications.len() == 4);
@@ -4753,7 +4657,7 @@ mod test {
 
     #[test]
     fn out_of_order_self_sigs_test() {
-        // neal-out-of-order.pgp contains all of the self-signatures,
+        // neal-out-of-order.pgp contains all the self-signatures,
         // but some are out of order.  The canonicalization step
         // should reorder them.
         //
@@ -4796,7 +4700,7 @@ mod test {
             .unwrap();
 
         let mut userids = cert.userids()
-            .map(|u| String::from_utf8_lossy(u.value()).into_owned())
+            .map(|u| u.userid().to_string())
             .collect::<Vec<String>>();
         userids.sort();
 
@@ -4819,13 +4723,13 @@ mod test {
                       "C2B819056C652598".parse().ok(),
                    ]);
 
-        // DKG's key has all of the self-signatures moved to the last
+        // DKG's key has all the self-signatures moved to the last
         // subkey; all user ids/user attributes/subkeys have nothing.
         let cert =
             Cert::from_bytes(crate::tests::key("dkg-sigs-out-of-order.pgp")).unwrap();
 
         let mut userids = cert.userids()
-            .map(|u| String::from_utf8_lossy(u.value()).into_owned())
+            .map(|u| u.userid().to_string())
             .collect::<Vec<String>>();
         userids.sort();
 
@@ -4868,32 +4772,32 @@ mod test {
         // v3 primary keys are not supported.
 
         let cert = Cert::from_bytes(crate::tests::key("john-v3.pgp"));
-        assert_match!(Error::UnsupportedCert2(..)
+        assert_match!(Error::UnsupportedCert(..)
                       = cert.err().unwrap().downcast::<Error>().unwrap());
 
         let cert = Cert::from_bytes(crate::tests::key("john-v3-secret.pgp"));
-        assert_match!(Error::UnsupportedCert2(..)
+        assert_match!(Error::UnsupportedCert(..)
                       = cert.err().unwrap().downcast::<Error>().unwrap());
 
         // Lutz's key is a v3 key.
-        let cert = Cert::from_bytes(crate::tests::key("lutz.gpg"));
-        assert_match!(Error::UnsupportedCert2(..)
+        let cert = Cert::from_bytes(crate::tests::key("lutz.pgp"));
+        assert_match!(Error::UnsupportedCert(..)
                       = cert.err().unwrap().downcast::<Error>().unwrap());
 
         // v3 certifications are not supported
 
         // dkg's includes some v3 signatures.
-        let cert = Cert::from_bytes(crate::tests::key("dkg.gpg"));
-        assert!(cert.is_ok(), "dkg.gpg: {:?}", cert);
+        let cert = Cert::from_bytes(crate::tests::key("dkg.pgp"));
+        assert!(cert.is_ok(), "dkg.pgp: {:?}", cert);
     }
 
     #[test]
     fn keyring_with_v3_public_keys() {
-        let dkg = crate::tests::key("dkg.gpg");
-        let lutz = crate::tests::key("lutz.gpg");
+        let dkg = crate::tests::key("dkg.pgp");
+        let lutz = crate::tests::key("lutz.pgp");
 
         let cert = Cert::from_bytes(dkg);
-        assert!(cert.is_ok(), "dkg.gpg: {:?}", cert);
+        assert!(cert.is_ok(), "dkg.pgp: {:?}", cert);
 
         // Keyring with two good keys
         let mut combined = vec![];
@@ -5015,9 +4919,9 @@ mod test {
         assert_eq!(rev.len(), 1);
         assert_eq!(rev[0].tag(), Tag::Signature);
 
-        let packets_pre_merge = cert.clone().into_packets2().count();
-        let cert = cert.insert_packets(rev).unwrap();
-        let packets_post_merge = cert.clone().into_packets2().count();
+        let packets_pre_merge = cert.clone().into_packets().count();
+        let cert = cert.insert_packets(rev).unwrap().0;
+        let packets_post_merge = cert.clone().into_packets().count();
         assert_eq!(packets_post_merge, packets_pre_merge + 1);
     }
 
@@ -5028,9 +4932,9 @@ mod test {
         use crate::packet::signature::subpacket::Subpacket;
         use crate::packet::signature::subpacket::SubpacketValue;
 
-        let (cert, _) = CertBuilder::general_purpose(None, Some("Test"))
+        let (cert, _) = CertBuilder::general_purpose(Some("Test"))
             .generate()?;
-        let packets = cert.clone().into_packets2().count();
+        let packets = cert.clone().into_packets().count();
 
         // Merge a signature with different unhashed subpacket areas.
         // Make sure only the last variant is merged.
@@ -5052,58 +4956,58 @@ mod test {
         sig_b.unhashed_area_mut().add(b)?;
 
         // Insert sig_a, make sure it (and it alone) appears.
-        let cert2 = cert.clone().insert_packets(sig_a.clone())?;
+        let cert2 = cert.clone().insert_packets(sig_a.clone())?.0;
         let mut sigs = cert2.primary_key().self_signatures();
         assert_eq!(sigs.next(), Some(&sig_a));
         assert!(sigs.next().is_none());
-        assert_eq!(cert2.clone().into_packets2().count(), packets);
+        assert_eq!(cert2.clone().into_packets().count(), packets);
 
         // Insert sig_b, make sure it (and it alone) appears.
-        let cert2 = cert.clone().insert_packets(sig_b.clone())?;
+        let cert2 = cert.clone().insert_packets(sig_b.clone())?.0;
         let mut sigs = cert2.primary_key().self_signatures();
         assert_eq!(sigs.next(), Some(&sig_b));
         assert!(sigs.next().is_none());
-        assert_eq!(cert2.clone().into_packets2().count(), packets);
+        assert_eq!(cert2.clone().into_packets().count(), packets);
 
         // Insert sig_a and sig_b.  Make sure sig_b (and it alone)
         // appears.
         let cert2 = cert.clone().insert_packets(
-            vec![ sig_a.clone(), sig_b.clone() ])?;
+            vec![ sig_a.clone(), sig_b.clone() ])?.0;
         let mut sigs = cert2.primary_key().self_signatures();
         assert_eq!(sigs.next(), Some(&sig_b));
         assert!(sigs.next().is_none());
-        assert_eq!(cert2.clone().into_packets2().count(), packets);
+        assert_eq!(cert2.clone().into_packets().count(), packets);
 
         // Insert sig_b and sig_a.  Make sure sig_a (and it alone)
         // appears.
         let cert2 = cert.clone().insert_packets(
-            vec![ sig_b.clone(), sig_a.clone() ])?;
+            vec![ sig_b.clone(), sig_a.clone() ])?.0;
         let mut sigs = cert2.primary_key().self_signatures();
         assert_eq!(sigs.next(), Some(&sig_a));
         assert!(sigs.next().is_none());
-        assert_eq!(cert2.clone().into_packets2().count(), packets);
+        assert_eq!(cert2.clone().into_packets().count(), packets);
 
         Ok(())
     }
 
     #[test]
     fn insert_packets_add_userid() -> Result<()> {
-        let (cert, _) = CertBuilder::general_purpose(None, Some("a"))
+        let (cert, _) = CertBuilder::general_purpose(Some("a"))
             .generate()?;
-        let packets = cert.clone().into_packets2().count();
+        let packets = cert.clone().into_packets().count();
 
         let uid_a = UserID::from("a");
         let uid_b = UserID::from("b");
 
         // Insert a, make sure it appears once.
-        let cert2 = cert.clone().insert_packets(uid_a.clone())?;
+        let cert2 = cert.clone().insert_packets(uid_a.clone())?.0;
         let mut uids = cert2.userids();
         assert_eq!(uids.next().unwrap().userid(), &uid_a);
         assert!(uids.next().is_none());
-        assert_eq!(cert2.clone().into_packets2().count(), packets);
+        assert_eq!(cert2.clone().into_packets().count(), packets);
 
         // Insert b, make sure it also appears.
-        let cert2 = cert.clone().insert_packets(uid_b.clone())?;
+        let cert2 = cert.clone().insert_packets(uid_b.clone())?.0;
         let mut uids: Vec<UserID>
             = cert2.userids().map(|ua| ua.userid().clone()).collect();
         uids.sort();
@@ -5111,7 +5015,7 @@ mod test {
         assert_eq!(uids.next().unwrap(), &uid_a);
         assert_eq!(uids.next().unwrap(), &uid_b);
         assert!(uids.next().is_none());
-        assert_eq!(cert2.clone().into_packets2().count(), packets + 1);
+        assert_eq!(cert2.clone().into_packets().count(), packets + 1);
 
         Ok(())
     }
@@ -5121,41 +5025,40 @@ mod test {
         use crate::crypto::Password;
 
         let (cert, _) = CertBuilder::new().generate()?;
-        let packets = cert.clone().into_packets2().count();
+        let packets = cert.clone().into_packets().count();
         assert_eq!(cert.keys().count(), 1);
 
-        let key = cert.keys().secret().next().unwrap().key();
+        let key = cert.keys().secret().next().unwrap().key()
+            .role_as_primary();
         assert!(key.has_secret());
-        let key_a = key.clone().encrypt_secret(&Password::from("a"))?
-            .role_into_primary();
-        let key_b = key.clone().encrypt_secret(&Password::from("b"))?
-            .role_into_primary();
+        let key_a = key.clone().encrypt_secret(&Password::from("a"))?;
+        let key_b = key.clone().encrypt_secret(&Password::from("b"))?;
 
         // Insert variant a.
-        let cert2 = cert.clone().insert_packets(key_a.clone())?;
+        let cert2 = cert.clone().insert_packets(key_a.clone())?.0;
         assert_eq!(cert2.primary_key().key().parts_as_secret().unwrap(),
                    &key_a);
-        assert_eq!(cert2.clone().into_packets2().count(), packets);
+        assert_eq!(cert2.clone().into_packets().count(), packets);
 
         // Insert variant b.
-        let cert2 = cert.clone().insert_packets(key_b.clone())?;
+        let cert2 = cert.clone().insert_packets(key_b.clone())?.0;
         assert_eq!(cert2.primary_key().key().parts_as_secret().unwrap(),
                    &key_b);
-        assert_eq!(cert2.clone().into_packets2().count(), packets);
+        assert_eq!(cert2.clone().into_packets().count(), packets);
 
         // Insert variant a then b.  We should keep b.
         let cert2 = cert.clone().insert_packets(
-            vec![ key_a.clone(), key_b.clone() ])?;
+            vec![ key_a.clone(), key_b.clone() ])?.0;
         assert_eq!(cert2.primary_key().key().parts_as_secret().unwrap(),
                    &key_b);
-        assert_eq!(cert2.clone().into_packets2().count(), packets);
+        assert_eq!(cert2.clone().into_packets().count(), packets);
 
         // Insert variant b then a.  We should keep a.
         let cert2 = cert.clone().insert_packets(
-            vec![ key_b.clone(), key_a.clone() ])?;
+            vec![ key_b.clone(), key_a.clone() ])?.0;
         assert_eq!(cert2.primary_key().key().parts_as_secret().unwrap(),
                    &key_a);
-        assert_eq!(cert2.clone().into_packets2().count(), packets);
+        assert_eq!(cert2.clone().into_packets().count(), packets);
 
         Ok(())
     }
@@ -5164,7 +5067,7 @@ mod test {
     fn set_validity_period() {
         let p = &P::new();
 
-        let (cert, _) = CertBuilder::general_purpose(None, Some("Test"))
+        let (cert, _) = CertBuilder::general_purpose(Some("Test"))
             .generate().unwrap();
         assert_eq!(cert.clone().into_packet_pile().children().count(),
                    1 // primary key
@@ -5205,7 +5108,7 @@ mod test {
         }
 
         let (cert, _) = CertBuilder::general_purpose(
-            None, Some(userid1))
+            Some(userid1))
             .add_userid(userid2)
             .generate()?;
         let primary_uid = cert.with_policy(p, None)?.primary_userid()?.userid().clone();
@@ -5262,7 +5165,7 @@ mod test {
         );
     }
     fn check_set_validity_period(policy: &dyn Policy, cert: Cert) -> Cert {
-        let now = cert.primary_key().creation_time();
+        let now = cert.primary_key().key().creation_time();
         let a_sec = time::Duration::new(1, 0);
 
         let expiry_orig = cert.primary_key().with_policy(policy, now).unwrap()
@@ -5443,7 +5346,7 @@ mod test {
     fn revoke() {
         let p = &P::new();
 
-        let (cert, _) = CertBuilder::general_purpose(None, Some("Test"))
+        let (cert, _) = CertBuilder::general_purpose(Some("Test"))
             .generate().unwrap();
         assert_eq!(RevocationStatus::NotAsFarAsWeKnow,
                    cert.revocation_status(p, None));
@@ -5463,12 +5366,12 @@ mod test {
         assert_eq!(sig.issuer_fingerprints().collect::<Vec<_>>(),
                    vec![ &cert.fingerprint() ]);
 
-        let cert = cert.insert_packets(sig).unwrap();
+        let cert = cert.insert_packets(sig).unwrap().0;
         assert_match!(RevocationStatus::Revoked(_) = cert.revocation_status(p, None));
 
 
         // Have other revoke cert.
-        let (other, _) = CertBuilder::general_purpose(None, Some("Test 2"))
+        let (other, _) = CertBuilder::general_purpose(Some("Test 2"))
             .generate().unwrap();
 
         let mut keypair = other.primary_key().key().clone().parts_into_secret()
@@ -5510,7 +5413,7 @@ mod test {
                 .unwrap()
         };
         assert_eq!(sig.typ(), SignatureType::SubkeyRevocation);
-        let cert = cert.insert_packets(sig).unwrap();
+        let cert = cert.insert_packets(sig).unwrap().0;
         assert_eq!(RevocationStatus::NotAsFarAsWeKnow,
                    cert.revocation_status(p, None));
 
@@ -5541,7 +5444,7 @@ mod test {
                 .unwrap()
         };
         assert_eq!(sig.typ(), SignatureType::CertificationRevocation);
-        let cert = cert.insert_packets(sig).unwrap();
+        let cert = cert.insert_packets(sig).unwrap().0;
         assert_eq!(RevocationStatus::NotAsFarAsWeKnow,
                    cert.revocation_status(p, None));
 
@@ -5552,8 +5455,8 @@ mod test {
     #[test]
     fn key_revoked() {
         use crate::types::Features;
-        use crate::packet::key::Key4;
-        use rand::{thread_rng, Rng, distributions::Open01};
+        use crate::packet::key::Key6;
+        use rand::{rng, RngExt, distr::Open01};
 
         let p = &P::new();
 
@@ -5578,7 +5481,7 @@ mod test {
         let t4 = time::UNIX_EPOCH + time::Duration::new(1041375600, 0); // 2003-1-1
 
         let mut key: key::SecretKey
-            = Key4::generate_ecc(true, Curve::Ed25519).unwrap().into();
+            = Key6::generate_ecc(true, Curve::Ed25519).unwrap().into();
         key.set_creation_time(t1).unwrap();
         let mut pair = key.clone().into_keypair().unwrap();
         let (bind1, rev1, bind2, rev2) = {
@@ -5620,10 +5523,10 @@ mod test {
             rev1.into()
         ]).unwrap();
 
-        let f1: f32 = thread_rng().sample(Open01);
-        let f2: f32 = thread_rng().sample(Open01);
-        let f3: f32 = thread_rng().sample(Open01);
-        let f4: f32 = thread_rng().sample(Open01);
+        let f1: f32 = rng().sample(Open01);
+        let f2: f32 = rng().sample(Open01);
+        let f3: f32 = rng().sample(Open01);
+        let f4: f32 = rng().sample(Open01);
         let te1 = t1 - time::Duration::new((60. * 60. * 24. * 300.0 * f1) as u64, 0);
         let t12 = t1 + time::Duration::new((60. * 60. * 24. * 300.0 * f2) as u64, 0);
         let t23 = t2 + time::Duration::new((60. * 60. * 24. * 300.0 * f3) as u64, 0);
@@ -5635,7 +5538,7 @@ mod test {
         assert_eq!(cert.revocation_status(p, t34), RevocationStatus::NotAsFarAsWeKnow);
 
         // Merge in the hard revocation.
-        let cert = cert.insert_packets(rev2).unwrap();
+        let cert = cert.insert_packets(rev2).unwrap().0;
         assert_match!(RevocationStatus::Revoked(_) = cert.revocation_status(p, te1));
         assert_match!(RevocationStatus::Revoked(_) = cert.revocation_status(p, t12));
         assert_match!(RevocationStatus::Revoked(_) = cert.revocation_status(p, t23));
@@ -5829,7 +5732,7 @@ mod test {
             check(p, &cert, false, selfsig0);
             check(p, &cert, false, now);
 
-            // A hard revocation.  Unlike for Certs, this does NOT trumps
+            // A hard revocation.  Unlike for Certs, this does NOT trump
             // everything.
             let cert = cert.merge_public_and_secret(
                 Cert::from_bytes(
@@ -5890,12 +5793,12 @@ mod test {
     // subkeys with and without a private key are merged.
     #[test]
     fn public_private_merge() {
-        let (tsk, _) = CertBuilder::general_purpose(None, Some("foo@example.com"))
+        let (tsk, _) = CertBuilder::general_purpose(Some("foo@example.com"))
             .generate().unwrap();
         // tsk is now a cert, but it still has its private bits.
         assert!(tsk.primary.key().has_secret());
         assert!(tsk.is_tsk());
-        let subkey_count = tsk.subkeys().len();
+        let subkey_count = tsk.subkeys().count();
         assert!(subkey_count > 0);
         assert!(tsk.subkeys().all(|k| k.key().has_secret()));
 
@@ -5913,13 +5816,13 @@ mod test {
         let merge1 = cert.clone().merge_public_and_secret(tsk.clone()).unwrap();
         assert!(merge1.is_tsk());
         assert!(merge1.primary.key().has_secret());
-        assert_eq!(merge1.subkeys().len(), subkey_count);
+        assert_eq!(merge1.subkeys().count(), subkey_count);
         assert!(merge1.subkeys().all(|k| k.key().has_secret()));
 
         let merge2 = tsk.clone().merge_public_and_secret(cert.clone()).unwrap();
         assert!(merge2.is_tsk());
         assert!(merge2.primary.key().has_secret());
-        assert_eq!(merge2.subkeys().len(), subkey_count);
+        assert_eq!(merge2.subkeys().count(), subkey_count);
         assert!(merge2.subkeys().all(|k| k.key().has_secret()));
     }
 
@@ -5968,7 +5871,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
             .add_transport_encryption_subkey()
             .add_certification_subkey()
             .generate().unwrap();
-        assert_eq!(cert.subkeys().len(), 2);
+        assert_eq!(cert.subkeys().count(), 2);
         let pile = cert
             .into_packet_pile()
             .into_children()
@@ -5990,7 +5893,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         eprintln!("parse back");
         let cert = Cert::try_from(pile).unwrap();
 
-        assert_eq!(cert.subkeys().len(), 2);
+        assert_eq!(cert.subkeys().count(), 2);
     }
 
     #[test]
@@ -6228,7 +6131,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         // even when there are signatures with the same time.
 
         use crate::types::Features;
-        use crate::packet::key::Key4;
+        use crate::packet::key::Key6;
 
         let p = &P::new();
 
@@ -6241,7 +6144,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         let t4 = time::UNIX_EPOCH + time::Duration::new(1041375600, 0); // 2003-1-1
 
         let mut key: key::SecretKey
-            = Key4::generate_ecc(true, Curve::Ed25519).unwrap().into();
+            = Key6::generate_ecc(true, Curve::Ed25519).unwrap().into();
         key.set_creation_time(t1).unwrap();
         let mut pair = key.clone().into_keypair().unwrap();
         let pk : key::PublicKey = key.clone().into();
@@ -6254,7 +6157,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
                               None,
                               t1).unwrap();
         cert = cert.insert_packets(
-            vec![Packet::from(uid), sig.into()]).unwrap();
+            vec![Packet::from(uid), sig.into()]).unwrap().0;
 
         const N: usize = 5;
         for (t, offset) in &[ (t2, 0), (t4, 0), (t3, 1 * N), (t1, 3 * N) ] {
@@ -6273,10 +6176,10 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
 
                 let binding : Packet = binding.into();
 
-                cert = cert.insert_packets(binding).unwrap();
+                cert = cert.insert_packets(binding).unwrap().0;
                 // A time that matches multiple signatures.
                 let direct_signatures =
-                    cert.primary_key().bundle().self_signatures2()
+                    cert.primary_key().bundle().self_signatures()
                     .collect::<Vec<_>>();
                 assert_eq!(cert.primary_key().with_policy(p, *t).unwrap()
                            .direct_key_signature().ok(),
@@ -6303,6 +6206,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         use crate::packet::signature;
 
         for cs in &[ CipherSuite::Cv25519,
+                     CipherSuite::Cv448,
                      CipherSuite::P256,
                      CipherSuite::P384,
                      CipherSuite::P521,
@@ -6341,7 +6245,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
                     &bob,
                     sig_template).unwrap();
 
-            let bob = bob.insert_packets(alice_certifies_bob.clone()).unwrap();
+            let bob = bob.insert_packets(alice_certifies_bob.clone()).unwrap().0;
 
             // Make sure the certification is merged, and put in the right
             // place.
@@ -6379,9 +6283,9 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         for (i, ka) in cert.clone().keys().secret().enumerate() {
             let key = ka.key().clone().decrypt_secret(&p)?;
             cert = if i == 0 {
-                cert.insert_packets(key.role_into_primary())?
+                cert.insert_packets(key.role_into_primary())?.0
             } else {
-                cert.insert_packets(key.role_into_subordinate())?
+                cert.insert_packets(key.role_into_subordinate())?.0
             };
             assert_eq!(cert.keys().secret().count(), 2);
             assert_eq!(cert.keys().unencrypted_secret().count(), i + 1);
@@ -6393,9 +6297,9 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         for (i, ka) in cert.clone().keys().secret().enumerate() {
             let key = ka.key().clone().encrypt_secret(&p)?;
             cert = if i == 0 {
-                cert.insert_packets(key.role_into_primary())?
+                cert.insert_packets(key.role_into_primary())?.0
             } else {
-                cert.insert_packets(key.role_into_subordinate())?
+                cert.insert_packets(key.role_into_subordinate())?.0
             };
             assert_eq!(cert.keys().secret().count(), 2);
             assert_eq!(cert.keys().unencrypted_secret().count(), 2 - 1 - i);
@@ -6406,17 +6310,18 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         Ok(())
     }
 
-    /// Tests that Cert:.into_packets2() and Cert::serialize(..) agree.
+    /// Tests that Cert:.into_packets() and Cert::serialize(..) agree.
     #[test]
-    fn test_into_packets2() -> Result<()> {
+    fn test_into_packets() -> Result<()> {
         use crate::serialize::SerializeInto;
 
-        let dkg = Cert::from_bytes(crate::tests::key("dkg.gpg"))?;
+        let dkg = Cert::from_bytes(crate::tests::key("dkg.pgp"))?;
         let mut buf = Vec::new();
-        for p in dkg.clone().into_packets2() {
+        for p in dkg.clone().into_packets() {
             p.serialize(&mut buf)?;
         }
         let dkg = dkg.to_vec()?;
+        #[expect(clippy::overly_complex_bool_expr)]
         if false && buf != dkg {
             std::fs::write("/tmp/buf", &buf)?;
             std::fs::write("/tmp/dkg", &dkg)?;
@@ -6430,8 +6335,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         let p = crate::policy::StandardPolicy::new();
 
         let primary: Key<_, key::PrimaryRole> =
-            key::Key4::generate_ecc(true, Curve::Ed25519)?.into();
-        let mut primary_pair = primary.clone().into_keypair()?;
+            key::Key6::generate_ecc(true, Curve::Ed25519)?.into();
         let cert = Cert::try_from(vec![primary.into()])?;
 
         // We now add components without binding signatures.  They
@@ -6440,7 +6344,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
 
         // Add a bare userid.
         let uid = UserID::from("foo@example.org");
-        let cert = cert.insert_packets(uid)?;
+        let cert = cert.insert_packets(uid)?.0;
         assert_eq!(cert.userids().count(), 1);
         assert_eq!(cert.userids().with_policy(&p, None).count(), 0);
 
@@ -6450,15 +6354,15 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
             Subpacket::Image(
                 Image::Private(100, vec![0, 1, 2].into_boxed_slice())),
         ])?;
-        let cert = cert.insert_packets(ua)?;
+        let cert = cert.insert_packets(ua)?.0;
         assert_eq!(cert.user_attributes().count(), 1);
         assert_eq!(cert.user_attributes().with_policy(&p, None).count(), 0);
 
         // Add a bare signing subkey.
         let signing_subkey: Key<_, key::SubordinateRole> =
-            key::Key4::generate_ecc(true, Curve::Ed25519)?.into();
+            key::Key6::generate_ecc(true, Curve::Ed25519)?.into();
         let _signing_subkey_pair = signing_subkey.clone().into_keypair()?;
-        let cert = cert.insert_packets(signing_subkey)?;
+        let cert = cert.insert_packets(signing_subkey)?.0;
         assert_eq!(cert.keys().subkeys().count(), 1);
         assert_eq!(cert.keys().subkeys().with_policy(&p, None).count(), 0);
 
@@ -6466,26 +6370,18 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         let mut fake_key = packet::Unknown::new(
             packet::Tag::PublicSubkey, anyhow::anyhow!("fake key"));
         fake_key.set_body("fake key".into());
-        let fake_binding = signature::SignatureBuilder::new(
-                SignatureType::Unknown(SignatureType::SubkeyBinding.into()))
-            .sign_standalone(&mut primary_pair)?;
-        let cert = cert.insert_packets(vec![Packet::from(fake_key),
-                                           fake_binding.clone().into()])?;
+        let cert = cert.insert_packets(vec![Packet::from(fake_key)])?.0;
         assert_eq!(cert.unknowns().count(), 1);
         assert_eq!(cert.unknowns().next().unwrap().unknown().tag(),
                    packet::Tag::PublicSubkey);
-        assert_eq!(cert.unknowns().next().unwrap().self_signatures().collect::<Vec<_>>(),
-                   vec![&fake_binding]);
 
         Ok(())
     }
 
     #[test]
+    #[allow(deprecated)]
     fn canonicalize_with_v3_sig() -> Result<()> {
-        if ! crate::types::PublicKeyAlgorithm::DSA.is_supported() {
-            eprintln!("Skipping because DSA is not supported");
-            return Ok(());
-        }
+        skip_unless_supported!(crate::types::PublicKeyAlgorithm::DSA);
 
         // This test relies on being able to validate SHA-1
         // signatures.  The standard policy rejects SHA-1.  So, use a
@@ -6527,7 +6423,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
     #[test]
     fn merge_keeps_secrets() -> Result<()> {
         let (cert_s, _) =
-            CertBuilder::general_purpose(None, Some("uid")).generate()?;
+            CertBuilder::general_purpose(Some("uid")).generate()?;
         let cert_p = cert_s.clone().strip_secret_key_material();
 
         // Merge key into cert.
@@ -6547,13 +6443,13 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
     fn merge_prefers_merged_in_secrets() -> Result<()> {
         let pw: crate::crypto::Password = "foo".into();
         let (cert_encrypted_secrets, _) =
-            CertBuilder::general_purpose(None, Some("uid"))
+            CertBuilder::general_purpose(Some("uid"))
             .set_password(Some(pw.clone()))
             .generate()?;
 
         let mut cert_plain_secrets = cert_encrypted_secrets.clone();
         for ka in cert_encrypted_secrets.keys().secret() {
-            assert!(! ka.has_unencrypted_secret());
+            assert!(! ka.key().has_unencrypted_secret());
             let key = ka.key().clone().decrypt_secret(&pw)?;
             assert!(key.has_unencrypted_secret());
 
@@ -6564,21 +6460,21 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
             };
 
             cert_plain_secrets =
-                cert_plain_secrets.insert_packets(vec![key])?;
+                cert_plain_secrets.insert_packets(vec![key])?.0;
         }
         assert!(
-            cert_plain_secrets.keys().all(|ka| ka.has_unencrypted_secret()));
+            cert_plain_secrets.keys().all(|ka| ka.key().has_unencrypted_secret()));
 
         // Merge unencrypted secrets into encrypted secrets.
         let cert = cert_encrypted_secrets.clone().merge_public_and_secret(
             cert_plain_secrets.clone())?;
-        assert!(cert.keys().all(|ka| ka.has_unencrypted_secret()));
+        assert!(cert.keys().all(|ka| ka.key().has_unencrypted_secret()));
 
         // Merge encrypted secrets into unencrypted secrets.
         let cert = cert_plain_secrets.clone().merge_public_and_secret(
             cert_encrypted_secrets.clone())?;
         assert!(cert.keys().all(|ka| ka.has_secret()
-                                && ! ka.has_unencrypted_secret()));
+                                && ! ka.key().has_unencrypted_secret()));
 
         Ok(())
     }
@@ -6587,12 +6483,12 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
     #[test]
     fn canonicalizing_keeps_secrets() -> Result<()> {
         let primary: Key<_, key::PrimaryRole> =
-            key::Key4::generate_ecc(true, Curve::Ed25519)?.into();
+            key::Key6::generate_ecc(true, Curve::Ed25519)?.into();
         let mut primary_pair = primary.clone().into_keypair()?;
         let cert = Cert::try_from(vec![primary.clone().into()])?;
 
         let subkey_sec: Key<_, key::SubordinateRole> =
-            key::Key4::generate_ecc(false, Curve::Cv25519)?.into();
+            key::Key6::generate_ecc(false, Curve::Cv25519)?.into();
         let subkey_pub = subkey_sec.clone().take_secret().0;
         let builder = signature::SignatureBuilder::new(SignatureType::SubkeyBinding)
             .set_key_flags(KeyFlags::empty()
@@ -6630,7 +6526,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
             .generate()?;
         let p = &P::new();
         let cert_at = cert.with_policy(p,
-                                       cert.primary_key().creation_time()
+                                       cert.primary_key().key().creation_time()
                                        + time::Duration::new(300, 0))
             .unwrap();
         assert_eq!(cert_at.userids().count(), 0);
@@ -6645,10 +6541,10 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         let cert = cert.insert_packets(vec![
             Packet::from(uid),
             sig.into(),
-        ])?;
+        ])?.0;
 
         let cert_at = cert.with_policy(p,
-                                       cert.primary_key().creation_time()
+                                       cert.primary_key().key().creation_time()
                                        + time::Duration::new(300, 0))
             .unwrap();
         assert_eq!(cert_at.userids().count(), 1);
@@ -6667,7 +6563,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
 
         let mut p = P::new();
         p.accept_hash(HashAlgorithm::SHA1);
-        let cert_at = cert.with_policy(&p, cert.primary_key().creation_time())
+        let cert_at = cert.with_policy(&p, cert.primary_key().key().creation_time())
             .unwrap();
         assert_eq!(cert_at.userids().count(), 1);
         assert_eq!(cert_at.keys().count(), 1);
@@ -6714,6 +6610,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
     }
 
     #[test]
+    #[allow(deprecated)]
     fn different_preferences() -> Result<()> {
         use crate::cert::Preferences;
         let p = &crate::policy::StandardPolicy::new();
@@ -6745,9 +6642,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
             assert_eq!(userid.preferred_compression_algorithms(),
                        Some(&[ Zlib, BZip2, Zip ][..]));
 
-            #[allow(deprecated)] {
-                assert_eq!(userid.preferred_aead_algorithms(), None);
-            }
+            assert_eq!(userid.preferred_aead_ciphersuites(), None);
 
             // assert_eq!(userid.key_server_preferences(),
             //            Some(KeyServerPreferences::new(&[])));
@@ -6776,9 +6671,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
             assert_eq!(userid.preferred_compression_algorithms(),
                        Some(&[ Zlib, BZip2, Zip ][..]));
 
-            #[allow(deprecated)] {
-                assert_eq!(userid.preferred_aead_algorithms(), None);
-            }
+            assert_eq!(userid.preferred_aead_ciphersuites(), None);
 
             assert_eq!(userid.key_server_preferences(),
                        Some(KeyServerPreferences::new(&[0x80])));
@@ -6796,10 +6689,8 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
                        cert.preferred_hash_algorithms());
             assert_eq!(userid.preferred_compression_algorithms(),
                        cert.preferred_compression_algorithms());
-            #[allow(deprecated)] {
-                assert_eq!(userid.preferred_aead_algorithms(),
-                           cert.preferred_aead_algorithms());
-            }
+            assert_eq!(userid.preferred_aead_ciphersuites(),
+                       cert.preferred_aead_ciphersuites());
             assert_eq!(userid.key_server_preferences(),
                        cert.key_server_preferences());
             assert_eq!(userid.features(),
@@ -6826,9 +6717,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
             assert_eq!(userid.preferred_compression_algorithms(),
                        Some(&[ BZip2, Zlib, Zip ][..]));
 
-            #[allow(deprecated)] {
-                assert_eq!(userid.preferred_aead_algorithms(), None);
-            }
+            assert_eq!(userid.preferred_aead_ciphersuites(), None);
 
             assert_eq!(userid.key_server_preferences(),
                        Some(KeyServerPreferences::new(&[0x80])));
@@ -6908,7 +6797,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
     fn issue_531() -> Result<()> {
         let cert =
             Cert::from_bytes(crate::tests::key("peter-sha1-backsig.pgp"))?;
-        let p = &crate::policy::NullPolicy::new();
+        let p = unsafe { &crate::policy::NullPolicy::new() };
         assert_eq!(cert.with_policy(p, None)?.keys().for_signing().count(), 1);
         let mut p = crate::policy::StandardPolicy::new();
         p.reject_hash(HashAlgorithm::SHA1);
@@ -6922,7 +6811,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
     fn issue_539() -> Result<()> {
         let cert =
             Cert::from_bytes(crate::tests::key("peter-expired-backsig.pgp"))?;
-        let p = &crate::policy::NullPolicy::new();
+        let p = unsafe { &crate::policy::NullPolicy::new() };
         assert_eq!(cert.with_policy(p, None)?.keys().for_signing().count(), 0);
         let p = &crate::policy::StandardPolicy::new();
         assert_eq!(cert.with_policy(p, None)?.keys().for_signing().count(), 0);
@@ -6935,7 +6824,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         use crate::packet::signature::subpacket::*;
 
         let (cert, _) = CertBuilder::general_purpose(
-            None, Some("alice@example.org")).generate().unwrap();
+            Some("alice@example.org")).generate().unwrap();
         assert_eq!(cert.userids().count(), 1);
         assert_eq!(cert.subkeys().count(), 2);
         assert_eq!(cert.unknowns().count(), 0);
@@ -6977,7 +6866,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
     #[test]
     fn missing_backsig_is_bad() -> Result<()> {
         use crate::packet::{
-            key::Key4,
+            key::Key6,
             signature::{
                 SignatureBuilder,
                 subpacket::{Subpacket, SubpacketValue},
@@ -6995,7 +6884,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         if let Some(Packet::Signature(sig)) = pp.path_ref_mut(&[4]) {
             // Add a bogus but plausible embedded signature subpacket.
             let key: key::SecretKey
-                = Key4::generate_ecc(true, Curve::Ed25519)?.into();
+                = Key6::generate_ecc(true, Curve::Ed25519)?.into();
             let mut pair = key.into_keypair()?;
 
             sig.unhashed_area_mut().replace(Subpacket::new(
@@ -7027,7 +6916,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
     #[test]
     fn multiple_embedded_signatures() -> Result<()> {
         use crate::packet::{
-            key::Key4,
+            key::Key6,
             signature::{
                 SignatureBuilder,
                 subpacket::{Subpacket, SubpacketValue},
@@ -7042,7 +6931,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         // Add a bogus but plausible embedded signature subpacket with
         // this key.
         let key: key::SecretKey
-            = Key4::generate_ecc(true, Curve::Ed25519)?.into();
+            = Key6::generate_ecc(true, Curve::Ed25519)?.into();
         let mut pair = key.into_keypair()?;
 
         // Create a malicious cert to merge in.
@@ -7185,7 +7074,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         // Make sure there is a subkey with the same fingerprint as
         // the primary key.
         assert!(cert.keys().subkeys().any(|k| {
-            k.fingerprint() == cert.primary_key().fingerprint()
+            k.key().fingerprint() == cert.primary_key().key().fingerprint()
         }));
 
         // Make sure the self sig is valid, too.
@@ -7193,15 +7082,16 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
 
         let vc = cert.with_policy(p, None)?;
         assert!(vc.keys().subkeys().any(|k| {
-            k.fingerprint() == vc.primary_key().fingerprint()
+            k.key().fingerprint() == vc.primary_key().key().fingerprint()
         }));
 
         Ok(())
     }
 
-    /// Makes sure that attested key signatures are correctly handled.
+    /// Makes sure that certification approval key signatures are
+    /// correctly handled.
     #[test]
-    fn attested_key_signatures() -> Result<()> {
+    fn certificaton_approval_signatures() -> Result<()> {
         use crate::{
             packet::signature::SignatureBuilder,
             types::*,
@@ -7231,18 +7121,18 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
                 SignatureBuilder::new(SignatureType::GenericCertification))?;
         let bob = bob.insert_packets(vec![
             alice_certifies_bob.clone(),
-        ])?;
+        ])?.0;
 
         assert_eq!(bob.with_policy(p, None)?.userids().next().unwrap()
                    .certifications().count(), 1);
         assert_eq!(bob.with_policy(p, None)?.userids().next().unwrap()
-                   .attested_certifications().count(), 0);
+                   .approved_certifications().count(), 0);
 
         // Have Bob attest that certification.
-        #[allow(deprecated)]
         let attestations =
-            bob.userids().next().unwrap().attest_certifications(
+            bob.userids().next().unwrap().approve_of_certifications(
                 p,
+                None,
                 &mut bob_signer,
                 vec![&alice_certifies_bob])?;
         assert_eq!(attestations.len(), 1);
@@ -7250,44 +7140,44 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
 
         let bob = bob.insert_packets(vec![
             attestation.clone(),
-        ])?;
+        ])?.0;
 
         assert_eq!(bob.bad_signatures().count(), 0);
         assert_eq!(bob.userids().next().unwrap().certifications().next(),
                    Some(&alice_certifies_bob));
-        assert_eq!(bob.userids().next().unwrap().bundle().attestations().next().unwrap(),
+        assert_eq!(bob.userids().next().unwrap().bundle().approvals().next().unwrap(),
                    &attestation);
         assert_eq!(bob.with_policy(p, None)?.userids().next().unwrap()
                    .certifications().count(), 1);
         assert_eq!(bob.with_policy(p, None)?.userids().next().unwrap()
-                   .attested_certifications().count(), 1);
+                   .approved_certifications().count(), 1);
 
         // Check that attested key signatures are kept over merges.
         let bob_ = bob.clone().merge_public(bob_pristine.clone())?;
         assert_eq!(bob_.bad_signatures().count(), 0);
         assert_eq!(bob_.userids().next().unwrap().certifications().next(),
                    Some(&alice_certifies_bob));
-        assert_eq!(bob_.userids().next().unwrap().bundle().attestations().next().unwrap(),
+        assert_eq!(bob_.userids().next().unwrap().bundle().approvals().next().unwrap(),
                    &attestation);
         assert_eq!(bob_.with_policy(p, None)?.userids().next().unwrap()
-                   .attested_certifications().count(), 1);
+                   .approved_certifications().count(), 1);
 
         // And the other way around.
         let bob_ = bob_pristine.clone().merge_public(bob.clone())?;
         assert_eq!(bob_.bad_signatures().count(), 0);
         assert_eq!(bob_.userids().next().unwrap().certifications().next(),
                    Some(&alice_certifies_bob));
-        assert_eq!(bob_.userids().next().unwrap().bundle().attestations().next().unwrap(),
+        assert_eq!(bob_.userids().next().unwrap().bundle().approvals().next().unwrap(),
                    &attestation);
         assert_eq!(bob_.with_policy(p, None)?.userids().next().unwrap()
-                   .attested_certifications().count(), 1);
+                   .approved_certifications().count(), 1);
 
         // Have Bob withdraw any prior attestations.
 
-        #[allow(deprecated)]
         let attestations =
-            bob.userids().next().unwrap().attest_certifications(
+            bob.userids().next().unwrap().approve_of_certifications(
                 p,
+                None,
                 &mut bob_signer,
                 &[])?;
         assert_eq!(attestations.len(), 1);
@@ -7295,57 +7185,56 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
 
         let bob = bob.insert_packets(vec![
             attestation.clone(),
-        ])?;
+        ])?.0;
 
         assert_eq!(bob.bad_signatures().count(), 0);
         assert_eq!(bob.userids().next().unwrap().certifications().next(),
                    Some(&alice_certifies_bob));
-        assert_eq!(bob.userids().next().unwrap().bundle().attestations().next().unwrap(),
+        assert_eq!(bob.userids().next().unwrap().bundle().approvals().next().unwrap(),
                    &attestation);
         assert_eq!(bob.with_policy(p, None)?.userids().next().unwrap()
                    .certifications().count(), 1);
         assert_eq!(bob.with_policy(p, None)?.userids().next().unwrap()
-                   .attested_certifications().count(), 0);
+                   .approved_certifications().count(), 0);
 
 
         Ok(())
     }
 
-    /// Makes sure that attested key signatures are correctly handled.
+    /// Makes sure that certification approval key signatures are
+    /// correctly handled.
     #[test]
-    fn attested_key_signatures_dkgpg() -> Result<()> {
+    fn certification_approval_key_signatures_dkgpg() -> Result<()> {
         const DUMP: bool = false;
-        use crate::{
-            crypto::hash::Digest,
-        };
         let p = &crate::policy::StandardPolicy::new();
 
         let test = Cert::from_bytes(crate::tests::key("1pa3pc-dkgpg.pgp"))?;
         assert_eq!(test.bad_signatures().count(), 0);
         assert_eq!(test.userids().next().unwrap().certifications().count(),
                    1);
-        assert_eq!(test.userids().next().unwrap().bundle().attestations().count(),
+        assert_eq!(test.userids().next().unwrap().bundle().approvals().count(),
                    1);
 
         let attestation =
-            test.userids().next().unwrap().bundle().attestations().next().unwrap();
+            test.userids().next().unwrap().bundle().approvals().next().unwrap();
 
         if DUMP {
-            for (i, d) in attestation.attested_certifications()?.enumerate() {
+            for (i, d) in attestation.approved_certifications()?.enumerate() {
                 crate::fmt::hex::Dumper::new(std::io::stderr(), "")
                     .write(d, format!("expected digest {}", i))?;
             }
         }
 
         let digests: std::collections::HashSet<_> =
-            attestation.attested_certifications()?.collect();
+            attestation.approved_certifications()?.collect();
 
         for (i, certification) in
             test.userids().next().unwrap().certifications().enumerate()
         {
             // Hash the certification.
-            let mut h = attestation.hash_algo().context()?;
-            certification.hash_for_confirmation(&mut h);
+            let mut h = attestation.hash_algo().context()?
+                .for_signature(attestation.version());
+            certification.hash_for_confirmation(&mut h)?;
             let digest = h.into_digest()?;
 
             if DUMP {
@@ -7359,18 +7248,19 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         assert_eq!(test.with_policy(p, None)?.userids().next().unwrap()
                    .certifications().count(), 1);
         assert_eq!(test.with_policy(p, None)?.userids().next().unwrap()
-                   .attested_certifications().count(), 1);
+                   .approved_certifications().count(), 1);
 
         Ok(())
     }
 
-    /// Makes sure that attested key signatures are correctly reordered.
+    /// Makes sure that certification approval key signatures are
+    /// correctly reordered.
     #[test]
-    fn attested_key_signature_out_of_order() -> Result<()> {
+    fn certification_approval_key_signature_out_of_order() -> Result<()> {
         let p = &crate::policy::StandardPolicy::new();
 
         let (alice, _) = CertBuilder::general_purpose(
-            None, Some("alice@example.org")).generate().unwrap();
+            Some("alice@example.org")).generate().unwrap();
         assert!(alice.keys().subkeys().count() > 0);
         let mut alice_signer =
             alice.primary_key().key().clone().parts_into_secret()?
@@ -7379,9 +7269,9 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         // Now, create new attestation signatures.
         let mut attestation_signatures = Vec::new();
         for uid in alice.userids() {
-            #[allow(deprecated)]
-            attestation_signatures.append(&mut uid.attest_certifications(
+            attestation_signatures.append(&mut uid.approve_of_certifications(
                 p,
+                None,
                 &mut alice_signer,
                 uid.certifications(),
             )?);
@@ -7390,13 +7280,12 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         // Add the new signatures.  This appends the attestation
         // signature so that it is considered part of last component,
         // a subkey.
-        let alice2 = alice.insert_packets(attestation_signatures)?;
+        let alice2 = alice.insert_packets(attestation_signatures)?.0;
 
         // Now we make sure the attestation signature was correctly reordered.
         assert_eq!(alice2.bad_signatures().count(), 0);
-        assert!(alice2.keys().all(|ka| ka.attestations().count() == 0));
         let ua = alice2.userids().next().unwrap();
-        assert_eq!(ua.attestations().count(), 1);
+        assert_eq!(ua.approvals().count(), 1);
 
         Ok(())
     }
@@ -7430,7 +7319,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         let (cert, revocation) = CertBuilder::new().generate()?;
 
         // Base case.
-        let c = cert.clone().insert_packets(Some(revocation.clone()))?;
+        let c = cert.clone().insert_packets(Some(revocation.clone()))?.0;
         if let Revoked(_) = c.revocation_status(p, None) {
             // cert is considered revoked
         } else {
@@ -7450,7 +7339,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
                 // MPI is replaced with a dummy one
                 mpi::Signature::RSA {
                     s: mpi::MPI::from(vec![1, 2, 3])
-                })))?;
+                })))?.0;
         if let NotAsFarAsWeKnow = c.revocation_status(p, None) {
             assert_eq!(c.bad_signatures().count(), 1);
         } else {
@@ -7472,7 +7361,7 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
                 // MPI is replaced with a dummy one
                 mpi::Signature::RSA {
                     s: mpi::MPI::from(vec![1, 2, 3])
-                })))?;
+                })))?.0;
         if let NotAsFarAsWeKnow = c.revocation_status(p, None) {
             assert_eq!(c.bad_signatures().count(), 1);
         } else {
@@ -7485,39 +7374,27 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
 
     /// Tests v3 binding signatures.
     #[test]
+    #[allow(deprecated)]
     fn v3_binding_signature() -> Result<()> {
-        if ! crate::types::PublicKeyAlgorithm::DSA.is_supported() {
-            eprintln!("Skipping because DSA is not supported");
-            return Ok(());
-        }
+        skip_unless_supported!(crate::types::PublicKeyAlgorithm::DSA);
 
         let c = Cert::from_bytes(
             crate::tests::key("pgp5-dsa-elg-v3-subkey-binding.pgp"))?;
         assert_eq!(c.bad_signatures().count(), 0);
 
-        let np = crate::policy::NullPolicy::new();
+        let np = unsafe { crate::policy::NullPolicy::new() };
 
         // The subkey is interesting because it is bound using a v3
         // signature.
         let vcert = c.with_policy(&np, None)?;
         assert_eq!(vcert.keys().subkeys().count(), 1);
 
-        // A v3 signature has no subpackets, so there are no key
-        // flags.  But, we then consider the key role and public key
-        // algorithm.
-        assert_eq!(vcert.keys().for_signing().count(), 1);
-        assert_eq!(vcert.keys().for_transport_encryption().count(), 1);
+        // XXX: Unfortunately, it being a v3 signature, the subkey has
+        // no keyflags, limiting its usefulness for now.
 
         // The subkey is interesting because it is bound using a v3
         // signature.
         assert_eq!(c.keys().subkeys().with_policy(&np, None).count(), 1);
-
-        // A v3 signature has no subpackets, so there are no key
-        // flags.  But, we then consider the key role and public key
-        // algorithm.
-        assert_eq!(c.keys().with_policy(&np, None).for_signing().count(), 1);
-        assert_eq!(c.keys().with_policy(&np, None)
-                   .for_transport_encryption().count(), 1);
 
         Ok(())
     }
@@ -7525,12 +7402,8 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
     /// Tests v3 revocation signatures.
     #[test]
     fn v3_revocation_signature() -> Result<()> {
-        if ! crate::types::PublicKeyAlgorithm::ECDSA.is_supported()
-            || ! crate::types::Curve::NistP521.is_supported()
-        {
-            eprintln!("Skipping because ECDSA/NistP521 is not supported");
-            return Ok(());
-        }
+        skip_unless_supported!(crate::types::PublicKeyAlgorithm::ECDSA);
+        skip_unless_supported!(crate::types::Curve::NistP521);
 
         let c = Cert::from_bytes(
             crate::tests::key("v4-revoked-by-v3.pgp"))?;
@@ -7539,6 +7412,112 @@ Pu1xwz57O4zo1VYf6TqHJzVC3OMvMUM2hhdecMUe5x6GorNaj6g=
         let sp = crate::policy::StandardPolicy::new();
         assert!(matches!(c.revocation_status(&sp, None),
                          RevocationStatus::Revoked(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn v6_minimal_cert() -> Result<()> {
+        let p = &crate::policy::StandardPolicy::new();
+        let t = None; // XXX
+        let cert = Cert::from_bytes(
+            crate::tests::file("crypto-refresh/v6-minimal-cert.key"))?;
+        assert_eq!(cert.userids().count(), 0);
+        let vcert = cert.with_policy(p, t)?;
+        assert_eq!(vcert.keys().count(), 2);
+        assert_eq!(vcert.keys().encrypted_secret().count(), 0);
+        assert_eq!(vcert.keys().unencrypted_secret().count(), 0);
+        assert_eq!(vcert.keys().for_signing().count(), 1);
+        assert_eq!(vcert.keys().for_transport_encryption().count(), 1);
+
+        let cert = Cert::from_bytes(
+            crate::tests::file("crypto-refresh/v6-minimal-secret.key")).unwrap();
+        assert_eq!(cert.userids().count(), 0);
+        let vcert = cert.with_policy(p, t)?;
+        assert_eq!(vcert.keys().count(), 2);
+        assert_eq!(vcert.keys().encrypted_secret().count(), 0);
+        assert_eq!(vcert.keys().unencrypted_secret().count(), 2);
+        assert_eq!(vcert.keys().for_signing().count(), 1);
+        assert_eq!(vcert.keys().for_transport_encryption().count(), 1);
+
+        // The following key uses Argon2, and it takes 2 GiB to
+        // efficiently derive the KEK.  This isn't viable on 32 bit
+        // architectures.
+        let name = if cfg!(target_pointer_width = "16") {
+            return Ok(()); // No chance we even got here.
+        } else if cfg!(target_pointer_width = "32") {
+            // For 32 bit architectures, we have a test vector which
+            // uses the "SECOND RECOMMENDED" parameter choice for
+            // memory constrained systems (see Section 4 of RFC 9106).
+            "v6-minimal-secret-locked-for-constrained-envs.key"
+        } else {
+            // 64 bit or weird.  Good luck.
+            "v6-minimal-secret-locked.key"
+        };
+
+        let cert = Cert::from_bytes(
+            crate::tests::file(&format!("crypto-refresh/{}", name)))?;
+        assert_eq!(cert.userids().count(), 0);
+        let vcert = cert.with_policy(p, t)?;
+        assert_eq!(vcert.keys().count(), 2);
+        assert_eq!(vcert.keys().encrypted_secret().count(), 2);
+        assert_eq!(vcert.keys().unencrypted_secret().count(), 0);
+        assert_eq!(vcert.keys().for_signing().count(), 1);
+        assert_eq!(vcert.keys().for_transport_encryption().count(), 1);
+
+        let password = "correct horse battery staple".into();
+        for skb in vcert.keys().encrypted_secret() {
+            skb.key().secret().clone().decrypt(skb.key(), &password)?;
+        }
+
+        Ok(())
+    }
+
+    // Check that the certificate is valid, and has a primary key and
+    // an encryption capable subkey.  Check that same for the key
+    // variant, but also assert that the keys have unencrypted secret
+    // key material.
+    fn test_parse_certificate(algo: PublicKeyAlgorithm,
+                              cert_file: &str, key_file: &str)
+        -> Result<()>
+    {
+        skip_unless_supported!(algo);
+
+        eprintln!("Test {}\n-  {}\n-  {}", algo, cert_file, key_file);
+
+        let p = &crate::policy::StandardPolicy::new();
+        let t = None;
+        let cert = Cert::from_bytes(
+            crate::tests::file(cert_file))?;
+        assert_eq!(cert.userids().count(), 1);
+        let vcert = cert.with_policy(p, t)?;
+        assert_eq!(vcert.keys().count(), 2);
+        assert_eq!(vcert.keys().encrypted_secret().count(), 0);
+        assert_eq!(vcert.keys().unencrypted_secret().count(), 0);
+        assert_eq!(vcert.keys().for_signing().count(), 1);
+        assert_eq!(vcert.keys().for_transport_encryption().count(), 1);
+
+        let cert = Cert::from_bytes(
+            crate::tests::file(key_file))?;
+        assert_eq!(cert.userids().count(), 1);
+        let vcert = cert.with_policy(p, t)?;
+        assert_eq!(vcert.keys().count(), 2);
+        assert_eq!(vcert.keys().encrypted_secret().count(), 0);
+        assert_eq!(vcert.keys().unencrypted_secret().count(), 2);
+        assert_eq!(vcert.keys().for_signing().count(), 1);
+        assert_eq!(vcert.keys().for_transport_encryption().count(), 1);
+
+        Ok(())
+    }
+
+    // Check that we can parse the certificates and that they have the
+    // expected form.
+    #[test]
+    fn parse_certificates() -> Result<()> {
+        use crate::tests::PQC_CERT_PAIRS;
+
+        for (algo, cert_file, key_file) in PQC_CERT_PAIRS {
+            assert!(test_parse_certificate(*algo, cert_file, key_file).is_ok());
+        }
 
         Ok(())
     }

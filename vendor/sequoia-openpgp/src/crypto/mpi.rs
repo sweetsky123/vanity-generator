@@ -4,17 +4,16 @@
 //! [ciphertexts], and [signatures] are scalar numbers of arbitrary
 //! precision.  OpenPGP specifies that these are stored encoded as
 //! big-endian integers with leading zeros stripped (See [Section 3.2
-//! of RFC 4880]).  Multiprecision integers in OpenPGP are extended by
-//! [RFC 6637] to store curves and coordinates used in elliptic curve
-//! cryptography (ECC).
+//! of RFC 9580]).  Multiprecision integers in OpenPGP are extended by
+//! [Section 3.2.1 of RFC 9580] to store curves and coordinates used
+//! in elliptic curve cryptography (ECC).
 //!
 //!   [public keys]: PublicKey
 //!   [secret keys]: SecretKeyMaterial
 //!   [ciphertexts]: Ciphertext
 //!   [signatures]: Signature
-//!   [Section 3.2 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3.2
-//!   [RFC 6637]: https://tools.ietf.org/html/rfc6637
-
+//!   [Section 3.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.2
+//!   [Section 3.2.1 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.2.1
 use std::fmt;
 use std::cmp::Ordering;
 use std::io::Write;
@@ -23,6 +22,7 @@ use std::borrow::Cow;
 #[cfg(test)]
 use quickcheck::{Arbitrary, Gen};
 
+use crate::fmt::hex;
 use crate::types::{
     Curve,
     HashAlgorithm,
@@ -39,12 +39,41 @@ use crate::Result;
 /// A Multiprecision Integer.
 #[derive(Clone)]
 pub struct MPI {
+    /// The bits field on the wire.
+    ///
+    /// For an MPI read from the wire, this field can't necessarily be
+    /// inferred from its value: the MPI may be malformed.  We support
+    /// malformed MPIs as they are unfortunately rather common: GnuPG
+    /// sometimes generates them in password-protected secret key
+    /// material, and the go standard library's OpenPGP
+    /// implementation, which is used by GitHub, [sometimes generates
+    /// them in signatures].
+    ///
+    ///  [sometimes generates them in signatures]: https://github.com/orgs/community/discussions/27607
+    ///
+    /// There are two types of malformedness: leading zeros have not
+    /// been correctly stripped, and the leading zero bits may not
+    /// actually be zero.
+    ///
+    /// This value is used when comparing MPIs and when serializing
+    /// the MPI to ensure that the MPI is correctly roundtripped.  As
+    /// a consequence, two MPIs that have the same value may not be
+    /// considered equal if they are stored differently.
+    wire_bits: usize,
+
     /// Integer value as big-endian with leading zeros stripped.
+    ///
+    /// The leading zeros bytes are stripped even if the MPI is
+    /// malformed.
     value: Box<[u8]>,
 }
 assert_send_and_sync!(MPI);
 
 impl From<Vec<u8>> for MPI {
+    /// Creates a new MPI.
+    ///
+    /// This uses [`MPI::new`] (not [`MPI::from_wire`]) to create the
+    /// `MPI`.
     fn from(v: Vec<u8>) -> Self {
         // XXX: This will leak secrets in v into the heap.  But,
         // eagerly clearing the memory may have a very high overhead,
@@ -57,6 +86,10 @@ impl From<Vec<u8>> for MPI {
 }
 
 impl From<Box<[u8]>> for MPI {
+    /// Creates a new MPI.
+    ///
+    /// This uses [`MPI::new`] (not [`MPI::from_wire`]) to create the
+    /// `MPI`.
     fn from(v: Box<[u8]>) -> Self {
         // XXX: This will leak secrets in v into the heap.  But,
         // eagerly clearing the memory may have a very high overhead,
@@ -77,18 +110,88 @@ impl MPI {
 
     /// Creates a new MPI.
     ///
-    /// This function takes care of removing leading zeros.
+    /// This function takes care of removing leading zeros and sets
+    /// the correct value for the length field.
+    ///
+    /// If you are creating an MPI from parsed data (as opposed to
+    /// having generated it yourself), you should use
+    /// [`MPI::from_wire`], which ensures that malformed MPIs are
+    /// correctly roundtripped.
     pub fn new(value: &[u8]) -> Self {
         let value = Self::trim_leading_zeros(value).to_vec().into_boxed_slice();
 
-        MPI {
+        let mut mpi = MPI {
+            wire_bits: 0,
             value,
+        };
+        mpi.wire_bits = mpi.bits();
+
+        mpi
+    }
+
+    /// Creates a new MPI.
+    ///
+    /// Creates a new MPI given a value and its length.  Unlike
+    /// [`MPI::new`], which computes the MPI's length from the passed
+    /// value, a caller of this constructor specifies the value of the
+    /// length field explicitly.  This allows robustly handling of
+    /// malformed MPIs.
+    ///
+    /// Use this function when parsing MPIs from an OpenPGP data
+    /// structure that may be malformed and needs to be roundtripped.
+    /// Use [`MPI::new`] when you've generated an MPI, e.g., when
+    /// you've generated a key or a signature: `MPI::new` creates a
+    /// well-formed MPI from a given value by stripping the leading
+    /// zeros, and computing the length from the value.
+    ///
+    /// This function is necessary, because some OpenPGP
+    /// implementations unfortunately generate malformed MPIs.  For
+    /// instance, GnuPG sometimes generates them in password-protected
+    /// secret key material, and the go standard library's OpenPGP
+    /// implementation, which is used by GitHub, [sometimes generates
+    /// them in signatures].
+    ///
+    ///  [sometimes generates them in signatures]: https://github.com/orgs/community/discussions/27607
+    ///
+    /// According to [Section 3.2 of RFC 9580], an MPI on the wire
+    /// consists of a value and the length of the value in bits
+    /// excluding any leading zero bits.  There are two types of
+    /// malformedness that we can compensate for: leading zeros bits
+    /// are not excluded from the length field, and leading zero bits
+    /// are not actually zero.
+    ///
+    /// [Section 3.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.2
+    ///
+    /// Consequently, for an MPI read from the wire, the length can't
+    /// necessarily be inferred from its value.  Using this function
+    /// ensures that the MPI faithfully represents the value on the
+    /// wire, which is essential for roundtripping the MPI.
+    ///
+    /// Note: The number of bits must still correspond to the length
+    /// of the value, e.g., if `value` is two bytes, then bits must be
+    /// between 9 and 16 bits, inclusive.
+    ///
+    /// As equality is based on the serialized form, the bits field is
+    /// considered when computing equality.  This means that two MPIs
+    /// that have the same value will not be considered equal if one
+    /// is malformed and the other is well formed.
+    pub fn from_wire(wire_bits: usize, value: &[u8]) -> Result<Self> {
+        let wire_bytes = (wire_bits + 7) / 8;
+        if wire_bytes != value.len() {
+            return Err(Error::InvalidArgument(
+                format!("wire bytes ({} bytes) does not match value ({} bytes)",
+                        wire_bytes, value.len())).into());
         }
+
+        let mut mpi = Self::new(value);
+        mpi.wire_bits = wire_bits;
+
+        Ok(mpi)
     }
 
     /// Creates new MPI encoding an uncompressed EC point.
     ///
-    /// Encodes the given point on a elliptic curve (see [Section 6 of
+    /// Encodes the given point on an elliptic curve (see [Section 6 of
     /// RFC 6637] for details).  This is used to encode public keys
     /// and ciphertexts for the NIST curves (`NistP256`, `NistP384`,
     /// and `NistP521`).
@@ -114,7 +217,7 @@ impl MPI {
     /// Creates new MPI encoding a compressed EC point using native
     /// encoding.
     ///
-    /// Encodes the given point on a elliptic curve (see [Section 13.2
+    /// Encodes the given point on an elliptic curve (see [Section 13.2
     /// of RFC4880bis] for details).  This is used to encode public
     /// keys and ciphertexts for the Bernstein curves (currently
     /// `X25519`).
@@ -142,19 +245,57 @@ impl MPI {
         self.value().is_empty()
     }
 
+    /// Tests whether the MPI represents one.
+    pub(crate) fn is_one(&self) -> bool {
+        self.value.len() == 1 && self.value[0] == 1
+    }
+
     /// Returns the length of the MPI in bits.
     ///
     /// Leading zero-bits are not included in the returned size.
+    ///
+    /// This returns the canonical length.  To get the length on the
+    /// wire, use [`MPI::wire_bits`].
     pub fn bits(&self) -> usize {
         self.value.len() * 8
             - self.value.get(0).map(|&b| b.leading_zeros() as usize)
                   .unwrap_or(0)
     }
 
+    /// Returns the value of the MPI's bit field.
+    ///
+    /// This returns the bits field as will be stored when serializing
+    /// the MPI.  This may be malformed.  See [`MPI::from_wire`].
+    ///
+    /// To get the canonical length, use [`MPI::bits`].
+    pub fn wire_bits(&self) -> usize {
+        self.wire_bits
+    }
+
+    /// Returns the number of bytes that the value takes on the wire.
+    ///
+    /// This returns the value of the bits field converted to bytes.
+    /// This may be malformed.  See [`MPI::from_wire`].
+    pub(crate) fn wire_bytes(&self) -> usize {
+        (self.wire_bits + 7) / 8
+    }
+
+    /// Returns whether the MPI is well formed.
+    ///
+    /// An MPI is well formed if the bits field matches the number of
+    /// bits in the MPI.  Some implementations generate malformed
+    /// MPIs.
+    ///
+    /// See [`MPI::from_wire`] for details.
+    pub fn well_formed(&self) -> bool {
+        self.wire_bits() == self.bits()
+    }
+
     /// Returns the value of this MPI.
     ///
     /// Note that due to stripping of zero-bytes, the returned value
-    /// may be shorter than expected.
+    /// may be shorter than expected.  This is the case even for
+    /// malformed MPIs (see [`MPI::from_wire`]).
     pub fn value(&self) -> &[u8] {
         &self.value
     }
@@ -164,7 +305,7 @@ impl MPI {
     /// MPI-encoding strips leading zero-bytes.  This function adds
     /// them back, if necessary.  If the size exceeds `to`, an error
     /// is returned.
-    pub fn value_padded(&self, to: usize) -> Result<Cow<[u8]>> {
+    pub fn value_padded(&self, to: usize) -> Result<Cow<'_, [u8]>> {
         crate::crypto::pad(self.value(), to)
     }
 
@@ -216,14 +357,11 @@ impl MPI {
                 Ok((&value[1..], &[]))
             },
 
-            Unknown(_) if ! curve.is_brainpoolp384() =>
-                Err(Error::UnsupportedEllipticCurve(curve.clone()).into()),
-
             NistP256
                 | NistP384
                 | NistP521
                 | BrainpoolP256
-                | Unknown(_)
+                | BrainpoolP384
                 | BrainpoolP512
                 =>
             {
@@ -251,6 +389,9 @@ impl MPI {
                 Ok((&value[1..1 + coordinate_length],
                     &value[1 + coordinate_length..]))
             },
+
+            Unknown(_) =>
+                Err(Error::UnsupportedEllipticCurve(curve.clone()).into()),
         }
     }
 
@@ -265,53 +406,72 @@ impl MPI {
             }
         };
 
-        match cmp {
+        let cmp = match cmp {
             0 => Ordering::Equal,
             x if x < 0 => Ordering::Less,
             _ => Ordering::Greater,
-        }
+        };
+
+        cmp.then(self.wire_bits.cmp(&other.wire_bits))
     }
 }
 
 impl fmt::Debug for MPI {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_fmt(format_args!(
-            "{} bits: {}", self.bits(),
+            "{} bits ({} canonical bits): {}",
+            self.wire_bits(),
+            self.bits(),
             crate::fmt::to_hex(&*self.value, true)))
     }
 }
 
 impl Hash for MPI {
-    fn hash(&self, hash: &mut dyn hash::Digest) {
-        let len = self.bits() as u16;
+    fn hash(&self, hash: &mut hash::Context) -> Result<()> {
+        let len = self.wire_bits() as u16;
 
         hash.update(&len.to_be_bytes());
+
+        // Restore leading zeros.
+        let wire_bytes = self.wire_bytes();
+        assert!(wire_bytes >= self.value().len());
+        for _ in self.value().len()..wire_bytes {
+            hash.update(&[0]);
+        }
+
         hash.update(&self.value);
+        Ok(())
     }
 }
 
 #[cfg(test)]
 impl Arbitrary for MPI {
     fn arbitrary(g: &mut Gen) -> Self {
-        loop {
-            let buf = <Vec<u8>>::arbitrary(g);
+        let buf = <Vec<u8>>::arbitrary(g);
 
-            if !buf.is_empty() && buf[0] != 0 {
-                break MPI::new(&buf);
+        if <bool>::arbitrary(g) {
+            MPI::new(&buf)
+        } else {
+            // Create a (potentially) malformed MPI.
+            let mut bits = buf.len() * 8;
+            if bits >= 8 {
+                bits -= (<u8>::arbitrary(g) as usize) % 8;
             }
+            MPI::from_wire(bits, &buf)
+                .expect("Valid length")
         }
     }
 }
 
 impl PartialOrd for MPI {
     fn partial_cmp(&self, other: &MPI) -> Option<Ordering> {
-        Some(self.secure_memcmp(other))
+        Some(self.cmp(other))
     }
 }
 
 impl Ord for MPI {
     fn cmp(&self, other: &MPI) -> Ordering {
-        self.partial_cmp(other).unwrap()
+        self.secure_memcmp(other)
     }
 }
 
@@ -325,6 +485,7 @@ impl Eq for MPI {}
 
 impl std::hash::Hash for MPI {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.wire_bits.hash(state);
         self.value.hash(state);
     }
 }
@@ -336,69 +497,110 @@ impl std::hash::Hash for MPI {
 ///
 #[derive(Clone)]
 pub struct ProtectedMPI {
-    /// Integer value as big-endian.
+    /// The bits field on the wire.
+    ///
+    /// For an MPI read from the wire, this field can't necessarily be
+    /// inferred from its value: the MPI may be malformed.  We support
+    /// malformed MPIs as they are unfortunately rather common: GnuPG
+    /// sometimes generates them in password-protected secret key
+    /// material, and the go standard library's OpenPGP
+    /// implementation, which is used by GitHub, [sometimes generates
+    /// them in signatures].
+    ///
+    ///  [sometimes generates them in signatures]: https://github.com/orgs/community/discussions/27607
+    ///
+    /// There are two types of malformedness: leading zeros have not
+    /// been correctly stripped, and the leading zero bits may not
+    /// actually be zero.
+    ///
+    /// This value is used when comparing MPIs and when serializing
+    /// the MPI to ensure that the MPI is correctly roundtripped.  As
+    /// a consequence, two MPIs that have the same value may not be
+    /// considered equal if they are stored differently.
+    wire_bits: usize,
+
+    /// Integer value as big-endian with leading zeros stripped.
+    ///
+    /// The leading zeros bytes are stripped even if the MPI is
+    /// malformed.
     value: Protected,
 }
 assert_send_and_sync!(ProtectedMPI);
 
 impl From<&[u8]> for ProtectedMPI {
+    /// Creates a new ProtectedMPI.
+    ///
+    /// This uses [`ProtectedMPI::new`] (not
+    /// [`ProtectedMPI::from_wire`]) to create the `ProtectedMPI`.
     fn from(m: &[u8]) -> Self {
-        let value = Protected::from(MPI::trim_leading_zeros(m));
-        ProtectedMPI {
-            value,
-        }
+        ProtectedMPI::new(m)
     }
 }
 
 impl From<Vec<u8>> for ProtectedMPI {
+    /// Creates a new ProtectedMPI.
+    ///
+    /// This uses [`ProtectedMPI::new`] (not
+    /// [`ProtectedMPI::from_wire`]) to create the `ProtectedMPI`.
     fn from(m: Vec<u8>) -> Self {
-        let value = Protected::from(MPI::trim_leading_zeros(&m));
+        let mpi = ProtectedMPI::new(&m);
         drop(Protected::from(m)); // Erase source.
-        ProtectedMPI {
-            value,
-        }
+        mpi
     }
 }
 
 impl From<Box<[u8]>> for ProtectedMPI {
+    /// Creates a new ProtectedMPI.
+    ///
+    /// This uses [`ProtectedMPI::new`] (not
+    /// [`ProtectedMPI::from_wire`]) to create the `ProtectedMPI`.
     fn from(m: Box<[u8]>) -> Self {
-        let value = Protected::from(MPI::trim_leading_zeros(&m));
+        let mpi = ProtectedMPI::new(&m);
         drop(Protected::from(m)); // Erase source.
-        ProtectedMPI {
-            value,
-        }
+        mpi
     }
 }
 
 impl From<Protected> for ProtectedMPI {
+    /// Creates a new ProtectedMPI.
+    ///
+    /// This uses [`ProtectedMPI::new`] (not
+    /// [`ProtectedMPI::from_wire`]) to create the `ProtectedMPI`.
     fn from(m: Protected) -> Self {
-        let value = Protected::from(MPI::trim_leading_zeros(&m));
-        drop(m); // Erase source.
-        ProtectedMPI {
-            value,
-        }
+        let mpi = ProtectedMPI::new(&m);
+        drop(Protected::from(m)); // Erase source.
+        mpi
     }
 }
 
-// XXX: In 2.0, get rid of this conversion.  If the value has been
-// parsed into an MPI, it may have already leaked.
+impl From<&MPI> for ProtectedMPI {
+    /// Converts an MPI to a ProtectedMPI.
+    fn from(m: &MPI) -> Self {
+        let mut mpi = ProtectedMPI::new(m.value());
+        mpi.wire_bits = m.wire_bits;
+        mpi
+    }
+}
+
 impl From<MPI> for ProtectedMPI {
+    /// Converts an MPI to a ProtectedMPI.
     fn from(m: MPI) -> Self {
-        ProtectedMPI {
-            value: m.value.into(),
-        }
+        let mut mpi = ProtectedMPI::new(m.value());
+        drop(Protected::from(m.value)); // Erase source.
+        mpi.wire_bits = m.wire_bits;
+        mpi
     }
 }
 
 impl PartialOrd for ProtectedMPI {
     fn partial_cmp(&self, other: &ProtectedMPI) -> Option<Ordering> {
-        Some(self.secure_memcmp(other))
+        Some(self.cmp(other))
     }
 }
 
 impl Ord for ProtectedMPI {
     fn cmp(&self, other: &ProtectedMPI) -> Ordering {
-        self.partial_cmp(other).unwrap()
+        self.secure_memcmp(other)
     }
 }
 
@@ -412,14 +614,116 @@ impl Eq for ProtectedMPI {}
 
 impl std::hash::Hash for ProtectedMPI {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.wire_bits.hash(state);
         self.value.hash(state);
     }
 }
 
+#[cfg(test)]
+impl Arbitrary for ProtectedMPI {
+    fn arbitrary(g: &mut Gen) -> Self {
+        let buf = <Vec<u8>>::arbitrary(g);
+
+        if <bool>::arbitrary(g) {
+            ProtectedMPI::from(buf)
+        } else {
+            // Create a (potentially) malformed MPI.
+            let mut bits = buf.len() * 8;
+            if bits >= 8 {
+                bits -= (<u8>::arbitrary(g) as usize) % 8;
+            }
+            ProtectedMPI::from_wire(bits, &buf)
+                .expect("Valid length")
+        }
+    }
+}
+
 impl ProtectedMPI {
+    /// Creates a new MPI.
+    ///
+    /// This function takes care of removing leading zeros and sets
+    /// the correct value for the length field.
+    ///
+    /// If you are creating an MPI from parsed data (as opposed to
+    /// having generated it yourself), you should use
+    /// [`ProtectedMPI::from_wire`], which ensures that malformed MPIs
+    /// are correctly roundtripped.
+    pub fn new(value: &[u8]) -> Self {
+        let value = Protected::from(MPI::trim_leading_zeros(value));
+
+        let mut mpi = ProtectedMPI {
+            wire_bits: 0,
+            value,
+        };
+        mpi.wire_bits = mpi.bits();
+
+        mpi
+    }
+
+    /// Creates a new MPI.
+    ///
+    /// Creates a new MPI given a value and its length.  Unlike
+    /// [`ProtectedMPI::new`], which computes the MPI's length from
+    /// the passed value, a caller of this constructor specifies the
+    /// value of the length field explicitly.  This allows robustly
+    /// handling of malformed MPIs.
+    ///
+    /// Use this function when parsing MPIs from an OpenPGP data
+    /// structure that may be malformed and needs to be roundtripped.
+    /// Use [`ProtectedMPI::new`] when you've generated an MPI, e.g.,
+    /// when you've generated a key or a signature:
+    /// `ProtectedMPI::new` creates a well-formed MPI from a given
+    /// value by stripping the leading zeros, and computing the length
+    /// from the value.
+    ///
+    /// This function is necessary, because some OpenPGP
+    /// implementations unfortunately generate malformed MPIs.  For
+    /// instance, GnuPG sometimes generates them in password-protected
+    /// secret key material, and the go standard library's OpenPGP
+    /// implementation, which is used by GitHub, [sometimes generates
+    /// them in signatures].
+    ///
+    ///  [sometimes generates them in signatures]: https://github.com/orgs/community/discussions/27607
+    ///
+    /// According to [Section 3.2 of RFC 9580], an MPI on the wire
+    /// consists of a value and the length of the value in bits
+    /// excluding any leading zero bits.  There are two types of
+    /// malformedness that we can compensate for: leading zeros bits
+    /// are not excluded from the length field, and leading zero bits
+    /// are not actually zero.
+    ///
+    /// [Section 3.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.2
+    ///
+    /// Consequently, for an MPI read from the wire, the length can't
+    /// necessarily be inferred from its value.  Using this function
+    /// ensures that the MPI faithfully represents the value on the
+    /// wire, which is essential for roundtripping the MPI.
+    ///
+    /// Note: The number of bits must still correspond to the length
+    /// of the value, e.g., if `value` is two bytes, then bits must be
+    /// between 9 and 16 bits, inclusive.
+    ///
+    /// As equality is based on the serialized form, the bits field is
+    /// considered when computing equality.  This means that two MPIs
+    /// that have the same value will not be considered equal if one
+    /// is malformed and the other is well formed.
+    pub fn from_wire(wire_bits: usize, value: &[u8]) -> Result<Self> {
+        let wire_bytes = (wire_bits + 7) / 8;
+        if wire_bytes != value.len() {
+            return Err(Error::InvalidArgument(
+                format!("wire bytes ({} bytes) does not match value ({} bytes)",
+                        wire_bytes, value.len())).into());
+        }
+
+        let mut mpi = Self::new(value);
+        mpi.wire_bits = wire_bits;
+
+        Ok(mpi)
+    }
+
     /// Creates new MPI encoding an uncompressed EC point.
     ///
-    /// Encodes the given point on a elliptic curve (see [Section 6 of
+    /// Encodes the given point on an elliptic curve (see [Section 6 of
     /// RFC 6637] for details).  This is used to encode public keys
     /// and ciphertexts for the NIST curves (`NistP256`, `NistP384`,
     /// and `NistP521`).
@@ -432,7 +736,7 @@ impl ProtectedMPI {
     /// Creates new MPI encoding a compressed EC point using native
     /// encoding.
     ///
-    /// Encodes the given point on a elliptic curve (see [Section 13.2
+    /// Encodes the given point on an elliptic curve (see [Section 13.2
     /// of RFC4880bis] for details).  This is used to encode public
     /// keys and ciphertexts for the Bernstein curves (currently
     /// `X25519`).
@@ -445,16 +749,49 @@ impl ProtectedMPI {
     /// Returns the length of the MPI in bits.
     ///
     /// Leading zero-bits are not included in the returned size.
+    ///
+    /// This returns the canonical length.  To get the length on the
+    /// wire, use [`ProtectedMPI::wire_bits`].
     pub fn bits(&self) -> usize {
         self.value.len() * 8
             - self.value.get(0).map(|&b| b.leading_zeros() as usize)
                   .unwrap_or(0)
     }
 
+    /// Returns the value of the MPI's bit field.
+    ///
+    /// This returns the bits field as will be stored when serializing
+    /// the MPI.  This may be malformed.  See [`ProtectedMPI::from_wire`].
+    ///
+    /// To get the canonical length, use [`ProtectedMPI::bits`].
+    pub fn wire_bits(&self) -> usize {
+        self.wire_bits
+    }
+
+    /// Returns the number of bytes that the value takes on the wire.
+    ///
+    /// This returns the value of the bits field converted to bytes.
+    /// This may be malformed.  See [`ProtectedMPI::from_wire`].
+    pub(crate) fn wire_bytes(&self) -> usize {
+        (self.wire_bits + 7) / 8
+    }
+
+    /// Returns whether the MPI is well formed.
+    ///
+    /// An MPI is well formed if the bits field matches the number of
+    /// bits in the MPI.  Some implementations generate malformed
+    /// MPIs.
+    ///
+    /// See [`ProtectedMPI::from_wire`] for details.
+    pub fn well_formed(&self) -> bool {
+        self.wire_bits() == self.bits()
+    }
+
     /// Returns the value of this MPI.
     ///
     /// Note that due to stripping of zero-bytes, the returned value
-    /// may be shorter than expected.
+    /// may be shorter than expected.  This is the case even for
+    /// malformed MPIs (see [`ProtectedMPI::from_wire`]).
     pub fn value(&self) -> &[u8] {
         &self.value
     }
@@ -496,6 +833,7 @@ impl ProtectedMPI {
     /// Securely compares two MPIs in constant time.
     fn secure_memcmp(&self, other: &Self) -> Ordering {
         (self.value.len() as i32).cmp(&(other.value.len() as i32))
+            .then(self.wire_bits.cmp(&other.wire_bits))
             .then(
                 // Protected compares in constant time.
                 self.value.cmp(&other.value))
@@ -506,7 +844,9 @@ impl fmt::Debug for ProtectedMPI {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         if cfg!(debug_assertions) {
             f.write_fmt(format_args!(
-                "{} bits: {}", self.bits(),
+                "{} bits ({} canonical bits): {}",
+                self.wire_bits(),
+                self.bits(),
                 crate::fmt::to_hex(&*self.value, true)))
         } else {
             f.write_str("<Redacted>")
@@ -520,11 +860,9 @@ impl fmt::Debug for ProtectedMPI {
 /// the occasional elliptic curve) in [`Key`] packets.
 ///
 ///   [`Key`]: crate::packet::Key
-///
-/// Note: This enum cannot be exhaustively matched to allow future
-/// extensions.
 #[non_exhaustive]
-#[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+#[allow(non_camel_case_types)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PublicKey {
     /// RSA public key.
     RSA {
@@ -584,6 +922,96 @@ pub enum PublicKey {
         sym: SymmetricAlgorithm,
     },
 
+    /// X25519 public key.
+    X25519 {
+        /// The public key, an opaque string.
+        u: [u8; 32],
+    },
+
+    /// X448 public key.
+    X448 {
+        /// The public key, an opaque string.
+        u: Box<[u8; 56]>,
+    },
+
+    /// Ed25519 public key.
+    Ed25519 {
+        /// The public key, an opaque string.
+        a: [u8; 32],
+    },
+
+    /// Ed448 public key.
+    Ed448 {
+        /// The public key, an opaque string.
+        a: Box<[u8; 57]>,
+    },
+
+    /// Composite signature algorithm using ML-DSA-65 and Ed25519.
+    MLDSA65_Ed25519 {
+        /// The Ed25519 public key, an opaque string.
+        eddsa: Box<[u8; 32]>,
+
+        /// The ML-DSA public key, an opaque string.
+        mldsa: Box<[u8; 1952]>,
+    },
+
+    /// Composite signature algorithm using ML-DSA-87 and Ed448.
+    MLDSA87_Ed448 {
+        /// The Ed448 public key, an opaque string.
+        eddsa: Box<[u8; 57]>,
+
+        /// The ML-DSA public key, an opaque string.
+        mldsa: Box<[u8; 2592]>,
+    },
+
+    /// SLH-DSA-SHAKE-128s public key.
+    ///
+    /// Note: [RFC 9980 only specifies the SHAKE variant of the
+    /// SLH-DSA
+    /// algorithm](https://www.rfc-editor.org/rfc/rfc9980.html#name-supported-public-key-algori).
+    SLHDSA128s {
+        /// The public key, an opaque string.
+        public: [u8; 32],
+    },
+
+    /// SLH-DSA-SHAKE-128f public key.
+    ///
+    /// Note: [RFC 9980 only specifies the SHAKE variant of the
+    /// SLH-DSA
+    /// algorithm](https://www.rfc-editor.org/rfc/rfc9980.html#name-supported-public-key-algori).
+    SLHDSA128f {
+        /// The public key, an opaque string.
+        public: [u8; 32],
+    },
+
+    /// SLH-DSA-SHAKE-256s public key.
+    ///
+    /// Note: [RFC 9980 only specifies the SHAKE variant of the
+    /// SLH-DSA
+    /// algorithm](https://www.rfc-editor.org/rfc/rfc9980.html#name-supported-public-key-algori).
+    SLHDSA256s {
+        /// The public key, an opaque string.
+        public: Box<[u8; 64]>,
+    },
+
+    /// Composite KEM using ML-KEM-768 and X25519.
+    MLKEM768_X25519 {
+        /// The X25519 public key, an opaque string.
+        ecdh: Box<[u8; 32]>,
+
+        /// The ML-KEM public key, an opaque string.
+        mlkem: Box<[u8; 1184]>,
+    },
+
+    /// Composite KEM using ML-KEM-1024 and X448.
+    MLKEM1024_X448 {
+        /// The X448 public key, an opaque string.
+        ecdh: Box<[u8; 56]>,
+
+        /// The ML-KEM public key, an opaque string.
+        mlkem: Box<[u8; 1568]>,
+    },
+
     /// Unknown number of MPIs for an unknown algorithm.
     Unknown {
         /// The successfully parsed MPIs.
@@ -593,6 +1021,118 @@ pub enum PublicKey {
     },
 }
 assert_send_and_sync!(PublicKey);
+
+impl fmt::Debug for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            PublicKey::RSA { e, n } =>
+                f.debug_struct("RSA")
+                .field("e", e)
+                .field("n", n)
+                .finish(),
+
+            PublicKey::DSA { p, q, g, y } =>
+                f.debug_struct("DSA")
+                .field("p", p)
+                .field("q", q)
+                .field("g", g)
+                .field("y", y)
+                .finish(),
+
+            PublicKey::ElGamal { p, g, y } =>
+                f.debug_struct("ElGamal")
+                .field("p", p)
+                .field("g", g)
+                .field("y", y)
+                .finish(),
+
+            PublicKey::EdDSA { curve, q } =>
+                f.debug_struct("EdDSA")
+                .field("curve", curve)
+                .field("q", q)
+                .finish(),
+
+            PublicKey::ECDSA { curve, q } =>
+                f.debug_struct("ECDSA")
+                .field("curve", curve)
+                .field("q", q)
+                .finish(),
+
+            PublicKey::ECDH { curve, q, hash, sym } =>
+                f.debug_struct("ECDH")
+                .field("curve", curve)
+                .field("q", q)
+                .field("hash", hash)
+                .field("sym", sym)
+                .finish(),
+
+            PublicKey::X25519 { u } =>
+                f.debug_struct("X25519")
+                .field("u", &hex::encode(u))
+                .finish(),
+
+            PublicKey::X448 { u } =>
+                f.debug_struct("X448")
+                .field("u", &hex::encode(u.as_ref()))
+                .finish(),
+
+            PublicKey::Ed25519 { a } =>
+                f.debug_struct("Ed25519")
+                .field("a", &hex::encode(a))
+                .finish(),
+
+            PublicKey::Ed448 { a } =>
+                f.debug_struct("Ed448")
+                .field("a", &hex::encode(a.as_ref()))
+                .finish(),
+
+            PublicKey::MLDSA65_Ed25519 { eddsa, mldsa } =>
+                f.debug_struct("MLDSA65_Ed25519")
+                .field("eddsa", &hex::encode(eddsa.as_ref()))
+                .field("mldsa", &hex::encode(mldsa.as_ref()))
+                .finish(),
+
+            PublicKey::MLDSA87_Ed448 { eddsa, mldsa } =>
+                f.debug_struct("MLDSA87_Ed448")
+                .field("eddsa", &hex::encode(eddsa.as_ref()))
+                .field("mldsa", &hex::encode(mldsa.as_ref()))
+                .finish(),
+
+            PublicKey::SLHDSA128s { public } =>
+                f.debug_struct("SLHDSA128s")
+                .field("public", &hex::encode(public))
+                .finish(),
+
+            PublicKey::SLHDSA128f { public } =>
+                f.debug_struct("SLHDSA128f")
+                .field("public", &hex::encode(public))
+                .finish(),
+
+            PublicKey::SLHDSA256s { public } =>
+                f.debug_struct("SLHDSA256s")
+                .field("public", &hex::encode(public.as_ref()))
+                .finish(),
+
+            PublicKey::MLKEM768_X25519 { ecdh, mlkem } =>
+                f.debug_struct("MLKEM768_X25519")
+                .field("ecdh", &hex::encode(ecdh.as_ref()))
+                .field("mlkem", &hex::encode(mlkem.as_ref()))
+                .finish(),
+
+            PublicKey::MLKEM1024_X448 { ecdh, mlkem } =>
+                f.debug_struct("MLKEM1024_X448")
+                .field("ecdh", &hex::encode(ecdh.as_ref()))
+                .field("mlkem", &hex::encode(mlkem.as_ref()))
+                .finish(),
+
+            PublicKey::Unknown { mpis, rest } =>
+                f.debug_struct("Unknown")
+                .field("mpis", mpis)
+                .field("rest", &hex::encode(rest))
+                .finish(),
+        }
+    }
+}
 
 impl PublicKey {
     /// Returns the length of the public key in bits.
@@ -611,9 +1151,20 @@ impl PublicKey {
             RSA { ref n,.. } => Some(n.bits()),
             DSA { ref p,.. } => Some(p.bits()),
             ElGamal { ref p,.. } => Some(p.bits()),
-            EdDSA { ref curve,.. } => curve.bits(),
-            ECDSA { ref curve,.. } => curve.bits(),
-            ECDH { ref curve,.. } => curve.bits(),
+            EdDSA { ref curve,.. } => curve.bits().ok(),
+            ECDSA { ref curve,.. } => curve.bits().ok(),
+            ECDH { ref curve,.. } => curve.bits().ok(),
+            X25519 { .. } => Some(256),
+            X448 { .. } => Some(448),
+            Ed25519 { .. } => Some(256),
+            Ed448 { .. } => Some(456),
+            MLDSA65_Ed25519 { .. } => None,
+            MLDSA87_Ed448 { .. } => None,
+            SLHDSA128s { .. } => None,
+            SLHDSA128f { .. } => None,
+            SLHDSA256s { .. } => None,
+            MLKEM768_X25519 { .. } => None,
+            MLKEM1024_X448 { .. } => None,
             Unknown { .. } => None,
         }
     }
@@ -622,6 +1173,7 @@ impl PublicKey {
     /// key.
     pub fn algo(&self) -> Option<PublicKeyAlgorithm> {
         use self::PublicKey::*;
+        #[allow(deprecated)]
         match self {
             RSA { .. } => Some(PublicKeyAlgorithm::RSAEncryptSign),
             DSA { .. } => Some(PublicKeyAlgorithm::DSA),
@@ -629,15 +1181,29 @@ impl PublicKey {
             EdDSA { .. } => Some(PublicKeyAlgorithm::EdDSA),
             ECDSA { .. } => Some(PublicKeyAlgorithm::ECDSA),
             ECDH { .. } => Some(PublicKeyAlgorithm::ECDH),
+            X25519 { .. } => Some(PublicKeyAlgorithm::X25519),
+            X448 { .. } => Some(PublicKeyAlgorithm::X448),
+            Ed25519 { .. } => Some(PublicKeyAlgorithm::Ed25519),
+            Ed448 { .. } => Some(PublicKeyAlgorithm::Ed448),
+            MLDSA65_Ed25519 { .. } =>
+                Some(PublicKeyAlgorithm::MLDSA65_Ed25519),
+            MLDSA87_Ed448 { .. } =>
+                Some(PublicKeyAlgorithm::MLDSA87_Ed448),
+            SLHDSA128s { .. } => Some(PublicKeyAlgorithm::SLHDSA128s),
+            SLHDSA128f { .. } => Some(PublicKeyAlgorithm::SLHDSA128f),
+            SLHDSA256s { .. } => Some(PublicKeyAlgorithm::SLHDSA256s),
+            MLKEM768_X25519 { .. } =>
+                Some(PublicKeyAlgorithm::MLKEM768_X25519),
+            MLKEM1024_X448 { .. } =>
+                Some(PublicKeyAlgorithm::MLKEM1024_X448),
             Unknown { .. } => None,
         }
     }
 }
 
 impl Hash for PublicKey {
-    fn hash(&self, mut hash: &mut dyn hash::Digest) {
+    fn hash(&self, mut hash: &mut hash::Context) -> Result<()> {
         self.serialize(&mut hash as &mut dyn Write)
-            .expect("hashing does not fail")
     }
 }
 
@@ -647,7 +1213,7 @@ impl Arbitrary for PublicKey {
         use self::PublicKey::*;
         use crate::arbitrary_helper::gen_arbitrary_from_range;
 
-        match gen_arbitrary_from_range(0..6, g) {
+        match gen_arbitrary_from_range(0..17, g) {
             0 => RSA {
                 e: MPI::arbitrary(g),
                 n: MPI::arbitrary(g),
@@ -683,10 +1249,61 @@ impl Arbitrary for PublicKey {
                 sym: SymmetricAlgorithm::arbitrary(g),
             },
 
+            6 => X25519 { u: arbitrary(g) },
+            7 => X448 { u: Box::new(arbitrarize(g, [0; 56])) },
+            8 => Ed25519 { a: arbitrary(g) },
+            9 => Ed448 { a: Box::new(arbitrarize(g, [0; 57])) },
+
+            10 => MLDSA65_Ed25519 {
+                eddsa: Box::new(arbitrarize(g, [0; 32])),
+                mldsa: Box::new(arbitrarize(g, [0; 1952])),
+            },
+
+            11 => MLDSA87_Ed448 {
+                eddsa: Box::new(arbitrarize(g, [0; 57])),
+                mldsa: Box::new(arbitrarize(g, [0; 2592])),
+            },
+
+            12 => SLHDSA128s {
+                public: arbitrary(g),
+            },
+
+            13 => SLHDSA128f {
+                public: arbitrary(g),
+            },
+
+            14 => SLHDSA256s {
+                public: Box::new(arbitrarize(g, [0; 64])),
+            },
+
+            15 => MLKEM768_X25519 {
+                ecdh: Box::new(arbitrarize(g, [0; 32])),
+                mlkem: Box::new(arbitrarize(g, [0; 1184])),
+            },
+
+            16 => MLKEM1024_X448 {
+                ecdh: Box::new(arbitrarize(g, [0; 56])),
+                mlkem: Box::new(arbitrarize(g, [0; 1568])),
+            },
+
             _ => unreachable!(),
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) fn arbitrarize<T: AsMut<[u8]>>(g: &mut Gen, mut a: T) -> T
+{
+    a.as_mut().iter_mut().for_each(|p| *p = Arbitrary::arbitrary(g));
+    a
+}
+
+#[cfg(test)]
+pub(crate) fn arbitrary<T: Default + AsMut<[u8]>>(g: &mut Gen) -> T
+{
+    arbitrarize(g, Default::default())
+}
+
 
 /// A secret key.
 ///
@@ -695,13 +1312,11 @@ impl Arbitrary for PublicKey {
 /// them using [`ProtectedMPI`].
 ///
 ///   [`Key`]: crate::packet::Key
-///
-/// Note: This enum cannot be exhaustively matched to allow future
-/// extensions.
 // Deriving Hash here is okay: PartialEq is manually implemented to
 // ensure that secrets are compared in constant-time.
-#[allow(clippy::derived_hash_with_manual_eq)]
 #[non_exhaustive]
+#[allow(non_camel_case_types)]
+#[allow(clippy::derived_hash_with_manual_eq)]
 #[derive(Clone, Hash)]
 pub enum SecretKeyMaterial {
     /// RSA secret key.
@@ -746,6 +1361,84 @@ pub enum SecretKeyMaterial {
         scalar: ProtectedMPI,
     },
 
+    /// X25519 secret key.
+    X25519 {
+        /// The secret key, an opaque string.
+        x: Protected,
+    },
+
+    /// X448 secret key.
+    X448 {
+        /// The secret key, an opaque string.
+        x: Protected,
+    },
+
+    /// Ed25519 secret key.
+    Ed25519 {
+        /// The secret key, an opaque string.
+        x: Protected,
+    },
+
+    /// Ed448 secret key.
+    Ed448 {
+        /// The secret key, an opaque string.
+        x: Protected,
+    },
+
+    /// Composite signature algorithm using ML-DSA-65 and Ed25519.
+    MLDSA65_Ed25519 {
+        /// The Ed25519 secret key, an opaque string.
+        eddsa: Protected,
+
+        /// The ML-DSA secret key, an opaque string.
+        mldsa: Protected,
+    },
+
+    /// Composite signature algorithm using ML-DSA-87 and Ed448.
+    MLDSA87_Ed448 {
+        /// The Ed448 secret key, an opaque string.
+        eddsa: Protected,
+
+        /// The ML-DSA secret key, an opaque string.
+        mldsa: Protected,
+    },
+
+    /// SLH-DSA-SHAKE-128s secret key.
+    SLHDSA128s {
+        /// The secret key, an opaque string.
+        secret: Protected,
+    },
+
+    /// SLH-DSA-SHAKE-128f secret key.
+    SLHDSA128f {
+        /// The secret key, an opaque string.
+        secret: Protected,
+    },
+
+    /// SLH-DSA-SHAKE-256s secret key.
+    SLHDSA256s {
+        /// The secret key, an opaque string.
+        secret: Protected,
+    },
+
+    /// Composite KEM using ML-KEM-768 and X25519.
+    MLKEM768_X25519 {
+        /// The X25519 secret key, an opaque string.
+        ecdh: Protected,
+
+        /// The ML-KEM secret key, an opaque string.
+        mlkem: Protected,
+    },
+
+    /// Composite KEM using ML-KEM-1024 and X448.
+    MLKEM1024_X448 {
+        /// The X448 secret key, an opaque string.
+        ecdh: Protected,
+
+        /// The ML-KEM secret key, an opaque string.
+        mlkem: Protected,
+    },
+
     /// Unknown number of MPIs for an unknown algorithm.
     Unknown {
         /// The successfully parsed MPIs.
@@ -760,20 +1453,103 @@ impl fmt::Debug for SecretKeyMaterial {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         if cfg!(debug_assertions) {
             match self {
-                SecretKeyMaterial::RSA{ ref d, ref p, ref q, ref u } =>
-                    write!(f, "RSA {{ d: {:?}, p: {:?}, q: {:?}, u: {:?} }}", d, p, q, u),
-                SecretKeyMaterial::DSA{ ref x } =>
-                    write!(f, "DSA {{ x: {:?} }}", x),
-                SecretKeyMaterial::ElGamal{ ref x } =>
-                    write!(f, "ElGamal {{ x: {:?} }}", x),
-                SecretKeyMaterial::EdDSA{ ref scalar } =>
-                    write!(f, "EdDSA {{ scalar: {:?} }}", scalar),
-                SecretKeyMaterial::ECDSA{ ref scalar } =>
-                    write!(f, "ECDSA {{ scalar: {:?} }}", scalar),
-                SecretKeyMaterial::ECDH{ ref scalar } =>
-                    write!(f, "ECDH {{ scalar: {:?} }}", scalar),
-                SecretKeyMaterial::Unknown{ ref mpis, ref rest } =>
-                    write!(f, "Unknown {{ mips: {:?}, rest: {:?} }}", mpis, rest),
+                SecretKeyMaterial::RSA { d, p, q, u } =>
+                    f.debug_struct("RSA")
+                    .field("d", d)
+                    .field("p", p)
+                    .field("q", q)
+                    .field("u", u)
+                    .finish(),
+
+                SecretKeyMaterial::DSA { x } =>
+                    f.debug_struct("DSA")
+                    .field("x", x)
+                    .finish(),
+
+                SecretKeyMaterial::ElGamal { x } =>
+                    f.debug_struct("ElGamal")
+                    .field("x", x)
+                    .finish(),
+
+                SecretKeyMaterial::EdDSA { scalar } =>
+                    f.debug_struct("EdDSA")
+                    .field("scalar", scalar)
+                    .finish(),
+
+                SecretKeyMaterial::ECDSA { scalar } =>
+                    f.debug_struct("ECDSA")
+                    .field("scalar", scalar)
+                    .finish(),
+
+                SecretKeyMaterial::ECDH { scalar } =>
+                    f.debug_struct("ECDH")
+                    .field("scalar", scalar)
+                    .finish(),
+
+                SecretKeyMaterial::X25519 { x } =>
+                    f.debug_struct("X25519")
+                    .field("x", &hex::encode(x))
+                    .finish(),
+
+                SecretKeyMaterial::X448 { x } =>
+                    f.debug_struct("X448")
+                    .field("x", &hex::encode(x))
+                    .finish(),
+
+                SecretKeyMaterial::Ed25519 { x } =>
+                    f.debug_struct("Ed25519")
+                    .field("x", &hex::encode(x))
+                    .finish(),
+
+                SecretKeyMaterial::Ed448 { x } =>
+                    f.debug_struct("Ed448")
+                    .field("x", &hex::encode(x))
+                    .finish(),
+
+                SecretKeyMaterial::MLDSA65_Ed25519 { eddsa, mldsa } =>
+                    f.debug_struct("MLDSA65_Ed25519")
+                    .field("eddsa", &hex::encode(eddsa))
+                    .field("mldsa", &hex::encode(mldsa))
+                    .finish(),
+
+                SecretKeyMaterial::MLDSA87_Ed448 { eddsa, mldsa } =>
+                    f.debug_struct("MLDSA87_Ed448")
+                    .field("eddsa", &hex::encode(eddsa))
+                    .field("mldsa", &hex::encode(mldsa))
+                    .finish(),
+
+                SecretKeyMaterial::SLHDSA128s { secret } =>
+                    f.debug_struct("SLHDSA128s")
+                    .field("secret", &hex::encode(secret.as_ref()))
+                    .finish(),
+
+                SecretKeyMaterial::SLHDSA128f { secret } =>
+                    f.debug_struct("SLHDSA128f")
+                    .field("secret", &hex::encode(secret.as_ref()))
+                    .finish(),
+
+                SecretKeyMaterial::SLHDSA256s { secret } =>
+                    f.debug_struct("SLHDSA256s")
+                    .field("secret", &hex::encode(secret.as_ref()))
+                    .finish(),
+
+                SecretKeyMaterial::MLKEM768_X25519 { ecdh, mlkem } =>
+                    f.debug_struct("MLKEM768_X25519")
+                    .field("ecdh", &hex::encode(ecdh))
+                    .field("mlkem", &hex::encode(mlkem))
+                    .finish(),
+
+                SecretKeyMaterial::MLKEM1024_X448 { ecdh, mlkem } =>
+                    f.debug_struct("MLKEM1024_X448")
+                    .field("ecdh", &hex::encode(ecdh))
+                    .field("mlkem", &hex::encode(mlkem))
+                    .finish(),
+
+                SecretKeyMaterial::Unknown{ mpis, rest } =>
+                    f.debug_struct("Unknown")
+                    .field("mpis", mpis)
+                    .field("rest", &hex::encode(rest))
+                    .finish(),
             }
         } else {
             match self {
@@ -789,6 +1565,28 @@ impl fmt::Debug for SecretKeyMaterial {
                     f.write_str("ECDSA { <Redacted> }"),
                 SecretKeyMaterial::ECDH{ .. } =>
                     f.write_str("ECDH { <Redacted> }"),
+                SecretKeyMaterial::X25519 { .. } =>
+                    f.write_str("X25519 { <Redacted> }"),
+                SecretKeyMaterial::X448 { .. } =>
+                    f.write_str("X448 { <Redacted> }"),
+                SecretKeyMaterial::Ed25519 { .. } =>
+                    f.write_str("Ed25519 { <Redacted> }"),
+                SecretKeyMaterial::Ed448 { .. } =>
+                    f.write_str("Ed448 { <Redacted> }"),
+                SecretKeyMaterial::MLDSA65_Ed25519 { .. } =>
+                    f.write_str("MLDSA65_Ed25519 { <Redacted> }"),
+                SecretKeyMaterial::MLDSA87_Ed448 { .. } =>
+                    f.write_str("MLDSA87_Ed448 { <Redacted> }"),
+                SecretKeyMaterial::SLHDSA128s { .. } =>
+                    f.write_str("SLHDSA128s { <Redacted> }"),
+                SecretKeyMaterial::SLHDSA128f { .. } =>
+                    f.write_str("SLHDSA128f { <Redacted> }"),
+                SecretKeyMaterial::SLHDSA256s { .. } =>
+                    f.write_str("SLHDSA256s { <Redacted> }"),
+                SecretKeyMaterial::MLKEM768_X25519 { .. } =>
+                    f.write_str("MLKEM768_X25519 { <Redacted> }"),
+                SecretKeyMaterial::MLKEM1024_X448 { .. } =>
+                    f.write_str("MLKEM1024_X448 { <Redacted> }"),
                 SecretKeyMaterial::Unknown{ .. } =>
                     f.write_str("Unknown { <Redacted> }"),
             }
@@ -798,6 +1596,12 @@ impl fmt::Debug for SecretKeyMaterial {
 
 impl PartialOrd for SecretKeyMaterial {
     fn partial_cmp(&self, other: &SecretKeyMaterial) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SecretKeyMaterial {
+    fn cmp(&self, other: &Self) -> Ordering {
         use std::iter;
 
         fn discriminant(sk: &SecretKeyMaterial) -> usize {
@@ -808,7 +1612,18 @@ impl PartialOrd for SecretKeyMaterial {
                 SecretKeyMaterial::EdDSA{ .. } => 3,
                 SecretKeyMaterial::ECDSA{ .. } => 4,
                 SecretKeyMaterial::ECDH{ .. } => 5,
-                SecretKeyMaterial::Unknown{ .. } => 6,
+                SecretKeyMaterial::X25519 { .. } => 6,
+                SecretKeyMaterial::X448 { .. } => 7,
+                SecretKeyMaterial::Ed25519 { .. } => 8,
+                SecretKeyMaterial::Ed448 { .. } => 9,
+                SecretKeyMaterial::Unknown { .. } => 10,
+                SecretKeyMaterial::MLDSA65_Ed25519 { .. } => 11,
+                SecretKeyMaterial::MLDSA87_Ed448 { .. } => 12,
+                SecretKeyMaterial::SLHDSA128s { .. } => 13,
+                SecretKeyMaterial::SLHDSA128f { .. } => 14,
+                SecretKeyMaterial::SLHDSA256s { .. } => 15,
+                SecretKeyMaterial::MLKEM768_X25519 { .. } => 16,
+                SecretKeyMaterial::MLKEM1024_X448 { .. } => 17,
             }
         }
 
@@ -820,9 +1635,9 @@ impl PartialOrd for SecretKeyMaterial {
                 let o3 = q1.cmp(q2);
                 let o4 = u1.cmp(u2);
 
-                if o1 != Ordering::Equal { return Some(o1); }
-                if o2 != Ordering::Equal { return Some(o2); }
-                if o3 != Ordering::Equal { return Some(o3); }
+                if o1 != Ordering::Equal { return o1; }
+                if o2 != Ordering::Equal { return o2; }
+                if o3 != Ordering::Equal { return o3; }
                 o4
             }
             (&SecretKeyMaterial::DSA{ x: ref x1 }
@@ -845,14 +1660,58 @@ impl PartialOrd for SecretKeyMaterial {
             ,&SecretKeyMaterial::ECDH{ scalar: ref scalar2 }) => {
                 scalar1.cmp(scalar2)
             }
+            (SecretKeyMaterial::X25519 { x: x0 },
+             SecretKeyMaterial::X25519 { x: x1 }) => x0.cmp(x1),
+            (SecretKeyMaterial::X448 { x: x0 },
+             SecretKeyMaterial::X448 { x: x1 }) => x0.cmp(x1),
+            (SecretKeyMaterial::Ed25519 { x: x0 },
+             SecretKeyMaterial::Ed25519 { x: x1 }) => x0.cmp(x1),
+            (SecretKeyMaterial::Ed448 { x: x0 },
+             SecretKeyMaterial::Ed448 { x: x1 }) => x0.cmp(x1),
+
+            (SecretKeyMaterial::MLDSA65_Ed25519 { eddsa: e0, mldsa: m0 },
+             SecretKeyMaterial::MLDSA65_Ed25519 { eddsa: e1, mldsa: m1 }) =>
+                iter::once(e0.cmp(e1))
+                    .chain(iter::once(m0.cmp(m1)))
+                    .fold(Ordering::Equal, |acc, x| acc.then(x)),
+
+            (SecretKeyMaterial::MLDSA87_Ed448 { eddsa: e0, mldsa: m0 },
+             SecretKeyMaterial::MLDSA87_Ed448 { eddsa: e1, mldsa: m1 }) =>
+                iter::once(e0.cmp(e1))
+                    .chain(iter::once(m0.cmp(m1)))
+                    .fold(Ordering::Equal, |acc, x| acc.then(x)),
+
+            (SecretKeyMaterial::SLHDSA128s { secret: s0 },
+             SecretKeyMaterial::SLHDSA128s { secret: s1 }) => s0.cmp(s1),
+
+            (SecretKeyMaterial::SLHDSA128f { secret: s0 },
+             SecretKeyMaterial::SLHDSA128f { secret: s1 }) => s0.cmp(s1),
+
+            (SecretKeyMaterial::SLHDSA256s { secret: s0 },
+             SecretKeyMaterial::SLHDSA256s { secret: s1 }) => s0.cmp(s1),
+
+            (SecretKeyMaterial::MLKEM768_X25519 { ecdh: e0, mlkem: m0 },
+             SecretKeyMaterial::MLKEM768_X25519 { ecdh: e1, mlkem: m1 }) =>
+                iter::once(e0.cmp(e1))
+                    .chain(iter::once(m0.cmp(m1)))
+                    .fold(Ordering::Equal, |acc, x| acc.then(x)),
+
+            (SecretKeyMaterial::MLKEM1024_X448 { ecdh: e0, mlkem: m0 },
+             SecretKeyMaterial::MLKEM1024_X448 { ecdh: e1, mlkem: m1 }) =>
+                iter::once(e0.cmp(e1))
+                    .chain(iter::once(m0.cmp(m1)))
+                    .fold(Ordering::Equal, |acc, x| acc.then(x)),
+
             (&SecretKeyMaterial::Unknown{ mpis: ref mpis1, rest: ref rest1 }
             ,&SecretKeyMaterial::Unknown{ mpis: ref mpis2, rest: ref rest2 }) => {
                 let o1 = secure_cmp(rest1, rest2);
+                let o2 = mpis1.len().cmp(&mpis2.len());
                 let on = mpis1.iter().zip(mpis2.iter()).map(|(a,b)| {
                     a.cmp(b)
                 }).collect::<Vec<_>>();
 
                 iter::once(o1)
+                    .chain(iter::once(o2))
                     .chain(on.iter().cloned())
                     .fold(Ordering::Equal, |acc, x| acc.then(x))
             }
@@ -865,13 +1724,7 @@ impl PartialOrd for SecretKeyMaterial {
             }
         };
 
-        Some(ret)
-    }
-}
-
-impl Ord for SecretKeyMaterial {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.partial_cmp(other).unwrap()
+        ret
     }
 }
 
@@ -886,6 +1739,7 @@ impl SecretKeyMaterial {
     /// key.
     pub fn algo(&self) -> Option<PublicKeyAlgorithm> {
         use self::SecretKeyMaterial::*;
+        #[allow(deprecated)]
         match self {
             RSA { .. } => Some(PublicKeyAlgorithm::RSAEncryptSign),
             DSA { .. } => Some(PublicKeyAlgorithm::DSA),
@@ -893,15 +1747,25 @@ impl SecretKeyMaterial {
             EdDSA { .. } => Some(PublicKeyAlgorithm::EdDSA),
             ECDSA { .. } => Some(PublicKeyAlgorithm::ECDSA),
             ECDH { .. } => Some(PublicKeyAlgorithm::ECDH),
+            X25519 { .. } => Some(PublicKeyAlgorithm::X25519),
+            X448 { .. } => Some(PublicKeyAlgorithm::X448),
+            Ed25519 { .. } => Some(PublicKeyAlgorithm::Ed25519),
+            Ed448 { .. } => Some(PublicKeyAlgorithm::Ed448),
+            MLDSA65_Ed25519 { .. } => Some(PublicKeyAlgorithm::MLDSA65_Ed25519),
+            MLDSA87_Ed448 { .. } => Some(PublicKeyAlgorithm::MLDSA87_Ed448),
+            SLHDSA128s { .. } => Some(PublicKeyAlgorithm::SLHDSA128s),
+            SLHDSA128f { .. } => Some(PublicKeyAlgorithm::SLHDSA128f),
+            SLHDSA256s { .. } => Some(PublicKeyAlgorithm::SLHDSA256s),
+            MLKEM768_X25519 { .. } => Some(PublicKeyAlgorithm::MLKEM768_X25519),
+            MLKEM1024_X448 { .. } => Some(PublicKeyAlgorithm::MLKEM1024_X448),
             Unknown { .. } => None,
         }
     }
 }
 
 impl Hash for SecretKeyMaterial {
-    fn hash(&self, mut hash: &mut dyn hash::Digest) {
+    fn hash(&self, mut hash: &mut hash::Context) -> Result<()> {
         self.serialize(&mut hash as &mut dyn Write)
-            .expect("hashing does not fail")
     }
 }
 
@@ -912,30 +1776,75 @@ impl SecretKeyMaterial {
         #[allow(deprecated)]
         match pk {
             RSAEncryptSign | RSASign | RSAEncrypt => Ok(SecretKeyMaterial::RSA {
-                d: MPI::arbitrary(g).into(),
-                p: MPI::arbitrary(g).into(),
-                q: MPI::arbitrary(g).into(),
-                u: MPI::arbitrary(g).into(),
+                d: ProtectedMPI::arbitrary(g),
+                p: ProtectedMPI::arbitrary(g),
+                q: ProtectedMPI::arbitrary(g),
+                u: ProtectedMPI::arbitrary(g),
             }),
 
             DSA => Ok(SecretKeyMaterial::DSA {
-                x: MPI::arbitrary(g).into(),
+                x: ProtectedMPI::arbitrary(g),
             }),
 
             ElGamalEncryptSign | ElGamalEncrypt => Ok(SecretKeyMaterial::ElGamal {
-                x: MPI::arbitrary(g).into(),
+                x: ProtectedMPI::arbitrary(g),
             }),
 
             EdDSA => Ok(SecretKeyMaterial::EdDSA {
-                scalar: MPI::arbitrary(g).into(),
+                scalar: ProtectedMPI::arbitrary(g),
             }),
 
             ECDSA => Ok(SecretKeyMaterial::ECDSA {
-                scalar: MPI::arbitrary(g).into(),
+                scalar: ProtectedMPI::arbitrary(g),
             }),
 
             ECDH => Ok(SecretKeyMaterial::ECDH {
-                scalar: MPI::arbitrary(g).into(),
+                scalar: ProtectedMPI::arbitrary(g),
+            }),
+
+            X25519 => Ok(SecretKeyMaterial::X25519 {
+                x: arbitrarize(g, vec![0; 32]).into(),
+            }),
+            X448 => Ok(SecretKeyMaterial::X448 {
+                x: arbitrarize(g, vec![0; 56]).into(),
+            }),
+            Ed25519 => Ok(SecretKeyMaterial::Ed25519 {
+                x: arbitrarize(g, vec![0; 32]).into(),
+            }),
+            Ed448 => Ok(SecretKeyMaterial::Ed448 {
+                x: arbitrarize(g, vec![0; 57]).into(),
+            }),
+
+            MLDSA65_Ed25519 => Ok(SecretKeyMaterial::MLDSA65_Ed25519 {
+                eddsa: arbitrarize(g, vec![0; 32]).into(),
+                mldsa: arbitrarize(g, vec![0; 32]).into(),
+            }),
+
+            MLDSA87_Ed448 => Ok(SecretKeyMaterial::MLDSA87_Ed448 {
+                eddsa: arbitrarize(g, vec![0; 57]).into(),
+                mldsa: arbitrarize(g, vec![0; 32]).into(),
+            }),
+
+            SLHDSA128s => Ok(SecretKeyMaterial::SLHDSA128s {
+                secret: arbitrarize(g, [0; 64]).into(),
+            }),
+
+            SLHDSA128f => Ok(SecretKeyMaterial::SLHDSA128f {
+                secret: arbitrarize(g, [0; 64]).into(),
+            }),
+
+            SLHDSA256s => Ok(SecretKeyMaterial::SLHDSA256s {
+                secret: arbitrarize(g, [0; 128]).into(),
+            }),
+
+            MLKEM768_X25519 => Ok(SecretKeyMaterial::MLKEM768_X25519 {
+                ecdh: arbitrarize(g, vec![0; 32]).into(),
+                mlkem: arbitrarize(g, vec![0; 64]).into(),
+            }),
+
+            MLKEM1024_X448 => Ok(SecretKeyMaterial::MLKEM1024_X448 {
+                ecdh: arbitrarize(g, vec![0; 56]).into(),
+                mlkem: arbitrarize(g, vec![0; 64]).into(),
             }),
 
             Private(_) | Unknown(_) =>
@@ -946,7 +1855,8 @@ impl SecretKeyMaterial {
 #[cfg(test)]
 impl Arbitrary for SecretKeyMaterial {
     fn arbitrary(g: &mut Gen) -> Self {
-        let pk = *g.choose(&crate::types::PUBLIC_KEY_ALGORITHM_VARIANTS)
+        let pk = *g.choose(
+            &crate::crypto::types::public_key_algorithm::PUBLIC_KEY_ALGORITHM_VARIANTS)
             .expect("not empty");
         Self::arbitrary_for(g, pk).expect("only known variants")
     }
@@ -955,9 +1865,9 @@ impl Arbitrary for SecretKeyMaterial {
 /// Checksum method for secret key material.
 ///
 /// Secret key material may be protected by a checksum.  See [Section
-/// 5.5.3 of RFC 4880] for details.
+/// 5.5.3 of RFC 9580] for details.
 ///
-///   [Section 5.5.3 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-5.5.3
+///   [Section 5.5.3 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.5.3
 #[derive(PartialEq, Eq, Hash, Clone, Copy, Debug)]
 pub enum SecretKeyChecksum {
     /// SHA1 over the decrypted secret key.
@@ -990,11 +1900,9 @@ impl SecretKeyChecksum {
 /// [`PKESK`] packets.
 ///
 ///   [`PKESK`]: crate::packet::PKESK
-///
-/// Note: This enum cannot be exhaustively matched to allow future
-/// extensions.
 #[non_exhaustive]
-#[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+#[allow(non_camel_case_types)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Ciphertext {
     /// RSA ciphertext.
     RSA {
@@ -1018,6 +1926,46 @@ pub enum Ciphertext {
         key: Box<[u8]>,
     },
 
+    /// X25519 ciphertext.
+    X25519 {
+        /// Ephermeral key.
+        e: Box<[u8; 32]>,
+        /// Symmetrically encrypted session key.
+        key: Box<[u8]>,
+    },
+
+    /// X448 ciphertext.
+    X448 {
+        /// Ephermeral key.
+        e: Box<[u8; 56]>,
+        /// Symmetrically encrypted session key.
+        key: Box<[u8]>,
+    },
+
+    /// Composite KEM using ML-KEM-768 and X25519.
+    MLKEM768_X25519 {
+        /// The X25519 ciphertext, an opaque string.
+        ecdh: Box<[u8; 32]>,
+
+        /// The ML-KEM ciphertext, an opaque string.
+        mlkem: Box<[u8; 1088]>,
+
+        /// Symmetrically encrypted session key.
+        esk: Box<[u8]>,
+    },
+
+    /// Composite KEM using ML-KEM-1024 and X448.
+    MLKEM1024_X448 {
+        /// The X448 ciphertext, an opaque string.
+        ecdh: Box<[u8; 56]>,
+
+        /// The ML-KEM ciphertext, an opaque string.
+        mlkem: Box<[u8; 1568]>,
+
+        /// Symmetrically encrypted session key.
+        esk: Box<[u8]>,
+    },
+
     /// Unknown number of MPIs for an unknown algorithm.
     Unknown {
         /// The successfully parsed MPIs.
@@ -1028,6 +1976,61 @@ pub enum Ciphertext {
 }
 assert_send_and_sync!(Ciphertext);
 
+impl fmt::Debug for Ciphertext {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Ciphertext::RSA { c } =>
+                f.debug_struct("RSA")
+                .field("c", c)
+                .finish(),
+
+            Ciphertext::ElGamal { e, c } =>
+                f.debug_struct("ElGamal")
+                .field("e", e)
+                .field("c", c)
+                .finish(),
+
+            Ciphertext::ECDH { e, key } =>
+                f.debug_struct("ECDH")
+                .field("e", e)
+                .field("key", &hex::encode(key))
+                .finish(),
+
+            Ciphertext::X25519 { e, key } =>
+                f.debug_struct("X25519")
+                .field("e", &hex::encode(&e[..]))
+                .field("key", &hex::encode(key))
+                .finish(),
+
+            Ciphertext::X448 { e, key } =>
+                f.debug_struct("X448")
+                .field("e", &hex::encode(&e[..]))
+                .field("key", &hex::encode(key))
+                .finish(),
+
+            Ciphertext::MLKEM768_X25519 { ecdh, mlkem, esk } =>
+                f.debug_struct("MLKEM768_X25519")
+                .field("ecdh", &hex::encode(&ecdh[..]))
+                .field("mlkem", &hex::encode(&mlkem[..]))
+                .field("esk", &hex::encode(esk))
+                .finish(),
+
+            Ciphertext::MLKEM1024_X448 { ecdh, mlkem, esk } =>
+                f.debug_struct("MLKEM1024_X448")
+                .field("ecdh", &hex::encode(&ecdh[..]))
+                .field("mlkem", &hex::encode(&mlkem[..]))
+                .field("esk", &hex::encode(esk))
+                .finish(),
+
+            Ciphertext::Unknown { mpis, rest } =>
+                f.debug_struct("Unknown")
+                .field("mpis", mpis)
+                .field("rest", &hex::encode(rest))
+                .finish(),
+        }
+    }
+}
+
 impl Ciphertext {
     /// Returns, if known, the public-key algorithm for this
     /// ciphertext.
@@ -1037,19 +2040,23 @@ impl Ciphertext {
         // Fields are mostly MPIs that consist of two octets length
         // plus the big endian value itself. All other field types are
         // commented.
+        #[allow(deprecated)]
         match self {
             RSA { .. } => Some(PublicKeyAlgorithm::RSAEncryptSign),
             ElGamal { .. } => Some(PublicKeyAlgorithm::ElGamalEncrypt),
             ECDH { .. } => Some(PublicKeyAlgorithm::ECDH),
+            X25519 { .. } => Some(PublicKeyAlgorithm::X25519),
+            X448 { .. } => Some(PublicKeyAlgorithm::X448),
+            MLKEM768_X25519 { .. } => Some(PublicKeyAlgorithm::MLKEM768_X25519),
+            MLKEM1024_X448 { .. } => Some(PublicKeyAlgorithm::MLKEM1024_X448),
             Unknown { .. } => None,
         }
     }
 }
 
 impl Hash for Ciphertext {
-    fn hash(&self, mut hash: &mut dyn hash::Digest) {
+    fn hash(&self, mut hash: &mut hash::Context) -> Result<()> {
         self.serialize(&mut hash as &mut dyn Write)
-            .expect("hashing does not fail")
     }
 }
 
@@ -1058,7 +2065,7 @@ impl Arbitrary for Ciphertext {
     fn arbitrary(g: &mut Gen) -> Self {
         use crate::arbitrary_helper::gen_arbitrary_from_range;
 
-        match gen_arbitrary_from_range(0..3, g) {
+        match gen_arbitrary_from_range(0..7, g) {
             0 => Ciphertext::RSA {
                 c: MPI::arbitrary(g),
             },
@@ -1076,6 +2083,45 @@ impl Arbitrary for Ciphertext {
                     k.into_boxed_slice()
                 },
             },
+
+            3 => Ciphertext::X25519 {
+                e: Box::new(arbitrary(g)),
+                key: {
+                    let mut k = <Vec<u8>>::arbitrary(g);
+                    k.truncate(255);
+                    k.into_boxed_slice()
+                },
+            },
+
+            4 => Ciphertext::X448 {
+                e: Box::new(arbitrarize(g, [0; 56])),
+                key: {
+                    let mut k = <Vec<u8>>::arbitrary(g);
+                    k.truncate(255);
+                    k.into_boxed_slice()
+                },
+            },
+
+            5 => Ciphertext::MLKEM768_X25519 {
+                ecdh: Box::new(arbitrarize(g, [0; 32])),
+                mlkem: Box::new(arbitrarize(g, [0; 1088])),
+                esk: {
+                    let mut k = <Vec<u8>>::arbitrary(g);
+                    k.truncate(255);
+                    k.into_boxed_slice()
+                },
+            },
+
+            6 => Ciphertext::MLKEM1024_X448 {
+                ecdh: Box::new(arbitrarize(g, [0; 56])),
+                mlkem: Box::new(arbitrarize(g, [0; 1568])),
+                esk: {
+                    let mut k = <Vec<u8>>::arbitrary(g);
+                    k.truncate(255);
+                    k.into_boxed_slice()
+                },
+            },
+
             _ => unreachable!(),
         }
     }
@@ -1087,11 +2133,9 @@ impl Arbitrary for Ciphertext {
 /// [`Signature`] packets.
 ///
 ///   [`Signature`]: crate::packet::Signature
-///
-/// Note: This enum cannot be exhaustively matched to allow future
-/// extensions.
 #[non_exhaustive]
-#[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+#[allow(non_camel_case_types)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Signature {
     /// RSA signature.
     RSA {
@@ -1131,6 +2175,66 @@ pub enum Signature {
         s: MPI,
     },
 
+    /// Ed25519 signature.
+    Ed25519 {
+        /// The signature.
+        s: Box<[u8; 64]>,
+    },
+
+    /// Ed448 signature.
+    Ed448 {
+        /// The signature.
+        s: Box<[u8; 114]>,
+    },
+
+    /// Composite signature algorithm using ML-DSA-65 and Ed25519.
+    MLDSA65_Ed25519 {
+        /// The Ed25519 signature, an opaque string.
+        eddsa: Box<[u8; 64]>,
+
+        /// The ML-DSA signature, an opaque string.
+        mldsa: Box<[u8; 3309]>,
+    },
+
+    /// Composite signature algorithm using ML-DSA-87 and Ed448.
+    MLDSA87_Ed448 {
+        /// The Ed448 signature, an opaque string.
+        eddsa: Box<[u8; 114]>,
+
+        /// The ML-DSA signature, an opaque string.
+        mldsa: Box<[u8; 4627]>,
+    },
+
+    /// SLH-DSA-SHAKE-128s signature.
+    ///
+    /// Note: [RFC 9980 only specifies the SHAKE variant of the
+    /// SLH-DSA
+    /// algorithm](https://www.rfc-editor.org/rfc/rfc9980.html#name-supported-public-key-algori).
+    SLHDSA128s {
+        /// The signature, an opaque string.
+        sig: Box<[u8; 7856]>,
+    },
+
+    /// SLH-DSA-SHAKE-128f signature.
+    ///
+    /// Note: [RFC 9980 only specifies the SHAKE variant of the
+    /// SLH-DSA
+    /// algorithm](https://www.rfc-editor.org/rfc/rfc9980.html#name-supported-public-key-algori).
+    SLHDSA128f {
+        /// The signature, an opaque string.
+        sig: Box<[u8; 17088]>,
+    },
+
+    /// SLH-DSA-SHAKE-256s signature.
+    ///
+    /// Note: [RFC 9980 only specifies the SHAKE variant of the
+    /// SLH-DSA
+    /// algorithm](https://www.rfc-editor.org/rfc/rfc9980.html#name-supported-public-key-algori).
+    SLHDSA256s {
+        /// The signature, an opaque string.
+        sig: Box<[u8; 29792]>,
+    },
+
     /// Unknown number of MPIs for an unknown algorithm.
     Unknown {
         /// The successfully parsed MPIs.
@@ -1141,10 +2245,87 @@ pub enum Signature {
 }
 assert_send_and_sync!(Signature);
 
+impl fmt::Debug for Signature {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Signature::RSA { s } =>
+                f.debug_struct("RSA")
+                .field("s", s)
+                .finish(),
+
+            Signature::DSA { r, s } =>
+                f.debug_struct("DSA")
+                .field("r", r)
+                .field("s", s)
+                .finish(),
+
+            Signature::ElGamal { r, s } =>
+                f.debug_struct("ElGamal")
+                .field("r", r)
+                .field("s", s)
+                .finish(),
+
+            Signature::EdDSA { r, s } =>
+                f.debug_struct("EdDSA")
+                .field("r", r)
+                .field("s", s)
+                .finish(),
+
+            Signature::ECDSA { r, s } =>
+                f.debug_struct("ECDSA")
+                .field("r", r)
+                .field("s", s)
+                .finish(),
+
+            Signature::Ed25519 { s } =>
+                f.debug_struct("Ed25519")
+                .field("s", &hex::encode(&s[..]))
+                .finish(),
+
+            Signature::Ed448 { s } =>
+                f.debug_struct("Ed448")
+                .field("s", &hex::encode(&s[..]))
+                .finish(),
+
+            Signature::MLDSA65_Ed25519 { eddsa, mldsa } =>
+                f.debug_struct("MLDSA65_Ed25519")
+                .field("eddsa", &hex::encode(&eddsa[..]))
+                .field("mldsa", &hex::encode(&mldsa[..]))
+                .finish(),
+
+            Signature::MLDSA87_Ed448 { eddsa, mldsa } =>
+                f.debug_struct("MLDSA87_Ed448")
+                .field("eddsa", &hex::encode(&eddsa[..]))
+                .field("mldsa", &hex::encode(&mldsa[..]))
+                .finish(),
+
+            Signature::SLHDSA128s { sig } =>
+                f.debug_struct("SLHDSA128s")
+                .field("sig", &hex::encode(sig.as_ref()))
+                .finish(),
+
+            Signature::SLHDSA128f { sig } =>
+                f.debug_struct("SLHDSA128f")
+                .field("sig", &hex::encode(sig.as_ref()))
+                .finish(),
+
+            Signature::SLHDSA256s { sig } =>
+                f.debug_struct("SLHDSA256s")
+                .field("sig", &hex::encode(sig.as_ref()))
+                .finish(),
+
+            Signature::Unknown { mpis, rest } =>
+                f.debug_struct("Unknown")
+                .field("mpis", mpis)
+                .field("rest", &hex::encode(rest))
+                .finish(),
+        }
+    }
+}
+
 impl Hash for Signature {
-    fn hash(&self, mut hash: &mut dyn hash::Digest) {
+    fn hash(&self, mut hash: &mut hash::Context) -> Result<()> {
         self.serialize(&mut hash as &mut dyn Write)
-            .expect("hashing does not fail")
     }
 }
 
@@ -1153,7 +2334,7 @@ impl Arbitrary for Signature {
     fn arbitrary(g: &mut Gen) -> Self {
         use crate::arbitrary_helper::gen_arbitrary_from_range;
 
-        match gen_arbitrary_from_range(0..4, g) {
+        match gen_arbitrary_from_range(0..8, g) {
             0 => Signature::RSA  {
                 s: MPI::arbitrary(g),
             },
@@ -1173,6 +2354,24 @@ impl Arbitrary for Signature {
                 s: MPI::arbitrary(g),
             },
 
+            4 => Signature::Ed25519  {
+                s: Box::new(arbitrarize(g, [0; 64])),
+            },
+
+            5 => Signature::Ed448  {
+                s: Box::new(arbitrarize(g, [0; 114])),
+            },
+
+            6 => Signature::MLDSA65_Ed25519  {
+                eddsa: Box::new(arbitrarize(g, [0; 64])),
+                mldsa: Box::new(arbitrarize(g, [0; 3309])),
+            },
+
+            7 => Signature::MLDSA87_Ed448  {
+                eddsa: Box::new(arbitrarize(g, [0; 114])),
+                mldsa: Box::new(arbitrarize(g, [0; 4627])),
+            },
+
             _ => unreachable!(),
         }
     }
@@ -1182,6 +2381,7 @@ impl Arbitrary for Signature {
 mod tests {
     use super::*;
     use crate::parse::Parse;
+    use crate::serialize::MarshalInto;
 
     quickcheck! {
         fn mpi_roundtrip(mpi: MPI) -> bool {
@@ -1194,29 +2394,11 @@ mod tests {
     quickcheck! {
         fn pk_roundtrip(pk: PublicKey) -> bool {
             use std::io::Cursor;
-            use crate::PublicKeyAlgorithm::*;
 
             let mut buf = Vec::new();
             pk.serialize(&mut buf).unwrap();
             let cur = Cursor::new(buf);
-
-            #[allow(deprecated)]
-            let pk_ = match &pk {
-                PublicKey::RSA { .. } =>
-                    PublicKey::parse(RSAEncryptSign, cur).unwrap(),
-                PublicKey::DSA { .. } =>
-                    PublicKey::parse(DSA, cur).unwrap(),
-                PublicKey::ElGamal { .. } =>
-                    PublicKey::parse(ElGamalEncrypt, cur).unwrap(),
-                PublicKey::EdDSA { .. } =>
-                    PublicKey::parse(EdDSA, cur).unwrap(),
-                PublicKey::ECDSA { .. } =>
-                    PublicKey::parse(ECDSA, cur).unwrap(),
-                PublicKey::ECDH { .. } =>
-                    PublicKey::parse(ECDH, cur).unwrap(),
-
-                PublicKey::Unknown { .. } => unreachable!(),
-            };
+            let pk_ = PublicKey::parse(pk.algo().unwrap(), cur).unwrap();
 
             pk == pk_
         }
@@ -1243,30 +2425,11 @@ mod tests {
 
     quickcheck! {
         fn sk_roundtrip(sk: SecretKeyMaterial) -> bool {
-            use std::io::Cursor;
-            use crate::PublicKeyAlgorithm::*;
-
             let mut buf = Vec::new();
             sk.serialize(&mut buf).unwrap();
-            let cur = Cursor::new(buf);
-
-            #[allow(deprecated)]
-            let sk_ = match &sk {
-                SecretKeyMaterial::RSA { .. } =>
-                    SecretKeyMaterial::parse(RSAEncryptSign, cur).unwrap(),
-                SecretKeyMaterial::DSA { .. } =>
-                    SecretKeyMaterial::parse(DSA, cur).unwrap(),
-                SecretKeyMaterial::EdDSA { .. } =>
-                    SecretKeyMaterial::parse(EdDSA, cur).unwrap(),
-                SecretKeyMaterial::ECDSA { .. } =>
-                    SecretKeyMaterial::parse(ECDSA, cur).unwrap(),
-                SecretKeyMaterial::ECDH { .. } =>
-                    SecretKeyMaterial::parse(ECDH, cur).unwrap(),
-                SecretKeyMaterial::ElGamal { .. } =>
-                    SecretKeyMaterial::parse(ElGamalEncrypt, cur).unwrap(),
-
-                SecretKeyMaterial::Unknown { .. } => unreachable!(),
-            };
+            let sk_ =
+                SecretKeyMaterial::from_bytes(sk.algo().unwrap(),
+                                              &buf).unwrap();
 
             sk == sk_
         }
@@ -1275,23 +2438,11 @@ mod tests {
     quickcheck! {
         fn ct_roundtrip(ct: Ciphertext) -> bool {
             use std::io::Cursor;
-            use crate::PublicKeyAlgorithm::*;
 
             let mut buf = Vec::new();
             ct.serialize(&mut buf).unwrap();
             let cur = Cursor::new(buf);
-
-            #[allow(deprecated)]
-            let ct_ = match &ct {
-                Ciphertext::RSA { .. } =>
-                    Ciphertext::parse(RSAEncryptSign, cur).unwrap(),
-                Ciphertext::ElGamal { .. } =>
-                    Ciphertext::parse(ElGamalEncrypt, cur).unwrap(),
-                Ciphertext::ECDH { .. } =>
-                    Ciphertext::parse(ECDH, cur).unwrap(),
-
-                Ciphertext::Unknown { .. } => unreachable!(),
-            };
+            let ct_ = Ciphertext::parse(ct.pk_algo().unwrap(), cur).unwrap();
 
             ct == ct_
         }
@@ -1318,11 +2469,185 @@ mod tests {
                     Signature::parse(EdDSA, cur).unwrap(),
                 Signature::ECDSA { .. } =>
                     Signature::parse(ECDSA, cur).unwrap(),
+                Signature::Ed25519 { .. } =>
+                    Signature::parse(Ed25519, cur).unwrap(),
+                Signature::Ed448 { .. } =>
+                    Signature::parse(Ed448, cur).unwrap(),
+
+                Signature::MLDSA65_Ed25519 { .. } =>
+                    Signature::parse(MLDSA65_Ed25519, cur).unwrap(),
+                Signature::MLDSA87_Ed448 { .. } =>
+                    Signature::parse(MLDSA87_Ed448, cur).unwrap(),
+
+                Signature::SLHDSA128s { .. } =>
+                    Signature::parse(SLHDSA128s, cur).unwrap(),
+                Signature::SLHDSA128f { .. } =>
+                    Signature::parse(SLHDSA128f, cur).unwrap(),
+                Signature::SLHDSA256s { .. } =>
+                    Signature::parse(SLHDSA256s, cur).unwrap(),
 
                 Signature::Unknown { .. } => unreachable!(),
             };
 
             sig == sig_
         }
+    }
+
+    macro_rules! mpis_parse_test {
+        ($MPI:ident) => {
+            // The number 511.
+            let mpi = $MPI::from_bytes(b"\x00\x09\x01\xff").unwrap();
+            assert_eq!(mpi.value().len(), 2);
+            assert_eq!(mpi.bits(), 9);
+            assert_eq!(mpi.value()[0], 1);
+            assert_eq!(mpi.value()[1], 0xff);
+
+            let check = |bytes: &[u8]| {
+                eprintln!("-------------------------------\n\
+                           Raw MPI: {}", crate::fmt::hex::encode(&bytes));
+
+                assert!(bytes.len() >= 2);
+
+                // Create a canonical MPI from the value (just skip the first
+                // two bytes).
+                let canonical = $MPI::new(&bytes[2..]);
+                assert!(canonical.well_formed());
+
+                eprintln!("Canonical MPI: {:?}", canonical);
+
+                // Parse the MPI.
+                let mpi = $MPI::from_bytes(bytes)
+                    .expect("Can parse malformed MPIs");
+
+                eprintln!("Parsed MPI: {:?}", mpi);
+
+                // Make sure we parsed the whole input.
+                assert_eq!(mpi.wire_bytes(), bytes.len() - 2);
+
+                // Extract the length (in bits).
+                let wire_bits = ((bytes[0] as usize) << 8) + (bytes[1] as usize);
+
+                // Make sure MPI::from_bytes and MPI::from_wire agree.
+                assert_eq!(mpi,
+                           $MPI::from_wire(wire_bits, &bytes[2..])
+                           .expect("can create MPI"));
+
+                // The returned value should have any leading zeros
+                // removed.
+                assert_eq!(mpi.value(), canonical.value());
+
+                assert_eq!(mpi.wire_bits(), wire_bits);
+                assert_eq!(mpi.bits(), canonical.bits());
+
+                if mpi.well_formed() {
+                    assert_eq!(mpi, canonical);
+                } else {
+                    assert_ne!(mpi, canonical);
+                }
+
+                // Check that we can serialize the MPIs and that we get
+                // the same thing back.
+                assert_eq!(mpi.serialized_len(), bytes.len());
+
+                canonical.to_vec().expect("can serialize");
+
+                let serialized = mpi.to_vec().expect("can serialize");
+                assert_eq!(bytes, serialized);
+
+                // Hash the MPIs.
+                let mut mpi_hash = HashAlgorithm::SHA256.context()
+                    .expect("have SHA256")
+                    .for_digest();
+                mpi.hash(&mut mpi_hash)
+                    .expect("can hash");
+                let mpi_digest = mpi_hash.into_digest()
+                    .expect("can hash");
+
+                // Check that the hash is correct (it's the hash of the
+                // serialized form).
+                let mut bytes_hash = HashAlgorithm::SHA256.context()
+                    .expect("have SHA256")
+                    .for_digest();
+                bytes_hash.update(bytes);
+                let bytes_digest = bytes_hash.into_digest()
+                    .expect("can hash");
+
+                assert_eq!(bytes_digest, mpi_digest);
+
+                // Make sure a malformed MPI's hash does not match the
+                // well formed MPI's hash.
+                let mut canonical_hash = HashAlgorithm::SHA256.context()
+                    .expect("have SHA256")
+                    .for_digest();
+                canonical.hash(&mut canonical_hash)
+                    .expect("can hash");
+                let canonical_digest = canonical_hash.into_digest()
+                    .expect("can hash");
+
+                if mpi.well_formed() {
+                    assert_eq!(canonical_digest, mpi_digest);
+                } else {
+                    assert_ne!(canonical_digest, mpi_digest);
+                }
+            };
+
+            // The number 1, correctly encoded.
+            check(b"\x00\x01\x01");
+
+            // The number 1.  The length includes some leading zero bits (the
+            // length should be 1, not 2).
+            check(b"\x00\x02\x01");
+
+            // The number 0.  The length includes some leading zero bits (the
+            // length should be 0).
+            check(b"\x00\x20\x00\x00\x00\x00");
+            check(b"\x00\x1F\x00\x00\x00\x00");
+
+            // The number 16.  The length includes some leading zero bits (the
+            // length should be 17).
+            check(b"\x00\x20\x00\x00\x01\x00");
+            check(b"\x00\x19\x00\x00\x01\x00");
+
+            // The number 0xFE00000000.  The length does not include all of
+            // the non-zero bits.
+            check(b"\x00\x21\xFE\x00\x00\x00\x00");
+        };
+    }
+
+    #[test]
+    fn mpis_parse_test() {
+        mpis_parse_test!(MPI);
+    }
+
+    // Make ProtectedMPI look more like MPI so that the above test
+    // works.
+    impl ProtectedMPI {
+        fn from_bytes(bytes: &[u8]) -> Result<Self> {
+            let wire_bits = ((bytes[0] as usize) << 8) + (bytes[1] as usize);
+            ProtectedMPI::from_wire(wire_bits, &bytes[2..])
+        }
+    }
+
+    impl Hash for ProtectedMPI {
+        fn hash(&self, hash: &mut hash::Context) -> Result<()> {
+            let len = self.wire_bits() as u16;
+
+            hash.update(&len.to_be_bytes());
+
+            // Restore leading zeros.
+            let wire_bytes = self.wire_bytes();
+            assert!(wire_bytes >= self.value().len());
+            for _ in self.value().len()..wire_bytes {
+                hash.update(&[0]);
+            }
+
+            hash.update(&self.value);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn protected_mpis_parse_test() {
+        mpis_parse_test!(ProtectedMPI);
     }
 }

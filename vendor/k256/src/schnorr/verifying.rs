@@ -1,21 +1,22 @@
 //! Taproot Schnorr verifying key.
 
-use super::{tagged_hash, Signature, CHALLENGE_TAG};
+use super::{CHALLENGE_TAG, Signature, tagged_hash};
 use crate::{AffinePoint, FieldBytes, ProjectivePoint, PublicKey, Scalar};
 use elliptic_curve::{
-    bigint::U256,
-    group::prime::PrimeCurveAffine,
-    ops::{LinearCombination, Reduce},
+    group::CurveAffine,
+    ops::{MulByGeneratorVartime, Reduce},
     point::DecompactPoint,
 };
 use sha2::{
-    digest::{consts::U32, FixedOutput},
     Digest, Sha256,
+    digest::{Update, consts::U32},
 };
-use signature::{hazmat::PrehashVerifier, DigestVerifier, Error, Result, Verifier};
+use signature::{
+    DigestVerifier, Error, MultipartVerifier, Result, Verifier, hazmat::PrehashVerifier,
+};
 
 #[cfg(feature = "serde")]
-use serdect::serde::{de, ser, Deserialize, Serialize};
+use serdect::serde::{Deserialize, Serialize, de, ser};
 
 /// Taproot Schnorr verifying key.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -25,34 +26,57 @@ pub struct VerifyingKey {
 }
 
 impl VerifyingKey {
+    /// Parse verifying key from big endian-encoded x-coordinate.
+    ///
+    /// # Errors
+    /// Returns an error if a curve point could not be reconstructed from `x_bytes.`
+    pub fn from_bytes(x_bytes: &FieldBytes) -> Result<Self> {
+        AffinePoint::decompact(x_bytes)
+            .into_option()
+            .ok_or_else(Error::new)?
+            .try_into()
+    }
+
+    /// Parse verifying key from big endian-encoded x-coordinate.
+    ///
+    /// # Errors
+    /// Returns an error if `x_bytes` is not 32-bytes long or if a valid curve point could not
+    /// be reconstructed.
+    pub fn from_slice(x_bytes: &[u8]) -> Result<Self> {
+        let x_bytes = FieldBytes::try_from(x_bytes).map_err(|_| Error::new())?;
+        Self::from_bytes(&x_bytes)
+    }
+
     /// Borrow the inner [`AffinePoint`] this type wraps.
+    #[must_use]
     pub fn as_affine(&self) -> &AffinePoint {
         self.inner.as_affine()
     }
 
     /// Serialize as bytes.
+    #[must_use]
     pub fn to_bytes(&self) -> FieldBytes {
         self.as_affine().x.to_bytes()
     }
 
     /// Compute Schnorr signature.
     ///
-    /// # ⚠️ Warning
+    /// <div class="warning">
+    /// <b>Warning<b>
     ///
-    /// This is a low-level interface intended only for unusual use cases
-    /// involving verifying pre-hashed messages, or "raw" messages where the
-    /// message is not hashed at all prior to being used to generate the
-    /// Schnorr signature.
+    /// This is a low-level interface intended only for unusual use cases involving verifying
+    /// pre-hashed messages, or "raw" messages where the message is not hashed at all prior to being
+    /// used to generate the Schnorr signature.
     ///
     /// The preferred interfaces are the [`DigestVerifier`] or [`PrehashVerifier`] traits.
-    pub fn verify_raw(
-        &self,
-        message: &[u8],
-        signature: &Signature,
-    ) -> core::result::Result<(), Error> {
+    /// </div>
+    ///
+    /// # Errors
+    /// Returns [`Error`] if `signature` is not valid for `message`.
+    pub fn verify_raw(&self, message: &[u8], signature: &Signature) -> Result<()> {
         let (r, s) = signature.split();
 
-        let e = <Scalar as Reduce<U256>>::reduce_bytes(
+        let e = <Scalar as Reduce<FieldBytes>>::reduce(
             &tagged_hash(CHALLENGE_TAG)
                 .chain_update(signature.r.to_bytes())
                 .chain_update(self.to_bytes())
@@ -60,11 +84,10 @@ impl VerifyingKey {
                 .finalize(),
         );
 
-        let R = ProjectivePoint::lincomb(
-            &ProjectivePoint::GENERATOR,
+        let R = ProjectivePoint::mul_by_generator_and_mul_add_vartime(
             s,
+            &(-e),
             &self.inner.to_projective(),
-            &-e,
         )
         .to_affine();
 
@@ -74,15 +97,6 @@ impl VerifyingKey {
 
         Ok(())
     }
-
-    /// Parse verifying key from big endian-encoded x-coordinate.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let maybe_affine_point = AffinePoint::decompact(FieldBytes::from_slice(bytes));
-        let affine_point = Option::from(maybe_affine_point).ok_or_else(Error::new)?;
-        PublicKey::from_affine(affine_point)
-            .map_err(|_| Error::new())?
-            .try_into()
-    }
 }
 
 //
@@ -91,26 +105,40 @@ impl VerifyingKey {
 
 impl<D> DigestVerifier<D, Signature> for VerifyingKey
 where
-    D: Digest + FixedOutput<OutputSize = U32>,
+    D: Digest<OutputSize = U32> + Update,
 {
-    fn verify_digest(&self, digest: D, signature: &Signature) -> Result<()> {
-        self.verify_prehash(digest.finalize_fixed().as_slice(), signature)
+    fn verify_digest<F: Fn(&mut D) -> Result<()>>(
+        &self,
+        f: F,
+        signature: &Signature,
+    ) -> Result<()> {
+        let mut digest = D::new();
+        f(&mut digest)?;
+        self.verify_prehash(&digest.finalize(), signature)
     }
 }
 
 impl PrehashVerifier<Signature> for VerifyingKey {
-    fn verify_prehash(
-        &self,
-        prehash: &[u8],
-        signature: &Signature,
-    ) -> core::result::Result<(), Error> {
+    fn verify_prehash(&self, prehash: &[u8], signature: &Signature) -> Result<()> {
         self.verify_raw(prehash, signature)
     }
 }
 
 impl Verifier<Signature> for VerifyingKey {
     fn verify(&self, msg: &[u8], signature: &Signature) -> Result<()> {
-        self.verify_digest(Sha256::new_with_prefix(msg), signature)
+        self.multipart_verify(&[msg], signature)
+    }
+}
+
+impl MultipartVerifier<Signature> for VerifyingKey {
+    fn multipart_verify(&self, msg: &[&[u8]], signature: &Signature) -> Result<()> {
+        self.verify_digest(
+            |digest: &mut Sha256| {
+                msg.iter().for_each(|&slice| Update::update(digest, slice));
+                Ok(())
+            },
+            signature,
+        )
     }
 }
 
@@ -142,6 +170,20 @@ impl From<&VerifyingKey> for PublicKey {
     }
 }
 
+impl TryFrom<AffinePoint> for VerifyingKey {
+    type Error = Error;
+
+    fn try_from(mut point: AffinePoint) -> Result<VerifyingKey> {
+        if point.y.normalize().is_odd().into() {
+            point = -point;
+        }
+
+        PublicKey::try_from(point)
+            .map_err(|_| Error::new())?
+            .try_into()
+    }
+}
+
 impl TryFrom<PublicKey> for VerifyingKey {
     type Error = Error;
 
@@ -159,6 +201,14 @@ impl TryFrom<&PublicKey> for VerifyingKey {
 
     fn try_from(public_key: &PublicKey) -> Result<VerifyingKey> {
         Self::try_from(*public_key)
+    }
+}
+
+impl TryFrom<&[u8]> for VerifyingKey {
+    type Error = Error;
+
+    fn try_from(x_bytes: &[u8]) -> Result<VerifyingKey> {
+        Self::from_slice(x_bytes)
     }
 }
 

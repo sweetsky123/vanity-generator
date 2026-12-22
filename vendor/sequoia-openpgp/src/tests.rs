@@ -6,6 +6,11 @@
 use std::fmt;
 use std::collections::BTreeMap;
 
+use crate::{Cert, PublicKeyAlgorithm, Result};
+use crate::packet::key;
+use crate::packet::key::{Key4, Key6};
+use crate::parse::Parse;
+
 pub struct Test {
     path: &'static str,
     pub bytes: &'static [u8],
@@ -53,34 +58,125 @@ pub const TSKS: &[&Test] = &[
     t!("keys/testy-private.pgp"),
 ];
 
+pub const PQC_CERT_PAIRS: &[(PublicKeyAlgorithm, &str, &str)] = &[
+    //
+    // artifacts/ test vectors from ietf draft
+    //
+    (PublicKeyAlgorithm::MLDSA65_Ed25519,
+    "pqc/ietf/v6-mldsa-65-sample-pk.pgp",
+    "pqc/ietf/v6-mldsa-65-sample-sk.pgp"
+    ),
+    (PublicKeyAlgorithm::MLDSA87_Ed448,
+    "pqc/ietf/v6-mldsa-87-sample-pk.pgp",
+    "pqc/ietf/v6-mldsa-87-sample-sk.pgp"
+    ),
+    (PublicKeyAlgorithm::SLHDSA128s,
+    "pqc/ietf/v6-slhdsa-128s-sample-pk.pgp",
+    "pqc/ietf/v6-slhdsa-128s-sample-sk.pgp"
+    ),
+    (PublicKeyAlgorithm::SLHDSA128f,
+    "pqc/ietf/v6-slhdsa-128f-sample-pk.pgp",
+    "pqc/ietf/v6-slhdsa-128f-sample-sk.pgp"
+    ),
+    (PublicKeyAlgorithm::SLHDSA256s,
+    "pqc/ietf/v6-slhdsa-256s-sample-pk.pgp",
+    "pqc/ietf/v6-slhdsa-256s-sample-sk.pgp"
+    ),
+    (PublicKeyAlgorithm::Ed25519,
+    "pqc/ietf/v4-eddsa-sample-pk.pgp",
+    "pqc/ietf/v4-eddsa-sample-sk.pgp"
+    ),
+    //
+    // rpgp artifacts
+    //
+    (PublicKeyAlgorithm::Ed25519,
+    "pqc/rpgp/rsop_draft-ietf-openpgp-pqc-08-v4-ed25519-mlkem768x25519_alice_pk.pgp",
+    "pqc/rpgp/rsop_draft-ietf-openpgp-pqc-08-v4-ed25519-mlkem768x25519_alice_sk.pgp"
+    ),
+    (PublicKeyAlgorithm::Ed25519,
+    "pqc/rpgp/rsop_draft-ietf-openpgp-pqc-08-v6-ed25519-mlkem768x25519_alice_pk.pgp",
+    "pqc/rpgp/rsop_draft-ietf-openpgp-pqc-08-v6-ed25519-mlkem768x25519_alice_sk.pgp"
+    ),
+    (PublicKeyAlgorithm::MLDSA65_Ed25519,
+    "pqc/rpgp/rsop_draft-ietf-openpgp-pqc-08-v6-mldsa65ed25519-mlkem768x25519_alice_pk.pgp",
+    "pqc/rpgp/rsop_draft-ietf-openpgp-pqc-08-v6-mldsa65ed25519-mlkem768x25519_alice_sk.pgp"
+    ),
+    (PublicKeyAlgorithm::MLDSA87_Ed448,
+    "pqc/rpgp/rsop_draft-ietf-openpgp-pqc-08-v6-mldsa87ed448-mlkem1024x448_alice_pk.pgp",
+    "pqc/rpgp/rsop_draft-ietf-openpgp-pqc-08-v6-mldsa87ed448-mlkem1024x448_alice_sk.pgp"
+    ),
+    (PublicKeyAlgorithm::SLHDSA128f,
+    "pqc/rpgp/rsop_draft-ietf-openpgp-pqc-08-v6-slhdsashake128f-mlkem768x25519_alice_pk.pgp",
+    "pqc/rpgp/rsop_draft-ietf-openpgp-pqc-08-v6-slhdsashake128f-mlkem768x25519_alice_sk.pgp"
+    ),
+    (PublicKeyAlgorithm::SLHDSA128s,
+    "pqc/rpgp/rsop_draft-ietf-openpgp-pqc-08-v6-slhdsashake128s-mlkem768x25519_alice_pk.pgp",
+    "pqc/rpgp/rsop_draft-ietf-openpgp-pqc-08-v6-slhdsashake128s-mlkem768x25519_alice_sk.pgp"
+    ),
+    (PublicKeyAlgorithm::SLHDSA256s,
+    "pqc/rpgp/rsop_draft-ietf-openpgp-pqc-08-v6-slhdsashake256s-mlkem1024x448_alice_pk.pgp",
+    "pqc/rpgp/rsop_draft-ietf-openpgp-pqc-08-v6-slhdsashake256s-mlkem1024x448_alice_sk.pgp"
+    ),
+    //
+    // gopenpgp artifacts
+    //
+    (PublicKeyAlgorithm::MLDSA65_Ed25519,
+    "pqc/gopenpgp/gosop_draft-ietf-openpgp-pqc-09_alice_pk.pgp",
+    "pqc/gopenpgp/gosop_draft-ietf-openpgp-pqc-09_alice_sk.pgp"
+    ),
+    (PublicKeyAlgorithm::MLDSA87_Ed448,
+    "pqc/gopenpgp/gosop_draft-ietf-openpgp-pqc-09-high-security_alice_pk.pgp",
+    "pqc/gopenpgp/gosop_draft-ietf-openpgp-pqc-09-high-security_alice_sk.pgp"
+    ),
+];
+
 /// Returns the content of the given file below `openpgp/tests/data`.
 pub fn file(name: &str) -> &'static [u8] {
-    lazy_static::lazy_static! {
-        static ref FILES: BTreeMap<&'static str, &'static [u8]> = {
-            let mut m: BTreeMap<&'static str, &'static [u8]> =
-                Default::default();
+    use std::sync::OnceLock;
 
-            macro_rules! add {
-                ( $key: expr, $path: expr ) => {
-                    m.insert($key, include_bytes!($path))
-                }
+    static FILES: OnceLock<BTreeMap<&'static str, &'static [u8]>>
+        = OnceLock::new();
+    FILES.get_or_init(|| {
+        let mut m: BTreeMap<&'static str, &'static [u8]> =
+            Default::default();
+
+        macro_rules! add {
+            ( $key: expr, $path: expr ) => {
+                m.insert($key, include_bytes!($path))
             }
-            include!(concat!(env!("OUT_DIR"), "/tests.index.rs.inc"));
+        }
+        include!(concat!(env!("OUT_DIR"), "/tests.index.rs.inc"));
 
-            // Sanity checks.
-            assert!(m.contains_key("messages/a-cypherpunks-manifesto.txt"));
-            assert!(m.contains_key("keys/testy.pgp"));
-            assert!(m.contains_key("keys/testy-private.pgp"));
-            m
-        };
-    }
-
-    FILES.get(name).unwrap_or_else(|| panic!("No such file {:?}", name))
+        // Sanity checks.
+        assert!(m.contains_key("messages/a-cypherpunks-manifesto.txt"));
+        assert!(m.contains_key("keys/testy.pgp"));
+        assert!(m.contains_key("keys/testy-private.pgp"));
+        m
+    }).get(name).unwrap_or_else(|| panic!("No such file {:?}", name))
 }
 
 /// Returns the content of the given file below `openpgp/tests/data/keys`.
 pub fn key(name: &str) -> &'static [u8] {
     file(&format!("keys/{}", name))
+}
+
+/// Returns a fixed v4 RSA key of the requested size.
+pub fn key4_rsa<R>(bits: usize) -> Result<Key4<key::SecretParts, R>>
+    where R: key::KeyRole,
+{
+    // Generated using the generate-rsa-test-key example.
+    let cert = Cert::from_bytes(key(&format!("rsa{}-private.pgp", bits)))?;
+    let key = cert.primary_key().key().parts_as_secret()?;
+    assert_eq!(key.mpis().bits(), Some(bits));
+    Key4::with_secret(crate::now(), key.pk_algo(),
+                      key.mpis().clone(), key.secret().clone())
+}
+
+/// Returns a fixed v6 RSA key of the requested size.
+pub fn key6_rsa<R>(bits: usize) -> Result<Key6<key::SecretParts, R>>
+    where R: key::KeyRole,
+{
+    key4_rsa(bits).map(Key6::from_common)
 }
 
 /// Returns the content of the given file below `openpgp/tests/data/messages`.

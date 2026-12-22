@@ -14,36 +14,31 @@
 //!   [`VerifyingKey`] types which natively implement ECDSA/secp256k1 signing and
 //!   verification.
 //!
-//! Most users of this library who want to sign/verify signatures will want to
-//! enable the `ecdsa` and `sha256` Cargo features.
+//! ## Signing/Verification Example
 //!
-//! ## Signing and Verifying Signatures
-//!
-//! This example requires the `ecdsa` and `sha256` Cargo features are enabled:
-//!
-//! ```
-//! # #[cfg(all(feature = "ecdsa", feature = "sha256"))]
-//! # {
+#![cfg_attr(all(feature = "ecdsa", feature = "getrandom"), doc = "```")]
+#![cfg_attr(not(all(feature = "ecdsa", feature = "getrandom")), doc = "```ignore")]
+//! # fn main() -> Result<(), Box<dyn core::error::Error>> {
+//! // NOTE: requires the `ecdsa` and `getrandom` crate features are enabled
 //! use k256::{
 //!     ecdsa::{SigningKey, Signature, signature::Signer},
+//!     elliptic_curve::Generate,
 //!     SecretKey,
 //! };
-//! use rand_core::OsRng; // requires 'getrandom' feature
 //!
 //! // Signing
-//! let signing_key = SigningKey::random(&mut OsRng); // Serialize with `::to_bytes()`
-//! let message = b"ECDSA proves knowledge of a secret number in the context of a single message";
+//! let signing_key = SigningKey::generate(); // Serialize with `::to_bytes()`
+//! let verifying_key_bytes = signing_key.verifying_key().to_sec1_point(true); // 33-bytes
 //!
-//! // Note: The signature type must be annotated or otherwise inferable as
-//! // `Signer` has many impls of the `Signer` trait (for both regular and
-//! // recoverable signature types).
+//! let message = b"ECDSA proves knowledge of a secret number in the context of a single message";
 //! let signature: Signature = signing_key.sign(message);
 //!
 //! // Verification
-//! use k256::{EncodedPoint, ecdsa::{VerifyingKey, signature::Verifier}};
+//! use k256::{Sec1Point, ecdsa::{VerifyingKey, signature::Verifier}};
 //!
-//! let verifying_key = VerifyingKey::from(&signing_key); // Serialize with `::to_encoded_point()`
-//! assert!(verifying_key.verify(message, &signature).is_ok());
+//! let verifying_key = VerifyingKey::from_sec1_bytes(verifying_key_bytes.as_ref())?;
+//! verifying_key.verify(message, &signature)?;
+//! # Ok(())
 //! # }
 //! ```
 //!
@@ -58,65 +53,14 @@
 //!
 //! One common application of signature recovery with secp256k1 is Ethereum.
 //!
-//! ### Upgrading recoverable signature code from earlier versions of `k256`
-//!
-//! The v0.12 release of `k256` contains a brand new recoverable signature API
-//! from previous releases. Functionality has been upstreamed from `k256` to a
-//! generic implementation in the [`ecdsa`](`ecdsa_core`) crate.
-//!
-//! If you previously used `k256::ecdsa::recoverable::Signature`, the old
-//! functionality now uses a "detached" [`Signature`] and [`RecoveryId`].
-//! Here is where the various functionality went:
-//!
-//! - Signing now requires the use of the [`hazmat::SignPrimitive`] trait
-//!   (see examples immediately below).
-//! - Signature recovery is now implemented as methods of the [`VerifyingKey`]
-//!   type (i.e. `::recover_from_*`).
-//! - Trial recovery is now defined on the [`RecoveryId`] type
-//!   (i.e. `::trial_recovery_from_*`).
-//!
-//! ### Computing a signature with a [`RecoveryId`].
-//!
-//! This example shows how to compute a signature and its associated
-//! [`RecoveryId`] in a manner which is byte-for-byte compatible with
-//! Ethereum libraries, leveraging the [`SigningKey::sign_digest_recoverable`]
-//! API:
-//!
-#![cfg_attr(feature = "std", doc = "```")]
-#![cfg_attr(not(feature = "std"), doc = "```ignore")]
-//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use hex_literal::hex;
-//! use k256::ecdsa::{hazmat::SignPrimitive, RecoveryId, Signature, SigningKey};
-//! use sha2::Sha256;
-//! use sha3::{Keccak256, Digest};
-//!
-//! let signing_key = SigningKey::from_bytes(&hex!(
-//!     "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318"
-//! ).into())?;
-//!
-//! let msg = hex!("e9808504e3b29200831e848094f0109fc8df283027b6285cc889f5aa624eac1f55843b9aca0080018080");
-//! let digest = Keccak256::new_with_prefix(msg);
-//! let (signature, recid) = signing_key.sign_digest_recoverable(digest)?;
-//!
-//! assert_eq!(
-//!     signature.to_bytes().as_slice(),
-//!     &hex!("c9cf86333bcb065d140032ecaab5d9281bde80f21b9687b3e94161de42d51895727a108a0b8d101465414033c3f705a9c7b826e596766046ee1183dbc8aeaa68")
-//! );
-//!
-//! assert_eq!(recid, RecoveryId::try_from(0u8).unwrap());
-//! # Ok(())
-//! # }
-//! ```
-//!
 //! ### Recovering a [`VerifyingKey`] from a signature
 //!
-#![cfg_attr(feature = "std", doc = "```")]
-#![cfg_attr(not(feature = "std"), doc = "```ignore")]
-//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! ```
+//! # fn main() -> Result<(), Box<dyn core::error::Error>> {
 //! use hex_literal::hex;
 //! use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 //! use sha3::{Keccak256, Digest};
-//! use elliptic_curve::sec1::ToEncodedPoint;
+//! use elliptic_curve::sec1::ToSec1Point;
 //!
 //! let msg = b"example message";
 //!
@@ -143,27 +87,23 @@
 //! ```
 
 pub use ecdsa_core::{
+    EcdsaCurve, RecoveryId,
     signature::{self, Error},
-    RecoveryId,
 };
-
-#[cfg(any(feature = "ecdsa", feature = "sha256"))]
-pub use ecdsa_core::hazmat;
 
 use crate::Secp256k1;
-
-#[cfg(feature = "ecdsa")]
-use {
-    crate::{AffinePoint, FieldBytes, Scalar},
-    ecdsa_core::hazmat::{SignPrimitive, VerifyPrimitive},
-    elliptic_curve::{ops::Invert, scalar::IsHigh, subtle::CtOption},
-};
+#[cfg(feature = "sha256")]
+use ecdsa_core::DigestAlgorithm;
 
 /// ECDSA/secp256k1 signature (fixed-size)
 pub type Signature = ecdsa_core::Signature<Secp256k1>;
 
 /// ECDSA/secp256k1 signature (ASN.1 DER encoded)
 pub type DerSignature = ecdsa_core::der::Signature<Secp256k1>;
+
+impl EcdsaCurve for Secp256k1 {
+    const NORMALIZE_S: bool = true;
+}
 
 /// ECDSA/secp256k1 signing key
 #[cfg(feature = "ecdsa")]
@@ -174,38 +114,8 @@ pub type SigningKey = ecdsa_core::SigningKey<Secp256k1>;
 pub type VerifyingKey = ecdsa_core::VerifyingKey<Secp256k1>;
 
 #[cfg(feature = "sha256")]
-impl hazmat::DigestPrimitive for Secp256k1 {
+impl DigestAlgorithm for Secp256k1 {
     type Digest = sha2::Sha256;
-}
-
-#[cfg(feature = "ecdsa")]
-impl SignPrimitive<Secp256k1> for Scalar {
-    #[allow(non_snake_case, clippy::many_single_char_names)]
-    fn try_sign_prehashed<K>(
-        &self,
-        k: K,
-        z: &FieldBytes,
-    ) -> Result<(Signature, Option<RecoveryId>), Error>
-    where
-        K: AsRef<Self> + Invert<Output = CtOption<Self>>,
-    {
-        let (sig, recid) = hazmat::sign_prehashed::<Secp256k1, K>(self, k, z)?;
-        let is_y_odd = recid.is_y_odd() ^ bool::from(sig.s().is_high());
-        let sig_low = sig.normalize_s().unwrap_or(sig);
-        let recid = RecoveryId::new(is_y_odd, recid.is_x_reduced());
-        Ok((sig_low, Some(recid)))
-    }
-}
-
-#[cfg(feature = "ecdsa")]
-impl VerifyPrimitive<Secp256k1> for AffinePoint {
-    fn verify_prehashed(&self, z: &FieldBytes, sig: &Signature) -> Result<(), Error> {
-        if sig.s().is_high().into() {
-            return Err(Error::new());
-        }
-
-        hazmat::verify_prehashed(&self.into(), z, sig)
-    }
 }
 
 #[cfg(all(test, feature = "ecdsa", feature = "arithmetic"))]
@@ -239,7 +149,7 @@ mod tests {
                 0xfb, 0x42, 0xef, 0x20, 0xe3, 0xc6, 0xad, 0xb2,
             ].as_slice()).unwrap();
 
-            let sig_normalized = sig_hi.normalize_s().unwrap();
+            let sig_normalized = sig_hi.normalize_s();
             assert_eq!(sig_lo, sig_normalized);
         }
 
@@ -253,15 +163,17 @@ mod tests {
                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             ].as_slice()).unwrap();
 
-            assert_eq!(sig.normalize_s(), None);
+            assert_eq!(sig.normalize_s(), sig);
         }
     }
 
     #[cfg(feature = "sha256")]
     mod recovery {
         use crate::{
-            ecdsa::{signature::DigestVerifier, RecoveryId, Signature, SigningKey, VerifyingKey},
-            EncodedPoint,
+            Sec1Point,
+            ecdsa::{
+                RecoveryId, Signature, SigningKey, VerifyingKey, signature::hazmat::PrehashVerifier,
+            },
         };
         use hex_literal::hex;
         use sha2::{Digest, Sha256};
@@ -305,7 +217,7 @@ mod tests {
                 let sig = Signature::try_from(vector.sig.as_slice()).unwrap();
                 let recid = vector.recid;
                 let pk = VerifyingKey::recover_from_digest(digest, &sig, recid).unwrap();
-                assert_eq!(&vector.pk[..], EncodedPoint::from(&pk).as_bytes());
+                assert_eq!(&vector.pk[..], Sec1Point::from(&pk).as_bytes());
             }
         }
 
@@ -325,12 +237,14 @@ mod tests {
             let msg = hex!(
                 "e9808504e3b29200831e848094f0109fc8df283027b6285cc889f5aa624eac1f55843b9aca0080018080"
             );
-            let digest = Keccak256::new_with_prefix(msg);
 
-            let (sig, recid) = signing_key.sign_digest_recoverable(digest.clone()).unwrap();
+            let digest = Keccak256::new_with_prefix(msg);
+            let (sig, recid) = signing_key.sign_digest_recoverable(digest.clone());
             assert_eq!(
                 sig.to_bytes().as_slice(),
-                &hex!("c9cf86333bcb065d140032ecaab5d9281bde80f21b9687b3e94161de42d51895727a108a0b8d101465414033c3f705a9c7b826e596766046ee1183dbc8aeaa68")
+                &hex!(
+                    "c9cf86333bcb065d140032ecaab5d9281bde80f21b9687b3e94161de42d51895727a108a0b8d101465414033c3f705a9c7b826e596766046ee1183dbc8aeaa68"
+                )
             );
             assert_eq!(recid, RecoveryId::from_byte(0).unwrap());
 
@@ -338,19 +252,21 @@ mod tests {
                 VerifyingKey::recover_from_digest(digest.clone(), &sig, recid).unwrap();
 
             assert_eq!(signing_key.verifying_key(), &verifying_key);
-            assert!(verifying_key.verify_digest(digest, &sig).is_ok());
+            assert!(
+                verifying_key
+                    .verify_prehash(&digest.finalize(), &sig)
+                    .is_ok()
+            );
         }
     }
 
     mod wycheproof {
-        use crate::{EncodedPoint, Secp256k1};
-        use ecdsa_core::{signature::Verifier, Signature};
-        use elliptic_curve::generic_array::typenum::Unsigned;
+        use crate::{Sec1Point, Secp256k1};
+        use ecdsa_core::{Signature, signature::Verifier};
+        use elliptic_curve::array::typenum::Unsigned;
 
         #[test]
         fn wycheproof() {
-            use blobby::Blob5Iterator;
-
             // Build a field element but allow for too-short input (left pad with zeros)
             // or too-long input (check excess leftmost bytes are zeros).
             fn element_from_padded_slice<C: elliptic_curve::Curve>(
@@ -362,12 +278,13 @@ mod tests {
                     for v in data.iter().take(offset) {
                         assert_eq!(*v, 0, "EcdsaVerifier: point too large");
                     }
-                    elliptic_curve::FieldBytes::<C>::clone_from_slice(&data[offset..])
+                    elliptic_curve::FieldBytes::<C>::try_from(&data[offset..])
+                        .expect("length mismatch")
                 } else {
-                    let iter = core::iter::repeat(0)
-                        .take(point_len - data.len())
-                        .chain(data.iter().cloned());
-                    elliptic_curve::FieldBytes::<C>::from_exact_iter(iter).unwrap()
+                    let mut point = elliptic_curve::FieldBytes::<C>::default();
+                    let offset = point_len - data.len();
+                    point[offset..].copy_from_slice(data);
+                    point
                 }
             }
 
@@ -377,18 +294,26 @@ mod tests {
                 msg: &[u8],
                 sig: &[u8],
                 pass: bool,
+                p1363_sig: bool,
             ) -> Option<&'static str> {
                 let x = element_from_padded_slice::<Secp256k1>(wx);
                 let y = element_from_padded_slice::<Secp256k1>(wy);
                 let q_encoded =
-                    EncodedPoint::from_affine_coordinates(&x, &y, /* compress= */ false);
-                let verifying_key =
-                    ecdsa_core::VerifyingKey::from_encoded_point(&q_encoded).unwrap();
+                    Sec1Point::from_affine_coordinates(&x, &y, /* compress= */ false);
+                let verifying_key = ecdsa_core::VerifyingKey::from_sec1_point(&q_encoded).unwrap();
 
-                let sig = match Signature::<Secp256k1>::from_der(sig) {
-                    Ok(s) => s.normalize_s().unwrap_or(s),
-                    Err(_) if !pass => return None,
-                    Err(_) => return Some("failed to parse signature ASN.1"),
+                let sig = if p1363_sig {
+                    match Signature::<Secp256k1>::from_slice(sig) {
+                        Ok(s) => s.normalize_s(),
+                        Err(_) if !pass => return None,
+                        Err(_) => return Some("failed to parse signature P1363"),
+                    }
+                } else {
+                    match Signature::<Secp256k1>::from_der(sig) {
+                        Ok(s) => s.normalize_s(),
+                        Err(_) if !pass => return None,
+                        Err(_) => return Some("failed to parse signature ASN.1"),
+                    }
                 };
 
                 match verifying_key.verify(msg, &sig) {
@@ -399,28 +324,66 @@ mod tests {
                 }
             }
 
-            let data = include_bytes!(concat!("test_vectors/data/", "wycheproof", ".blb"));
+            #[derive(Debug, Clone, Copy)]
+            struct TestVector {
+                /// X coordinates of the public key
+                pub wx: &'static [u8],
+                /// Y coordinates of the public key
+                pub wy: &'static [u8],
+                /// Payload to verify
+                pub msg: &'static [u8],
+                /// Der encoding of the signature
+                pub sig: &'static [u8],
+                /// Whether the signature should verify (`[1]`) or fail (`[0]`)
+                pub pass_: &'static [u8],
+            }
 
-            for (i, row) in Blob5Iterator::new(data).unwrap().enumerate() {
-                let [wx, wy, msg, sig, status] = row.unwrap();
-                let pass = match status[0] {
-                    0 => false,
-                    1 => true,
-                    _ => panic!("invalid value for pass flag"),
-                };
-                if let Some(desc) = run_test(wx, wy, msg, sig, pass) {
-                    panic!(
-                        "\n\
-                                 Failed test №{}: {}\n\
-                                 wx:\t{:?}\n\
-                                 wy:\t{:?}\n\
-                                 msg:\t{:?}\n\
-                                 sig:\t{:?}\n\
-                                 pass:\t{}\n",
-                        i, desc, wx, wy, msg, sig, pass,
-                    );
+            impl TestVector {
+                pub fn pass(&self) -> bool {
+                    self.pass_[0] == 1
                 }
             }
+
+            macro_rules! run_test {
+                ($blob: expr, $p1363_sig: expr) => {
+                    {
+                        ecdsa_core::dev::blobby::parse_into_structs!(
+                            include_bytes!($blob);
+                            static TEST_VECTORS: &[
+                                TestVector { wx, wy, msg, sig, pass_ }
+                            ];
+                        );
+
+
+                        for (i, tv) in TEST_VECTORS.iter().enumerate() {
+                            if let Some(desc) = run_test(tv.wx, tv.wy, tv.msg, tv.sig, tv.pass(), $p1363_sig) {
+                                panic!(
+                                    "\n\
+                                             Failed test №{}: {}\n\
+                                             wx:\t{:?}\n\
+                                             wy:\t{:?}\n\
+                                             msg:\t{:?}\n\
+                                             sig:\t{:?}\n\
+                                             pass:\t{}\n",
+                                    i,
+                                    desc,
+                                    hex::encode(tv.wx),
+                                    hex::encode(tv.wy),
+                                    hex::encode(tv.msg),
+                                    hex::encode(tv.sig),
+                                    tv.pass(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            run_test!(concat!("test_vectors/data/", "wycheproof", ".blb"), false);
+            run_test!(
+                concat!("test_vectors/data/", "wycheproof-p1316", ".blb"),
+                true
+            );
         }
     }
 }

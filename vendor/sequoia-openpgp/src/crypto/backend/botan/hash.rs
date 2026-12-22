@@ -5,23 +5,15 @@ use crate::{Error, Result};
 use crate::types::HashAlgorithm;
 
 #[derive(Clone)]
-struct Hash(HashAlgorithm, botan::HashFunction);
+struct Hash(botan::HashFunction);
 
 impl Digest for Hash {
-    fn algo(&self) -> HashAlgorithm {
-        self.0
-    }
-
-    fn digest_size(&self) -> usize {
-        self.1.output_length().expect("infallible")
-    }
-
     fn update(&mut self, data: &[u8]) {
-        self.1.update(data).expect("infallible");
+        self.0.update(data).expect("infallible");
     }
 
     fn digest(&mut self, digest: &mut [u8]) -> Result<()> {
-        let d = self.1.finish().expect("infallible");
+        let d = self.0.finish().expect("infallible");
         let l = d.len().min(digest.len());
         digest[..l].copy_from_slice(&d[..l]);
         Ok(())
@@ -48,6 +40,8 @@ impl HashAlgorithm {
             HashAlgorithm::SHA256 => true,
             HashAlgorithm::SHA384 => true,
             HashAlgorithm::SHA512 => true,
+            HashAlgorithm::SHA3_256 => true,
+            HashAlgorithm::SHA3_512 => true,
             HashAlgorithm::RipeMD => true,
             HashAlgorithm::MD5 => true,
             HashAlgorithm::Private(_) => false,
@@ -66,7 +60,6 @@ impl HashAlgorithm {
     ///   [`HashAlgorithm::is_supported`]: HashAlgorithm::is_supported()
     pub(crate) fn new_hasher(self) -> Result<Box<dyn Digest>> {
         Ok(Box::new(Hash(
-            self,
             botan::HashFunction::new(self.botan_name()?)
                 .map_err(|_| Error::UnsupportedHashAlgorithm(self))?)))
     }
@@ -82,6 +75,8 @@ impl HashAlgorithm {
             HashAlgorithm::SHA256 => Ok("SHA-256"),
             HashAlgorithm::SHA384 => Ok("SHA-384"),
             HashAlgorithm::SHA512 => Ok("SHA-512"),
+            HashAlgorithm::SHA3_256 => Ok("SHA-3(256)"),
+            HashAlgorithm::SHA3_512 => Ok("SHA-3(512)"),
             HashAlgorithm::MD5 => Ok("MD5"),
             HashAlgorithm::RipeMD => Ok("RIPEMD-160"),
             HashAlgorithm::Private(_) | HashAlgorithm::Unknown(_) =>
@@ -90,13 +85,13 @@ impl HashAlgorithm {
     }
 }
 
-#[cfg(tests)]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn is_supported() {
-        for h in (0..256).iter().map(HashAlgorithm::from) {
+        for h in (0..=255).into_iter().map(HashAlgorithm::from) {
             assert_eq!(h.is_supported(), h.context().is_ok());
         }
     }

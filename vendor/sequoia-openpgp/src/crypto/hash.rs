@@ -1,9 +1,9 @@
 //! Cryptographic hash functions and hashing of OpenPGP data
 //! structures.
 //!
-//! This module provides trait [`Digest`] representing a hash function
-//! context independent of the cryptographic backend, as well as trait
-//! [`Hash`] that handles hashing of OpenPGP data structures.
+//! This module provides struct [`Context`] representing a hash
+//! function context independent of the cryptographic backend, as well
+//! as trait [`Hash`] that handles hashing of OpenPGP data structures.
 //!
 //!
 //! # Examples
@@ -13,7 +13,7 @@
 //! use sequoia_openpgp::types::HashAlgorithm;
 //!
 //! // Create a context and feed data to it.
-//! let mut ctx = HashAlgorithm::SHA512.context()?;
+//! let mut ctx = HashAlgorithm::SHA512.context()?.for_digest();
 //! ctx.update(&b"The quick brown fox jumps over the lazy dog."[..]);
 //!
 //! // Extract the digest.
@@ -29,7 +29,10 @@
 //! # Ok(()) }
 //! ```
 
-use std::convert::TryFrom;
+use std::{
+    convert::TryFrom,
+    sync::OnceLock,
+};
 
 use dyn_clone::DynClone;
 
@@ -38,11 +41,12 @@ use crate::packet::Key;
 use crate::packet::UserID;
 use crate::packet::UserAttribute;
 use crate::packet::key;
-use crate::packet::key::Key4;
+use crate::packet::key::{Key4, Key6};
 use crate::packet::Signature;
-use crate::packet::signature::{self, Signature3, Signature4};
+use crate::packet::signature::{self, Signature3, Signature4, Signature6};
+use crate::Error;
 use crate::Result;
-use crate::types::Timestamp;
+use crate::types::{SignatureType, Timestamp};
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -96,11 +100,25 @@ const ASN1_OID_SHA512: &[u8] = &[
     0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40,
 ];
 
-lazy_static::lazy_static! {
-    /// List of hashes that the signer may produce.
-    /// This list is ordered by the preference so that the most preferred
-    /// hash algorithm is first.
-    pub(crate) static ref DEFAULT_HASHES: Vec<HashAlgorithm> = vec![
+/// ASN.1 OID for SHA3-256
+const ASN1_OID_SHA3_256: &[u8] = &[
+    0x30, 0x31, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
+    0x04, 0x02, 0x08, 0x05, 0x00, 0x04, 0x20
+];
+
+/// ASN.1 OID for SHA3-512.
+const ASN1_OID_SHA3_512: &[u8] = &[
+    0x30, 0x51, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
+    0x04, 0x02, 0x0a, 0x05, 0x00, 0x04, 0x40
+];
+
+/// List of hashes that the signer may produce.
+///
+/// This list is ordered by the preference so that the most preferred
+/// hash algorithm is first.
+pub(crate) fn default_hashes() -> &'static [HashAlgorithm] {
+    static DEFAULT_HASHES: OnceLock<Vec<HashAlgorithm>> = OnceLock::new();
+    DEFAULT_HASHES.get_or_init(|| vec![
         HashAlgorithm::default(),
         HashAlgorithm::SHA512,
         HashAlgorithm::SHA384,
@@ -109,28 +127,27 @@ lazy_static::lazy_static! {
         HashAlgorithm::SHA1,
         HashAlgorithm::RipeMD,
         HashAlgorithm::MD5,
-    ];
+    ])
+}
 
-    pub(crate) static ref DEFAULT_HASHES_SORTED: Vec<HashAlgorithm> = {
-        let mut hashes = DEFAULT_HASHES.clone();
+/// List of hashes that the signer may produce.
+///
+/// This list is sorted.
+pub(crate) fn default_hashes_sorted() -> &'static [HashAlgorithm] {
+    static DEFAULT_HASHES: OnceLock<Vec<HashAlgorithm>> = OnceLock::new();
+    DEFAULT_HASHES.get_or_init(|| {
+        let mut hashes = default_hashes().to_vec();
         hashes.sort();
         hashes
-    };
+    })
 }
 
 /// Hasher capable of calculating a digest for the input byte stream.
 ///
 /// This provides an abstract interface to the hash functions used in
-/// OpenPGP.  `Digest`s can be are created using [`HashAlgorithm::context`].
-///
-///   [`HashAlgorithm::context`]: crate::types::HashAlgorithm::context()
-pub trait Digest: DynClone + Write + Send + Sync {
-    /// Returns the algorithm.
-    fn algo(&self) -> HashAlgorithm;
-
-    /// Size of the digest in bytes
-    fn digest_size(&self) -> usize;
-
+/// OpenPGP.  It is used by the crypto backends to provide a uniform
+/// interface to hash functions.
+pub(crate) trait Digest: DynClone + Write + Send + Sync {
     /// Writes data into the hash function.
     fn update(&mut self, data: &[u8]);
 
@@ -142,30 +159,53 @@ pub trait Digest: DynClone + Write + Send + Sync {
     /// `digest` must be at least `self.digest_size()` bytes large,
     /// otherwise the digest will be truncated.
     fn digest(&mut self, digest: &mut [u8]) -> Result<()>;
-
-    /// Finalizes the hash function and computes the digest.
-    fn into_digest(mut self) -> Result<Vec<u8>>
-        where Self: std::marker::Sized
-    {
-        let mut digest = vec![0u8; self.digest_size()];
-        self.digest(&mut digest)?;
-        Ok(digest)
-    }
 }
 
 dyn_clone::clone_trait_object!(Digest);
 
 impl Digest for Box<dyn Digest> {
-    fn algo(&self) -> HashAlgorithm {
-        self.as_ref().algo()
+    fn update(&mut self, data: &[u8]) {
+        self.as_mut().update(data)
     }
-    fn digest_size(&self) -> usize {
-        self.as_ref().digest_size()
+
+    fn digest(&mut self, digest: &mut [u8]) -> Result<()>{
+        self.as_mut().digest(digest)
+    }
+}
+
+/// A hash algorithm context.
+///
+/// Provides additional metadata for the hashing contexts.  This is
+/// implemented here once, so that the backends don't have to provide
+/// it.
+#[derive(Clone)]
+pub struct Context {
+    /// The hash algorithm.
+    algo: HashAlgorithm,
+
+    /// Whether we are hashing for a signature, and if so, which
+    /// version.
+    for_signature: Option<u8>,
+
+    /// The underlying bare hash context.
+    ctx: Box<dyn Digest>,
+}
+
+impl Context {
+    /// Returns the algorithm.
+    pub fn algo(&self) -> HashAlgorithm {
+        self.algo
+    }
+
+    /// Size of the digest in bytes.
+    pub fn digest_size(&self) -> usize {
+        self.algo.digest_size()
+            .expect("we only create Contexts for known hash algos")
     }
 
     /// Writes data into the hash function.
-    fn update(&mut self, data: &[u8]) {
-        self.as_mut().update(data)
+    pub fn update(&mut self, data: &[u8]) {
+        self.ctx.update(data)
     }
 
     /// Finalizes the hash function and writes the digest into the
@@ -173,36 +213,86 @@ impl Digest for Box<dyn Digest> {
     ///
     /// Resets the hash function contexts.
     ///
-    /// `digest` must be at least [`self.digest_size()`] bytes large,
+    /// `digest` must be at least `self.digest_size()` bytes large,
     /// otherwise the digest will be truncated.
-    ///
-    ///   [`self.digest_size()`]: Box::digest_size()
-    fn digest(&mut self, digest: &mut [u8]) -> Result<()>{
-        self.as_mut().digest(digest)
+    pub fn digest(&mut self, digest: &mut [u8]) -> Result<()>{
+        self.ctx.digest(digest)
+    }
+
+    /// Finalizes the hash function and computes the digest.
+    pub fn into_digest(mut self) -> Result<Vec<u8>>
+        where Self: std::marker::Sized
+    {
+        let mut digest = vec![0u8; self.digest_size()];
+        self.digest(&mut digest)?;
+        Ok(digest)
+    }
+
+    /// Returns whether we are hashing for a signature, and if so,
+    /// which version.
+    fn for_signature(&self) -> Option<u8> {
+        self.for_signature.clone()
     }
 }
 
+impl io::Write for Context {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.ctx.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.ctx.flush()
+    }
+}
+
+/// Builds hash contexts.
+pub struct Builder(Context);
+
+impl Builder {
+    /// Returns a hash context for signing and verification of OpenPGP
+    /// signatures.
+    pub fn for_signature(self, version: u8) -> Context {
+        let mut ctx = self.0;
+        ctx.for_signature = Some(version);
+        ctx
+    }
+
+    /// Returns a hash context for general hashing, i.e. not for the
+    /// purpose of signing and verification of OpenPGP signatures
+    pub fn for_digest(self) -> Context {
+        self.0
+    }
+}
+
+
 impl HashAlgorithm {
-    /// Creates a new hash context for this algorithm.
+    /// Creates a new hash context builder for this algorithm.
     ///
     /// # Errors
     ///
-    /// Fails with `Error::UnsupportedHashAlgorithm` if Sequoia does
+    /// Fails with [`Error::UnsupportedHashAlgorithm`] if Sequoia does
     /// not support this algorithm. See
     /// [`HashAlgorithm::is_supported`].
-    ///
-    ///   [`HashAlgorithm::is_supported`]: HashAlgorithm::is_supported()
-    pub fn context(self) -> Result<Box<dyn Digest>> {
-        let hasher: Box<dyn Digest> = match self {
+    pub fn context(self) -> Result<Builder> {
+        if ! self.is_supported() {
+            return Err(Error::UnsupportedHashAlgorithm(self).into());
+        }
+
+        let mut hasher: Box<dyn Digest> = match self {
             HashAlgorithm::SHA1 if ! cfg!(feature = "crypto-fuzzing") =>
                 Box::new(crate::crypto::backend::sha1cd::build()),
             _ => self.new_hasher()?,
         };
-        Ok(if let Some(prefix) = DUMP_HASHED_VALUES {
-            Box::new(HashDumper::new(hasher, prefix))
-        } else {
-            hasher
-        })
+
+        if let Some(prefix) = DUMP_HASHED_VALUES {
+            hasher = Box::new(HashDumper::new(hasher, prefix))
+        }
+
+        Ok(Builder(Context {
+            algo: self,
+            for_signature: None,
+            ctx: hasher,
+        }))
     }
 
     /// Returns the prefix of a serialized `DigestInfo` structure
@@ -234,6 +324,8 @@ impl HashAlgorithm {
             HashAlgorithm::SHA256 => Ok(ASN1_OID_SHA256),
             HashAlgorithm::SHA384 => Ok(ASN1_OID_SHA384),
             HashAlgorithm::SHA512 => Ok(ASN1_OID_SHA512),
+            HashAlgorithm::SHA3_256 => Ok(ASN1_OID_SHA3_256),
+            HashAlgorithm::SHA3_512 => Ok(ASN1_OID_SHA3_512),
             HashAlgorithm::MD5 => Ok(ASN1_OID_MD5),
             HashAlgorithm::RipeMD => Ok(ASN1_OID_RIPEMD160),
             HashAlgorithm::Private(_) | HashAlgorithm::Unknown(_) =>
@@ -291,13 +383,6 @@ impl Drop for HashDumper {
 }
 
 impl Digest for HashDumper {
-    fn algo(&self) -> HashAlgorithm {
-        self.hasher.algo()
-    }
-
-    fn digest_size(&self) -> usize {
-        self.hasher.digest_size()
-    }
     fn update(&mut self, data: &[u8]) {
         self.hasher.update(data);
         self.sink.write_all(data).unwrap();
@@ -341,11 +426,11 @@ impl io::Write for HashDumper {
 ///   [`Signature`'s hashing functions]: crate::packet::Signature#hashing-functions
 pub trait Hash {
     /// Updates the given hash with this object.
-    fn hash(&self, hash: &mut dyn Digest);
+    fn hash(&self, hash: &mut Context) -> Result<()>;
 }
 
 impl Hash for UserID {
-    fn hash(&self, hash: &mut dyn Digest) {
+    fn hash(&self, hash: &mut Context) -> Result<()> {
         let len = self.value().len() as u32;
 
         let mut header = [0; 5];
@@ -354,11 +439,12 @@ impl Hash for UserID {
 
         hash.update(&header);
         hash.update(self.value());
+        Ok(())
     }
 }
 
 impl Hash for UserAttribute {
-    fn hash(&self, hash: &mut dyn Digest) {
+    fn hash(&self, hash: &mut Context) -> Result<()> {
         let len = self.value().len() as u32;
 
         let mut header = [0; 5];
@@ -367,6 +453,79 @@ impl Hash for UserAttribute {
 
         hash.update(&header);
         hash.update(self.value());
+        Ok(())
+    }
+}
+
+impl<P, R> Hash for Key<P, R>
+    where P: key::KeyParts,
+          R: key::KeyRole,
+{
+    fn hash(&self, hash: &mut Context) -> Result<()> {
+        match self {
+            Key::V4(k) => k.hash(hash),
+            Key::V6(k) => k.hash(hash),
+        }
+    }
+}
+
+/// Writes the appropriate hash prefix for keys.
+///
+/// In RFC9580, the way key packets are hashed depends not on the
+/// version of the key packet, but on the version of the signature
+/// that is being verified or generated.
+///
+/// See [Computing Signatures].
+///
+/// [Computing Signatures]: https://www.rfc-editor.org/rfc/rfc9580.html#name-computing-signatures
+fn write_key_hash_header(header: &mut Vec<u8>,
+                         public_len: usize,
+                         ctx: &Context)
+                         -> Result<()>
+{
+    match ctx.for_signature() {
+        None => Err(crate::Error::InvalidOperation(
+            "cannot hash key without knowing the signature version"
+                .into()).into()),
+
+        Some(3) | Some(4) => {
+            // When a version 4 signature is made over a key, the hash
+            // data starts with the octet 0x99, followed by a 2-octet
+            // length of the key, followed by the body of the key
+            // packet.
+
+            // Note: Reading RFC2440, this is also how keys should be
+            // hashed for version 3 signatures.
+
+            // Tag.
+            header.push(0x99);
+
+            // Length (2 bytes, big endian).
+            header.extend_from_slice(
+                &u16::try_from(public_len)?.to_be_bytes());
+
+            Ok(())
+        },
+
+        Some(6) => {
+            // When a version 6 signature is made over a key, the hash
+            // data starts with the [..] octet 0x9B, followed by a
+            // 4-octet length of the key, followed by the body of the
+            // key packet.
+
+            // Tag.
+            header.push(0x9b);
+
+            // Length (4 bytes, big endian).
+            header.extend_from_slice(
+                &u32::try_from(public_len)?.to_be_bytes());
+
+            Ok(())
+        },
+
+        Some(n) => Err(crate::Error::InvalidOperation(format!(
+            "don't know how to hash key for v{} signatures", n)
+        ).into()),
     }
 }
 
@@ -374,54 +533,99 @@ impl<P, R> Hash for Key4<P, R>
     where P: key::KeyParts,
           R: key::KeyRole,
 {
-    fn hash(&self, hash: &mut dyn Digest) {
+    fn hash(&self, hash: &mut Context) -> Result<()> {
         use crate::serialize::MarshalInto;
 
         // We hash 9 bytes plus the MPIs.  But, the len doesn't
         // include the tag (1 byte) or the length (2 bytes).
-        let len = (9 - 3) + self.mpis().serialized_len() as u16;
+        let len = (9 - 3) + self.mpis().serialized_len();
 
-        let mut header = [
-            // Tag.  Note: we use this whether
-            0x99u8,
+        // Note: When making a v6 signature over the key, we hash a
+        // four octet length instead of a two octet length.  Reserve
+        // two extra bytes.
+        //
+        // XXX: Use SmallVec to avoid heap allocations.
+        let mut header: Vec<u8> = Vec::with_capacity(9 + 2);
 
-            // Length (2 bytes, big endian).  Fixup later.
-            0, 0,
+        // Write the appropriate header.  This depends on the version
+        // of the signature we hash the data for.
+        write_key_hash_header(&mut header, len, hash)?;
 
-            // Version.
-            4,
+        // Version.
+        header.push(4);
 
-            // Creation time.  Fixup later.
-            0, 0, 0, 0,
+        // Creation time.
+        let creation_time: u32 = self.creation_time_raw().into();
+        header.extend_from_slice(&creation_time.to_be_bytes());
 
-            // Algorithm.
-            self.pk_algo().into(),
-        ];
+        // Algorithm.
+        header.push(self.pk_algo().into());
 
-        // Fixup length and creation time and hash the header.
-        header[1..3].copy_from_slice(&len.to_be_bytes());
-        header[4..8].copy_from_slice(&u32::from(
-            Timestamp::try_from(self.creation_time())
-            .unwrap_or_else(|_| Timestamp::from(0))).to_be_bytes());
+        // Hash the header.
         hash.update(&header[..]);
 
         // MPIs.
-        self.mpis().hash(hash);
+        self.mpis().hash(hash)?;
+
+        Ok(())
+    }
+}
+
+impl<P, R> Hash for Key6<P, R>
+    where P: key::KeyParts,
+          R: key::KeyRole,
+{
+    fn hash(&self, hash: &mut Context) -> Result<()> {
+        use crate::serialize::MarshalInto;
+
+        // We hash 15 bytes plus the MPIs.  But, the len doesn't
+        // include the tag (1 byte) or the length (4 bytes).
+        let len = (15 - 5) + self.mpis().serialized_len();
+
+        // XXX: Use SmallVec to avoid heap allocations.
+        let mut header: Vec<u8> = Vec::with_capacity(15);
+
+        // Write the appropriate header.  This depends on the version
+        // of the signature we hash the data for.
+        write_key_hash_header(&mut header, len, hash)?;
+
+        // Version.
+        header.push(6);
+
+        // Creation time.
+        let creation_time: u32 = self.creation_time_raw().into();
+        header.extend_from_slice(&creation_time.to_be_bytes());
+
+        // Algorithm.
+        header.push(self.pk_algo().into());
+
+        // Length of all MPIs.
+        header.extend_from_slice(
+            &(self.mpis().serialized_len() as u32).to_be_bytes());
+
+        // Hash the header.
+        hash.update(&header[..]);
+
+        // MPIs.
+        self.mpis().hash(hash)?;
+
+        Ok(())
     }
 }
 
 impl Hash for Signature {
-    fn hash(&self, hash: &mut dyn Digest) {
+    fn hash(&self, hash: &mut Context) -> Result<()> {
         match self {
             Signature::V3(sig) => sig.hash(hash),
             Signature::V4(sig) => sig.hash(hash),
+            Signature::V6(sig) => sig.hash(hash),
         }
     }
 }
 
 impl Hash for Signature3 {
-    fn hash(&self, hash: &mut dyn Digest) {
-        Self::hash_signature(self, hash);
+    fn hash(&self, hash: &mut Context) -> Result<()> {
+        Self::hash_fields(hash, self)
     }
 }
 
@@ -430,10 +634,9 @@ impl Signature3 {
     ///
     /// Because we need to call this from SignatureFields::hash, we
     /// provide this as associated method.
-    fn hash_signature(f: &signature::SignatureFields, hash: &mut dyn Digest) {
-        // XXX: Annoyingly, we have no proper way of handling errors
-        // here.
-
+    fn hash_fields(hash: &mut Context, f: &signature::SignatureFields)
+                   -> Result<()>
+    {
         let mut buffer = [0u8; 5];
 
         // Signature type.
@@ -453,12 +656,13 @@ impl Signature3 {
         buffer[4] = (creation_time      ) as u8;
 
         hash.update(&buffer[..]);
+        Ok(())
     }
 }
 
 impl Hash for Signature4 {
-    fn hash(&self, hash: &mut dyn Digest) {
-        Self::hash_signature(self, hash);
+    fn hash(&self, hash: &mut Context) -> Result<()> {
+        Self::hash_fields(hash, &self.fields)
     }
 }
 
@@ -467,7 +671,8 @@ impl Signature4 {
     ///
     /// Because we need to call this from SignatureFields::hash, we
     /// provide this as associated method.
-    fn hash_signature(f: &signature::SignatureFields, mut hash: &mut dyn Digest)
+    fn hash_fields(mut hash: &mut Context, f: &signature::SignatureFields)
+                   -> Result<()>
     {
         use crate::serialize::{Marshal, MarshalInto};
 
@@ -494,9 +699,7 @@ impl Signature4 {
         header[4..6].copy_from_slice(&(hashed_area_len as u16).to_be_bytes());
 
         hash.update(&header[..]);
-        // XXX: Annoyingly, we have no proper way of handling errors
-        // here.
-        let _ = f.hashed_area().serialize(&mut hash as &mut dyn Write);
+        f.hashed_area().serialize(&mut hash as &mut dyn Write)?;
 
         // A version 4 signature trailer is:
         //
@@ -508,7 +711,7 @@ impl Signature4 {
         // packet (this excludes the message content, and this
         // trailer).
         //
-        // See https://tools.ietf.org/html/rfc4880#section-5.2.4
+        // See https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.4
         let mut trailer = [0u8; 6];
 
         trailer[0] = 4;
@@ -519,15 +722,95 @@ impl Signature4 {
         trailer[2..6].copy_from_slice(&len.to_be_bytes());
 
         hash.update(&trailer[..]);
+
+        Ok(())
+    }
+}
+
+impl Hash for Signature6 {
+    fn hash(&self, hash: &mut Context) -> Result<()> {
+        Self::hash_fields(hash, &self.fields)
+    }
+}
+
+impl Signature6 {
+    fn hash_fields(mut hash: &mut Context, sig: &signature::SignatureFields)
+                   -> Result<()>
+    {
+        use crate::serialize::{Marshal, MarshalInto};
+
+        // A version 6 signature packet is laid out as follows:
+        //
+        //   version - 1 byte                    \
+        //   type - 1 byte                        \
+        //   pk_algo - 1 byte                      \
+        //   hash_algo - 1 byte                      Included in the hash
+        //   hashed_area_len - 4 bytes (big endian)/
+        //   hashed_area                         _/
+        //   ...                                 <- Not included in the hash
+
+        let mut header = [0u8; 8];
+
+        // Version.
+        header[0] = 6;
+        header[1] = sig.typ().into();
+        header[2] = sig.pk_algo().into();
+        header[3] = sig.hash_algo().into();
+
+        // The length of the hashed area, as a 32-bit big endian number.
+        let hashed_area_len = sig.hashed_area().serialized_len();
+        header[4..8].copy_from_slice(&(hashed_area_len as u32).to_be_bytes());
+
+        hash.update(&header[..]);
+
+        sig.hashed_area().serialize(&mut hash as &mut dyn Write)?;
+
+        // A version 6 signature trailer is:
+        //
+        //   version - 1 byte
+        //   0xFF (constant) - 1 byte
+        //   amount - 4 bytes (big endian)
+        //
+        // The amount field is the amount of hashed from this
+        // packet (this excludes the message content, and this
+        // trailer) modulo 2**32.
+        //
+        // See https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.4
+        let mut trailer = [0u8; 6];
+
+        trailer[0] = 6;
+        trailer[1] = 0xff;
+        // The signature packet's length, not including the previous
+        // two bytes and the length modulo 2**32.
+        let len = (header.len() + hashed_area_len) as u32;
+        trailer[2..6].copy_from_slice(&len.to_be_bytes());
+
+        hash.update(&trailer[..]);
+
+        Ok(())
     }
 }
 
 impl Hash for signature::SignatureFields {
-    fn hash(&self, hash: &mut dyn Digest) {
+    fn hash(&self, hash: &mut Context) -> Result<()> {
         match self.version() {
-            3 => Signature3::hash_signature(self, hash),
-            4 => Signature4::hash_signature(self, hash),
-            _ => (),
+            3 => Signature3::hash_fields(hash, self),
+            4 => Signature4::hash_fields(hash, self),
+            6 => Signature6::hash_fields(hash, self),
+            n => Err(Error::InvalidOperation(format!(
+                "cannot hash a version {} signature packet", n)
+            ).into()),
+        }
+    }
+}
+
+impl Hash for signature::SignatureBuilder {
+    fn hash(&self, hash: &mut Context) -> Result<()> {
+        match self.sb_version {
+            signature::SBVersion::V4 {} =>
+                Signature4::hash_fields(hash, &self.fields),
+            signature::SBVersion::V6 { .. } =>
+                Signature6::hash_fields(hash, &self.fields),
         }
     }
 }
@@ -535,63 +818,132 @@ impl Hash for signature::SignatureFields {
 /// Hashing-related functionality.
 ///
 /// <a id="hashing-functions"></a>
-impl signature::SignatureFields {
+impl signature::SignatureBuilder {
     /// Hashes this standalone signature.
-    pub fn hash_standalone(&self, hash: &mut dyn Digest)
+    pub fn hash_standalone(&self, hash: &mut Context)
+                           -> Result<()>
     {
-        self.hash(hash);
+        match self.typ() {
+            SignatureType::Standalone => (),
+            _ => return Err(Error::UnsupportedSignatureType(self.typ()).into()),
+        }
+
+        if let Some(salt) = self.prefix_salt() {
+            hash.update(salt);
+        }
+        self.hash(hash)?;
+        Ok(())
     }
 
     /// Hashes this timestamp signature.
-    pub fn hash_timestamp(&self, hash: &mut dyn Digest)
+    pub fn hash_timestamp(&self, hash: &mut Context)
+                          -> Result<()>
     {
-        self.hash_standalone(hash);
+        match self.typ() {
+            SignatureType::Timestamp => (),
+            _ => return Err(Error::UnsupportedSignatureType(self.typ()).into()),
+        }
+
+
+        if let Some(salt) = self.prefix_salt() {
+            hash.update(salt);
+        }
+        self.hash(hash)?;
+        Ok(())
     }
 
     /// Hashes this direct key signature over the specified primary
     /// key, and the primary key.
-    pub fn hash_direct_key<P>(&self, hash: &mut dyn Digest,
+    pub fn hash_direct_key<P>(&self, hash: &mut Context,
                               key: &Key<P, key::PrimaryRole>)
+                              -> Result<()>
         where P: key::KeyParts,
     {
-        key.hash(hash);
-        self.hash(hash);
+        match self.typ() {
+            SignatureType::DirectKey => (),
+            SignatureType::KeyRevocation => (),
+            _ => return Err(Error::UnsupportedSignatureType(self.typ()).into()),
+        }
+
+        if let Some(salt) = self.prefix_salt() {
+            hash.update(salt);
+        }
+        key.hash(hash)?;
+        self.hash(hash)?;
+        Ok(())
     }
 
     /// Hashes this subkey binding over the specified primary key and
     /// subkey, the primary key, and the subkey.
-    pub fn hash_subkey_binding<P, Q>(&self, hash: &mut dyn Digest,
+    pub fn hash_subkey_binding<P, Q>(&self, hash: &mut Context,
                                      key: &Key<P, key::PrimaryRole>,
                                      subkey: &Key<Q, key::SubordinateRole>)
+                                     -> Result<()>
         where P: key::KeyParts,
               Q: key::KeyParts,
     {
-        key.hash(hash);
-        subkey.hash(hash);
-        self.hash(hash);
+        match self.typ() {
+            SignatureType::SubkeyBinding => (),
+            SignatureType::SubkeyRevocation => (),
+            _ => return Err(Error::UnsupportedSignatureType(self.typ()).into()),
+        }
+
+        if let Some(salt) = self.prefix_salt() {
+            hash.update(salt);
+        }
+        key.hash(hash)?;
+        subkey.hash(hash)?;
+        self.hash(hash)?;
+        Ok(())
     }
 
     /// Hashes this primary key binding over the specified primary key
     /// and subkey, the primary key, and the subkey.
-    pub fn hash_primary_key_binding<P, Q>(&self, hash: &mut dyn Digest,
+    pub fn hash_primary_key_binding<P, Q>(&self, hash: &mut Context,
                                           key: &Key<P, key::PrimaryRole>,
                                           subkey: &Key<Q, key::SubordinateRole>)
+                                          -> Result<()>
         where P: key::KeyParts,
               Q: key::KeyParts,
     {
-        self.hash_subkey_binding(hash, key, subkey);
+        match self.typ() {
+            SignatureType::PrimaryKeyBinding => (),
+            _ => return Err(Error::UnsupportedSignatureType(self.typ()).into()),
+        }
+
+        if let Some(salt) = self.prefix_salt() {
+            hash.update(salt);
+        }
+        key.hash(hash)?;
+        subkey.hash(hash)?;
+        self.hash(hash)?;
+        Ok(())
     }
 
     /// Hashes this user ID binding over the specified primary key and
     /// user ID, the primary key, and the userid.
-    pub fn hash_userid_binding<P>(&self, hash: &mut dyn Digest,
+    pub fn hash_userid_binding<P>(&self, hash: &mut Context,
                                   key: &Key<P, key::PrimaryRole>,
                                   userid: &UserID)
+                                  -> Result<()>
         where P: key::KeyParts,
     {
-        key.hash(hash);
-        userid.hash(hash);
-        self.hash(hash);
+        match self.typ() {
+            SignatureType::GenericCertification => (),
+            SignatureType::PersonaCertification => (),
+            SignatureType::CasualCertification => (),
+            SignatureType::PositiveCertification => (),
+            SignatureType::CertificationRevocation => (),
+            _ => return Err(Error::UnsupportedSignatureType(self.typ()).into()),
+        }
+
+        if let Some(salt) = self.prefix_salt() {
+            hash.update(salt);
+        }
+        key.hash(hash)?;
+        userid.hash(hash)?;
+        self.hash(hash)?;
+        Ok(())
     }
 
     /// Hashes this user attribute binding over the specified primary
@@ -599,14 +951,28 @@ impl signature::SignatureFields {
     /// attribute.
     pub fn hash_user_attribute_binding<P>(
         &self,
-        hash: &mut dyn Digest,
+        hash: &mut Context,
         key: &Key<P, key::PrimaryRole>,
         ua: &UserAttribute)
+        -> Result<()>
         where P: key::KeyParts,
     {
-        key.hash(hash);
-        ua.hash(hash);
-        self.hash(hash);
+        match self.typ() {
+            SignatureType::GenericCertification => (),
+            SignatureType::PersonaCertification => (),
+            SignatureType::CasualCertification => (),
+            SignatureType::PositiveCertification => (),
+            SignatureType::CertificationRevocation => (),
+            _ => return Err(Error::UnsupportedSignatureType(self.typ()).into()),
+        }
+
+        if let Some(salt) = self.prefix_salt() {
+            hash.update(salt);
+        }
+        key.hash(hash)?;
+        ua.hash(hash)?;
+        self.hash(hash)?;
+        Ok(())
     }
 }
 
@@ -614,12 +980,216 @@ impl signature::SignatureFields {
 ///
 /// <a id="hashing-functions"></a>
 impl Signature {
+    /// Hashes this standalone signature.
+    pub fn hash_standalone(&self, hash: &mut Context)
+                           -> Result<()>
+    {
+        match self.typ() {
+            SignatureType::Standalone => (),
+            _ => return Err(Error::UnsupportedSignatureType(self.typ()).into()),
+        }
+
+        if let Some(salt) = self.salt() {
+            hash.update(salt);
+        }
+        self.hash(hash)?;
+        Ok(())
+    }
+
+    /// Hashes this timestamp signature.
+    pub fn hash_timestamp(&self, hash: &mut Context)
+                          -> Result<()>
+    {
+        match self.typ() {
+            SignatureType::Timestamp => (),
+            _ => return Err(Error::UnsupportedSignatureType(self.typ()).into()),
+        }
+
+        if let Some(salt) = self.salt() {
+            hash.update(salt);
+        }
+        self.hash(hash)?;
+        Ok(())
+    }
+
+    /// Hashes this direct key signature over the specified primary
+    /// key, and the primary key.
+    pub fn hash_direct_key<P>(&self, hash: &mut Context,
+                              key: &Key<P, key::PrimaryRole>)
+                              -> Result<()>
+        where P: key::KeyParts,
+    {
+        match self.typ() {
+            SignatureType::DirectKey => (),
+            SignatureType::KeyRevocation => (),
+            _ => return Err(Error::UnsupportedSignatureType(self.typ()).into()),
+        }
+
+        if let Some(salt) = self.salt() {
+            hash.update(salt);
+        }
+        key.hash(hash)?;
+        self.hash(hash)?;
+        Ok(())
+    }
+
+    /// Hashes this subkey binding over the specified primary key and
+    /// subkey, the primary key, and the subkey.
+    pub fn hash_subkey_binding<P, Q>(&self, hash: &mut Context,
+                                     key: &Key<P, key::PrimaryRole>,
+                                     subkey: &Key<Q, key::SubordinateRole>)
+                                     -> Result<()>
+        where P: key::KeyParts,
+              Q: key::KeyParts,
+    {
+        match self.typ() {
+            SignatureType::SubkeyBinding => (),
+            SignatureType::SubkeyRevocation => (),
+            _ => return Err(Error::UnsupportedSignatureType(self.typ()).into()),
+        }
+
+        if let Some(salt) = self.salt() {
+            hash.update(salt);
+        }
+        key.hash(hash)?;
+        subkey.hash(hash)?;
+        self.hash(hash)?;
+        Ok(())
+    }
+
+    /// Hashes this primary key binding over the specified primary key
+    /// and subkey, the primary key, and the subkey.
+    pub fn hash_primary_key_binding<P, Q>(&self, hash: &mut Context,
+                                          key: &Key<P, key::PrimaryRole>,
+                                          subkey: &Key<Q, key::SubordinateRole>)
+                                          -> Result<()>
+        where P: key::KeyParts,
+              Q: key::KeyParts,
+    {
+        match self.typ() {
+            SignatureType::PrimaryKeyBinding => (),
+            _ => return Err(Error::UnsupportedSignatureType(self.typ()).into()),
+        }
+
+        if let Some(salt) = self.salt() {
+            hash.update(salt);
+        }
+        key.hash(hash)?;
+        subkey.hash(hash)?;
+        self.hash(hash)?;
+        Ok(())
+    }
+
+    /// Hashes this user ID binding over the specified primary key and
+    /// user ID, the primary key, and the userid.
+    pub fn hash_userid_binding<P>(&self, hash: &mut Context,
+                                  key: &Key<P, key::PrimaryRole>,
+                                  userid: &UserID)
+                                  -> Result<()>
+        where P: key::KeyParts,
+    {
+        match self.typ() {
+            SignatureType::GenericCertification => (),
+            SignatureType::PersonaCertification => (),
+            SignatureType::CasualCertification => (),
+            SignatureType::PositiveCertification => (),
+            SignatureType::CertificationRevocation => (),
+            _ => return Err(Error::UnsupportedSignatureType(self.typ()).into()),
+        }
+
+        if let Some(salt) = self.salt() {
+            hash.update(salt);
+        }
+        key.hash(hash)?;
+        userid.hash(hash)?;
+        self.hash(hash)?;
+        Ok(())
+    }
+
+    /// Hashes this user attribute binding over the specified primary
+    /// key and user attribute, the primary key, and the user
+    /// attribute.
+    pub fn hash_user_attribute_binding<P>(
+        &self,
+        hash: &mut Context,
+        key: &Key<P, key::PrimaryRole>,
+        ua: &UserAttribute)
+        -> Result<()>
+        where P: key::KeyParts,
+    {
+        match self.typ() {
+            SignatureType::GenericCertification => (),
+            SignatureType::PersonaCertification => (),
+            SignatureType::CasualCertification => (),
+            SignatureType::PositiveCertification => (),
+            SignatureType::CertificationRevocation => (),
+            _ => return Err(Error::UnsupportedSignatureType(self.typ()).into()),
+        }
+
+        if let Some(salt) = self.salt() {
+            hash.update(salt);
+        }
+        key.hash(hash)?;
+        ua.hash(hash)?;
+        self.hash(hash)?;
+        Ok(())
+    }
+
+    /// Hashes this user ID approval over the specified primary key
+    /// and user ID.
+    pub fn hash_userid_approval<P>(&self, hash: &mut Context,
+                                  key: &Key<P, key::PrimaryRole>,
+                                  userid: &UserID)
+                                  -> Result<()>
+        where P: key::KeyParts,
+    {
+        match self.typ() {
+            SignatureType::CertificationApproval => (),
+            _ => return Err(Error::UnsupportedSignatureType(self.typ()).into()),
+        }
+
+        if let Some(salt) = self.salt() {
+            hash.update(salt);
+        }
+        key.hash(hash)?;
+        userid.hash(hash)?;
+        self.hash(hash)?;
+        Ok(())
+    }
+
+    /// Hashes this user attribute approval over the specified primary
+    /// key and user attribute.
+    pub fn hash_user_attribute_approval<P>(
+        &self,
+        hash: &mut Context,
+        key: &Key<P, key::PrimaryRole>,
+        ua: &UserAttribute)
+        -> Result<()>
+        where P: key::KeyParts,
+    {
+        match self.typ() {
+            SignatureType::CertificationApproval => (),
+            _ => return Err(Error::UnsupportedSignatureType(self.typ()).into()),
+        }
+
+        if let Some(salt) = self.salt() {
+            hash.update(salt);
+        }
+        key.hash(hash)?;
+        ua.hash(hash)?;
+        self.hash(hash)?;
+        Ok(())
+    }
+
     /// Hashes this signature for use in a Third-Party Confirmation
     /// signature.
-    pub fn hash_for_confirmation(&self, hash: &mut dyn Digest) {
+    pub fn hash_for_confirmation(&self, hash: &mut Context)
+                                 -> Result<()>
+    {
         match self {
             Signature::V3(s) => s.hash_for_confirmation(hash),
             Signature::V4(s) => s.hash_for_confirmation(hash),
+            Signature::V6(s) => s.hash_for_confirmation(hash),
         }
     }
 }
@@ -630,7 +1200,9 @@ impl Signature {
 impl Signature4 {
     /// Hashes this signature for use in a Third-Party Confirmation
     /// signature.
-    pub fn hash_for_confirmation(&self, hash: &mut dyn Digest) {
+    pub fn hash_for_confirmation(&self, hash: &mut Context)
+                                 -> Result<()>
+    {
         use crate::serialize::{Marshal, MarshalInto};
         // Section 5.2.4 of RFC4880:
         //
@@ -656,27 +1228,27 @@ impl Signature4 {
         // The hashed area.
         let l = self.hashed_area().serialized_len()
              // Assumes well-formedness.
-            .min(std::u16::MAX as usize);
+            .min(u16::MAX as usize);
         body.extend(&(l as u16).to_be_bytes());
          // Assumes well-formedness.
-        let _ = self.hashed_area().serialize(&mut body);
+        self.hashed_area().serialize(&mut body)?;
 
         // The unhashed area.
         body.extend(&[0, 0]); // Size replaced by zero.
         // Unhashed packets omitted.
 
         body.extend(self.digest_prefix());
-        let _ = self.mpis().serialize(&mut body);
+        self.mpis().serialize(&mut body)?;
 
         hash.update(&[0x88]);
         hash.update(&(body.len() as u32).to_be_bytes());
         hash.update(&body);
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod test {
-    use super::*;
     use crate::Cert;
     use crate::parse::Parse;
 
@@ -686,11 +1258,13 @@ mod test {
             let mut userid_sigs = 0;
             for (i, binding) in cert.userids().enumerate() {
                 for selfsig in binding.self_signatures() {
-                    let mut hash = selfsig.hash_algo().context().unwrap();
+                    let mut hash =
+                        selfsig.hash_algo().context().unwrap()
+                        .for_signature(selfsig.version());
                     selfsig.hash_userid_binding(
                         &mut hash,
                         cert.primary_key().key(),
-                        binding.userid());
+                        binding.userid()).unwrap();
                     let h = hash.into_digest().unwrap();
                     if &h[..2] != selfsig.digest_prefix() {
                         eprintln!("{:?}: {:?} / {:?}",
@@ -705,11 +1279,13 @@ mod test {
             for (i, a) in cert.user_attributes().enumerate()
             {
                 for selfsig in a.self_signatures() {
-                    let mut hash = selfsig.hash_algo().context().unwrap();
+                    let mut hash =
+                        selfsig.hash_algo().context().unwrap()
+                        .for_signature(selfsig.version());
                     selfsig.hash_user_attribute_binding(
                         &mut hash,
                         cert.primary_key().key(),
-                        a.user_attribute());
+                        a.user_attribute()).unwrap();
                     let h = hash.into_digest().unwrap();
                     if &h[..2] != selfsig.digest_prefix() {
                         eprintln!("{:?}: {:?} / {:?}",
@@ -723,11 +1299,13 @@ mod test {
             let mut subkey_sigs = 0;
             for (i, binding) in cert.subkeys().enumerate() {
                 for selfsig in binding.self_signatures() {
-                    let mut hash = selfsig.hash_algo().context().unwrap();
+                    let mut hash =
+                        selfsig.hash_algo().context().unwrap()
+                        .for_signature(selfsig.version());
                     selfsig.hash_subkey_binding(
                         &mut hash,
                         cert.primary_key().key(),
-                        binding.key());
+                        binding.key()).unwrap();
                     let h = hash.into_digest().unwrap();
                     if &h[..2] != selfsig.digest_prefix() {
                         eprintln!("{:?}: {:?}", i, binding);
@@ -742,16 +1320,16 @@ mod test {
             (userid_sigs, ua_sigs, subkey_sigs)
         }
 
-        check(Cert::from_bytes(crate::tests::key("hash-algos/MD5.gpg")).unwrap());
-        check(Cert::from_bytes(crate::tests::key("hash-algos/RipeMD160.gpg")).unwrap());
-        check(Cert::from_bytes(crate::tests::key("hash-algos/SHA1.gpg")).unwrap());
-        check(Cert::from_bytes(crate::tests::key("hash-algos/SHA224.gpg")).unwrap());
-        check(Cert::from_bytes(crate::tests::key("hash-algos/SHA256.gpg")).unwrap());
-        check(Cert::from_bytes(crate::tests::key("hash-algos/SHA384.gpg")).unwrap());
-        check(Cert::from_bytes(crate::tests::key("hash-algos/SHA512.gpg")).unwrap());
-        check(Cert::from_bytes(crate::tests::key("bannon-all-uids-subkeys.gpg")).unwrap());
+        check(Cert::from_bytes(crate::tests::key("hash-algos/MD5.pgp")).unwrap());
+        check(Cert::from_bytes(crate::tests::key("hash-algos/RipeMD160.pgp")).unwrap());
+        check(Cert::from_bytes(crate::tests::key("hash-algos/SHA1.pgp")).unwrap());
+        check(Cert::from_bytes(crate::tests::key("hash-algos/SHA224.pgp")).unwrap());
+        check(Cert::from_bytes(crate::tests::key("hash-algos/SHA256.pgp")).unwrap());
+        check(Cert::from_bytes(crate::tests::key("hash-algos/SHA384.pgp")).unwrap());
+        check(Cert::from_bytes(crate::tests::key("hash-algos/SHA512.pgp")).unwrap());
+        check(Cert::from_bytes(crate::tests::key("bannon-all-uids-subkeys.pgp")).unwrap());
         let (_userid_sigs, ua_sigs, _subkey_sigs)
-            = check(Cert::from_bytes(crate::tests::key("dkg.gpg")).unwrap());
+            = check(Cert::from_bytes(crate::tests::key("dkg.pgp")).unwrap());
         assert!(ua_sigs > 0);
     }
 }

@@ -1,12 +1,12 @@
 //! Streaming packet serialization.
 //!
 //! This interface provides a convenient way to create signed and/or
-//! encrypted OpenPGP messages (see [Section 11.3 of RFC 4880]) and is
+//! encrypted OpenPGP messages (see [Section 10.3 of RFC 9580]) and is
 //! the preferred interface to generate messages using Sequoia.  It
 //! takes advantage of OpenPGP's streaming nature to avoid unnecessary
 //! buffering.
 //!
-//!   [Section 11.3 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-11.3
+//!   [Section 10.3 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-10.3
 //!
 //! To use this interface, a sink implementing [`io::Write`] is
 //! wrapped by [`Message::new`] returning a streaming [`Message`].
@@ -15,7 +15,7 @@
 //! be freely combined:
 //!
 //!   - [`Armorer`] applies ASCII-Armor to the stream,
-//!   - [`Encryptor2`] encrypts data fed into it,
+//!   - [`Encryptor`] encrypts data fed into it,
 //!   - [`Compressor`] compresses data,
 //!   - [`Padder`] pads data,
 //!   - [`Signer`] signs data,
@@ -44,10 +44,10 @@
 //! # Examples
 //!
 //! This example demonstrates how to create the simplest possible
-//! OpenPGP message (see [Section 11.3 of RFC 4880]) containing just a
-//! literal data packet (see [Section 5.9 of RFC 4880]):
+//! OpenPGP message (see [Section 10.3 of RFC 9580]) containing just a
+//! literal data packet (see [Section 5.9 of RFC 9580]):
 //!
-//!   [Section 5.9 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-5.9
+//!   [Section 5.9 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.9
 //!
 //! ```
 //! # fn main() -> sequoia_openpgp::Result<()> {
@@ -67,8 +67,8 @@
 //! ```
 //!
 //! This example demonstrates how to create the most common OpenPGP
-//! message structure (see [Section 11.3 of RFC 4880]).  The plaintext
-//! is first signed, then encrypted, and finally ASCII armored.
+//! message structure (see [Section 10.3 of RFC 9580]).  The plaintext
+//! is first signed, then padded, encrypted, and finally ASCII armored.
 //!
 //! ```
 //! # fn main() -> sequoia_openpgp::Result<()> {
@@ -77,7 +77,7 @@
 //! use openpgp::policy::StandardPolicy;
 //! use openpgp::cert::prelude::*;
 //! use openpgp::serialize::stream::{
-//!     Message, Armorer, Encryptor2, Signer, LiteralWriter,
+//!     Message, Armorer, Encryptor, Signer, LiteralWriter, padding::Padder,
 //! };
 //! # use openpgp::parse::Parse;
 //!
@@ -102,9 +102,10 @@
 //! # let mut sink = vec![];
 //! let message = Message::new(&mut sink);
 //! let message = Armorer::new(message).build()?;
-//! let message = Encryptor2::for_recipients(message, recipients).build()?;
+//! let message = Encryptor::for_recipients(message, recipients).build()?;
 //! // Reduce metadata leakage by concealing the message size.
-//! let message = Signer::new(message, signing_keypair)
+//! let message = Padder::new(message).build()?;
+//! let message = Signer::new(message, signing_keypair)?
 //!     // Prevent Surreptitious Forwarding.
 //!     .add_intended_recipient(&recipient)
 //!     .build()?;
@@ -124,7 +125,8 @@ use crate::{
     Error,
     Fingerprint,
     HashAlgorithm,
-    KeyID,
+    KeyHandle,
+    Profile,
     Result,
     crypto::Password,
     crypto::SessionKey,
@@ -136,6 +138,7 @@ use crate::{
 use crate::packet::header::CTB;
 use crate::packet::header::BodyLength;
 use crate::parse::HashingMode;
+use crate::serialize::S2K;
 use super::{
     Marshal,
 };
@@ -144,12 +147,12 @@ use crate::types::{
     CompressionAlgorithm,
     CompressionLevel,
     DataFormat,
+    Features,
     SignatureType,
     SymmetricAlgorithm,
 };
 
 pub(crate) mod writer;
-#[cfg(feature = "compression-deflate")]
 pub mod padding;
 mod partial_body;
 use partial_body::PartialBodyFilter;
@@ -166,10 +169,25 @@ struct Cookie {
     private: Private,
 }
 
+impl Cookie {
+    /// Sets the private data part of the cookie.
+    pub fn set_private(mut self, p: Private) -> Self {
+        self.private = p;
+        self
+    }
+}
+
+/// An enum to store writer-specific data.
 #[derive(Debug)]
 enum Private {
     Nothing,
     Signer,
+    Armorer {
+        set_profile: Option<Profile>,
+    },
+    Encryptor {
+        profile: Profile,
+    },
 }
 
 impl Cookie {
@@ -326,17 +344,18 @@ impl<'a> From<&'a mut (dyn io::Write + Send + Sync)> for Message<'a> {
 
 /// Applies ASCII Armor to the message.
 ///
-/// ASCII armored data (see [Section 6 of RFC 4880]) is a OpenPGP data
+/// ASCII armored data (see [Section 6 of RFC 9580]) is a OpenPGP data
 /// stream that has been base64-encoded and decorated with a header,
 /// footer, and optional headers representing key-value pairs.  It can
 /// be safely transmitted over protocols that can only transmit
-/// printable characters, and can handled by end users (e.g. copied
+/// printable characters, and can be handled by end users (e.g. copied
 /// and pasted).
 ///
-///   [Section 6 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-6
+///   [Section 6 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-6
 pub struct Armorer<'a> {
     kind: armor::Kind,
     headers: Vec<(String, String)>,
+    profile: Option<Profile>,
     inner: Message<'a>,
 }
 assert_send_and_sync!(Armorer<'_>);
@@ -382,6 +401,7 @@ impl<'a> Armorer<'a> {
         Self {
             kind: armor::Kind::Message,
             headers: Vec::with_capacity(0),
+            profile: None,
             inner,
         }
     }
@@ -422,7 +442,7 @@ impl<'a> Armorer<'a> {
     ///     let message = Armorer::new(message)
     ///         .kind(armor::Kind::Signature)
     ///         .build()?;
-    ///     let mut signer = Signer::new(message, signing_keypair)
+    ///     let mut signer = Signer::new(message, signing_keypair)?
     ///         .detached()
     ///         .build()?;
     ///
@@ -443,10 +463,10 @@ impl<'a> Armorer<'a> {
     /// Adds a header to the armor block.
     ///
     /// There are a number of defined armor header keys (see [Section
-    /// 6 of RFC 4880]), but in practice, any key may be used, as
+    /// 6 of RFC 9580]), but in practice, any key may be used, as
     /// implementations should simply ignore unknown keys.
     ///
-    ///   [Section 6 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-6
+    ///   [Section 6 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-6
     ///
     /// # Examples
     ///
@@ -483,6 +503,48 @@ impl<'a> Armorer<'a> {
         self
     }
 
+    /// Selects the version of OpenPGP to armor the data for.
+    ///
+    /// By default, the armor is compatible with RFC 4880, that is, it
+    /// includes a CRC-24 checksum.  RFC 9580 drops the checksum, so
+    /// armor generated for [`Profile::RFC9580`] omits it.
+    ///
+    /// Filters that are added above the `Armorer` may override the
+    /// default profile.  For example a [`Signer`] given only v6 keys
+    /// selects [`Profile::RFC9580`].  A profile selected here takes
+    /// precedence over their choice.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> sequoia_openpgp::Result<()> {
+    /// use std::io::Write;
+    /// use sequoia_openpgp as openpgp;
+    /// use openpgp::Profile;
+    /// use openpgp::serialize::stream::Armorer;
+    /// use openpgp::serialize::stream::LiteralWriter;
+    /// use openpgp::serialize::stream::Message;
+    ///
+    /// let mut sink = vec![];
+    /// {
+    ///     let message = Message::new(&mut sink);
+    ///     let message = Armorer::new(message)
+    ///         .set_profile(Profile::RFC9580)
+    ///         .build()?;
+    ///     let mut message = LiteralWriter::new(message).build()?;
+    ///     message.write_all(b"Hello world.")?;
+    ///     message.finalize()?;
+    /// }
+    /// #
+    /// # // RFC 9580 armor has no CRC-24 checksum line.
+    /// # let armor = std::str::from_utf8(&sink)?;
+    /// # assert!(!armor.lines().any(|line| line.starts_with('=')));
+    /// # Ok(()) }
+    pub fn set_profile(mut self, profile: Profile) -> Self {
+        self.profile = Some(profile);
+        self
+    }
+
     /// Builds the armor writer, returning the writer stack.
     ///
     /// # Examples
@@ -500,9 +562,14 @@ impl<'a> Armorer<'a> {
     /// # Ok(()) }
     pub fn build(self) -> Result<Message<'a>> {
         let level = self.inner.as_ref().cookie_ref().level;
+        let mut cookie = Cookie::new(level + 1);
+        cookie.private = Private::Armorer {
+            set_profile: self.profile,
+        };
+
         writer::Armorer::new(
             self.inner,
-            Cookie::new(level + 1),
+            cookie,
             self.kind,
             self.headers,
         )
@@ -515,6 +582,7 @@ impl<'a> fmt::Debug for Armorer<'a> {
             .field("inner", &self.inner)
             .field("kind", &self.kind)
             .field("headers", &self.headers)
+            .field("profile", &self.profile)
             .finish()
     }
 }
@@ -531,7 +599,6 @@ pub struct ArbitraryWriter<'a> {
 }
 assert_send_and_sync!(ArbitraryWriter<'_>);
 
-#[allow(clippy::new_ret_no_self)]
 impl<'a> ArbitraryWriter<'a> {
     /// Creates a new writer with the given tag.
     ///
@@ -633,13 +700,19 @@ pub struct Signer<'a> {
     // digests.
     inner: Option<writer::BoxStack<'a, Cookie>>,
     signers: Vec<(Box<dyn crypto::Signer + Send + Sync + 'a>,
-                  HashAlgorithm, Vec<u8>)>,
+                  HashAlgorithm, Vec<u8>, Option<UserID>)>,
+
+    /// The set of acceptable hashes.
+    acceptable_hash_algos: Vec<HashAlgorithm>,
+
+    /// The explicitly selected algo, if any.
+    hash_algo: Option<HashAlgorithm>,
+
     intended_recipients: Vec<Fingerprint>,
     mode: SignatureMode,
     template: signature::SignatureBuilder,
     creation_time: Option<SystemTime>,
-    hash_algo: HashAlgorithm,
-    hashes: Vec<HashingMode<Box<dyn crypto::hash::Digest>>>,
+    hashes: Vec<HashingMode<crypto::hash::Context>>,
     cookie: Cookie,
     position: u64,
 }
@@ -659,13 +732,13 @@ impl<'a> Signer<'a> {
     /// create more than one signature, add more [`crypto::Signer`]s
     /// using [`Signer::add_signer`].  Properties of the signatures
     /// can be tweaked using the methods of this type.  Notably, to
-    /// generate a detached signature (see [Section 11.4 of RFC
-    /// 4880]), use [`Signer::detached`].  For even more control over
+    /// generate a detached signature (see [Section 10.4 of RFC
+    /// 9580]), use [`Signer::detached`].  For even more control over
     /// the generated signatures, use [`Signer::with_template`].
     ///
     ///   [`crypto::Signer`]: super::super::crypto::Signer
     ///   [`Signer::add_signer`]: Signer::add_signer()
-    ///   [Section 11.4 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-11.4
+    ///   [Section 10.4 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-10.4
     ///   [`Signer::detached`]: Signer::detached()
     ///   [`Signer::with_template`]: Signer::with_template()
     ///
@@ -694,7 +767,7 @@ impl<'a> Signer<'a> {
     /// let mut sink = vec![];
     /// {
     ///     let message = Message::new(&mut sink);
-    ///     let message = Signer::new(message, signing_keypair)
+    ///     let message = Signer::new(message, signing_keypair)?
     ///         // Customize the `Signer` here.
     ///         .build()?;
     ///     let mut message = LiteralWriter::new(message).build()?;
@@ -729,11 +802,31 @@ impl<'a> Signer<'a> {
     /// assert_eq!(&message, "Make it so, number one!");
     /// # Ok(()) }
     /// ```
-    pub fn new<S>(inner: Message<'a>, signer: S) -> Self
+    pub fn new<S>(inner: Message<'a>, signer: S) -> Result<Self>
         where S: crypto::Signer + Send + Sync + 'a
     {
-        Self::with_template(inner, signer,
-                            signature::SignatureBuilder::new(SignatureType::Binary))
+        Self::with_userid(inner, signer, None)
+    }
+
+    /// Creates a signer.
+    ///
+    /// Like [`Signer::new`] but also specifies the signer's user ID,
+    /// which is added to the signature in the [Signer's User ID]
+    /// subpacket.  This can be used to distinguish whether someone is
+    /// signing a message in a private role, or as a member of an
+    /// organization, for example.
+    ///
+    /// [Signer's User ID]: https://www.rfc-editor.org/rfc/rfc9580.html#name-signers-user-id
+    pub fn with_userid<S, U>(inner: Message<'a>, signer: S, userid: U)
+        -> Result<Self>
+    where
+        S: crypto::Signer + Send + Sync + 'a,
+        U: Into<Option<UserID>>,
+    {
+        Self::with_template_and_userid(
+            inner, signer,
+            signature::SignatureBuilder::new(SignatureType::Binary),
+            userid.into())
     }
 
     /// Creates a signer with a given signature template.
@@ -788,7 +881,7 @@ impl<'a> Signer<'a> {
     ///     message, signing_keypair,
     ///     signature::SignatureBuilder::new(SignatureType::Text)
     ///         .add_notation("issuer@starfleet.command", "Jean-Luc Picard",
-    ///                       None, true)?)
+    ///                       None, true)?)?
     ///     // Further customize the `Signer` here.
     ///     .build()?;
     /// let mut message = LiteralWriter::new(message).build()?;
@@ -796,16 +889,38 @@ impl<'a> Signer<'a> {
     /// message.finalize()?;
     /// # Ok(()) }
     /// ```
-    pub fn with_template<S, T>(inner: Message<'a>, signer: S, template: T)
-                               -> Self
+    pub fn with_template<S, T>(
+        inner: Message<'a>, signer: S, template: T)
+        -> Result<Self>
         where S: crypto::Signer + Send + Sync + 'a,
               T: Into<signature::SignatureBuilder>,
+    {
+        Self::with_template_and_userid(inner, signer, template, None)
+    }
+
+    /// Creates a signer with a given signature template.
+    ///
+    /// Like [`Signer::with_template`] but also specifies the signer's
+    /// user ID, which is added to the signature in the [Signer's User
+    /// ID] subpacket.  This can be used to distinguish whether
+    /// someone is signing a message in a private role, or as a member
+    /// of an organization, for example.
+    ///
+    /// [Signer's User ID]: https://www.rfc-editor.org/rfc/rfc9580.html#name-signers-user-id
+    pub fn with_template_and_userid<S, T, U>(
+        inner: Message<'a>, signer: S, template: T, userid: U)
+        -> Result<Self>
+        where S: crypto::Signer + Send + Sync + 'a,
+              T: Into<signature::SignatureBuilder>,
+              U: Into<Option<UserID>>,
     {
         let inner = writer::BoxStack::from(inner);
         let level = inner.cookie_ref().level + 1;
         Signer {
             inner: Some(inner),
-            signers: vec![(Box::new(signer), Default::default(), Vec::new())],
+            signers: Default::default(),
+            acceptable_hash_algos:
+            crate::crypto::hash::default_hashes().to_vec(),
             intended_recipients: Vec::new(),
             mode: SignatureMode::Inline,
             template: template.into(),
@@ -817,18 +932,18 @@ impl<'a> Signer<'a> {
                 private: Private::Signer,
             },
             position: 0,
-        }
+        }.add_signer_with_userid(signer, userid.into())
     }
 
     /// Creates a signer for a detached signature.
     ///
     /// Changes the `Signer` to create a detached signature (see
-    /// [Section 11.4 of RFC 4880]).  Note that the literal data *must
+    /// [Section 10.4 of RFC 9580]).  Note that the literal data *must
     /// not* be wrapped using the [`LiteralWriter`].
     ///
     /// This overrides any prior call to [`Signer::cleartext`].
     ///
-    ///   [Section 11.4 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-11.4
+    ///   [Section 10.4 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-10.4
     ///   [`Signer::cleartext`]: Signer::cleartext()
     ///
     /// # Examples
@@ -857,7 +972,7 @@ impl<'a> Signer<'a> {
     /// let mut sink = vec![];
     /// {
     ///     let message = Message::new(&mut sink);
-    ///     let mut signer = Signer::new(message, signing_keypair)
+    ///     let mut signer = Signer::new(message, signing_keypair)?
     ///         .detached()
     ///         // Customize the `Signer` here.
     ///         .build()?;
@@ -901,7 +1016,7 @@ impl<'a> Signer<'a> {
     /// Creates a signer for a cleartext signed message.
     ///
     /// Changes the `Signer` to create a cleartext signed message (see
-    /// [Section 7 of RFC 4880]).  Note that the literal data *must
+    /// [Section 7 of RFC 9580]).  Note that the literal data *must
     /// not* be wrapped using the [`LiteralWriter`].  This implies
     /// ASCII armored output, *do not* add an [`Armorer`] to the
     /// stack.
@@ -909,8 +1024,8 @@ impl<'a> Signer<'a> {
     /// Note:
     ///
     /// - The cleartext signature framework does not hash trailing
-    ///   whitespace (in this case, space and tab, see [Section 7.1 of
-    ///   RFC 4880] for more information).  We align what we emit and
+    ///   whitespace (in this case, space and tab, see [Section 7.2 of
+    ///   RFC 9580] for more information).  We align what we emit and
     ///   what is being signed by trimming whitespace off of line
     ///   endings.
     ///
@@ -918,12 +1033,12 @@ impl<'a> Signer<'a> {
     ///   the signed message if your message contains either a line
     ///   with trailing whitespace, or no final newline.  This is a
     ///   limitation of the Cleartext Signature Framework, which is
-    ///   not designed to be reversible (see [Section 7 of RFC 4880]).
+    ///   not designed to be reversible (see [Section 7 of RFC 9580]).
     ///
     /// This overrides any prior call to [`Signer::detached`].
     ///
-    ///   [Section 7 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-7
-    ///   [Section 7.1 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-7.1
+    ///   [Section 7 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-7
+    ///   [Section 7.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-7.2
     ///   [`Signer::detached`]: Signer::detached()
     ///
     /// # Examples
@@ -952,7 +1067,7 @@ impl<'a> Signer<'a> {
     /// let mut sink = vec![];
     /// {
     ///     let message = Message::new(&mut sink);
-    ///     let mut signer = Signer::new(message, signing_keypair)
+    ///     let mut signer = Signer::new(message, signing_keypair)?
     ///         .cleartext()
     ///         // Customize the `Signer` here.
     ///         .build()?;
@@ -1013,6 +1128,13 @@ impl<'a> Signer<'a> {
     ///
     /// Can be used multiple times.
     ///
+    /// Note that some signers only support a subset of hash
+    /// algorithms, see [`crate::crypto::Signer.acceptable_hashes`].
+    /// If the given signer supports at least one hash from the
+    /// current set of acceptable hashes, the signer is added and all
+    /// algorithms not supported by it are removed from the set of
+    /// acceptable hashes.  Otherwise, an error is returned.
+    ///
     /// # Examples
     ///
     /// ```
@@ -1040,19 +1162,63 @@ impl<'a> Signer<'a> {
     ///
     /// # let mut sink = vec![];
     /// let message = Message::new(&mut sink);
-    /// let message = Signer::new(message, signing_keypair)
-    ///     .add_signer(additional_signing_keypair)
+    /// let message = Signer::new(message, signing_keypair)?
+    ///     .add_signer(additional_signing_keypair)?
     ///     .build()?;
     /// let mut message = LiteralWriter::new(message).build()?;
     /// message.write_all(b"Make it so, number one!")?;
     /// message.finalize()?;
     /// # Ok(()) }
     /// ```
-    pub fn add_signer<S>(mut self, signer: S) -> Self
+    pub fn add_signer<S>(self, signer: S) -> Result<Self>
         where S: crypto::Signer + Send + Sync + 'a
     {
-        self.signers.push((Box::new(signer), Default::default(), Vec::new()));
-        self
+        self.add_signer_with_userid(signer, None)
+    }
+
+    /// Adds an additional signer and specifies the signer's user ID.
+    ///
+    /// Like [`Signer::add_signer`] but also specifies the signer's
+    /// user ID, which is added to the signature in the [Signer's User
+    /// ID] subpacket.  This can be used to distinguish whether
+    /// someone is signing a message in a private role, or as a member
+    /// of an organization, for example.
+    ///
+    /// [Signer's User ID]: https://www.rfc-editor.org/rfc/rfc9580.html#name-signers-user-id
+    pub fn add_signer_with_userid<S, U>(mut self, signer: S, userid: U)
+        -> Result<Self>
+    where
+        S: crypto::Signer + Send + Sync + 'a,
+        U: Into<Option<UserID>>,
+    {
+        // Update the set of acceptable hash algorithms.
+        let is_sorted = |data: &[HashAlgorithm]| {
+            data.windows(2).all(|w| w[0] <= w[1])
+        };
+
+        let mut signer_hashes = signer.acceptable_hashes();
+        let mut signer_hashes_;
+        if ! is_sorted(signer_hashes) {
+            signer_hashes_ = signer_hashes.to_vec();
+            signer_hashes_.sort();
+            signer_hashes = &signer_hashes_;
+        }
+        self.acceptable_hash_algos.retain(
+            |hash| signer_hashes.binary_search(hash).is_ok());
+
+        if self.acceptable_hash_algos.is_empty() {
+            return Err(Error::NoAcceptableHash.into());
+        }
+
+        if let Some(a) = self.hash_algo {
+            if ! self.acceptable_hash_algos.contains(&a) {
+                return Err(Error::NoAcceptableHash.into());
+            }
+        }
+
+        self.signers.push((Box::new(signer), Default::default(), Vec::new(),
+                           userid.into()));
+        Ok(self)
     }
 
     /// Adds an intended recipient.
@@ -1092,7 +1258,7 @@ impl<'a> Signer<'a> {
     ///
     /// # let mut sink = vec![];
     /// let message = Message::new(&mut sink);
-    /// let message = Signer::new(message, signing_keypair)
+    /// let message = Signer::new(message, signing_keypair)?
     ///     .add_intended_recipient(&recipient)
     ///     .build()?;
     /// let mut message = LiteralWriter::new(message).build()?;
@@ -1109,8 +1275,8 @@ impl<'a> Signer<'a> {
     ///
     /// Note that some signers only support a subset of hash
     /// algorithms, see [`crate::crypto::Signer.acceptable_hashes`].
-    /// If the hash selected using this method is not supported by a
-    /// signer, a hash supported by the signer is selected instead.
+    /// If the given algorithm is not supported by all signers, an
+    /// error is returned.
     ///
     /// # Examples
     ///
@@ -1136,7 +1302,7 @@ impl<'a> Signer<'a> {
     ///
     /// # let mut sink = vec![];
     /// let message = Message::new(&mut sink);
-    /// let message = Signer::new(message, signing_keypair)
+    /// let message = Signer::new(message, signing_keypair)?
     ///     .hash_algo(HashAlgorithm::SHA384)?
     ///     .build()?;
     /// let mut message = LiteralWriter::new(message).build()?;
@@ -1145,8 +1311,12 @@ impl<'a> Signer<'a> {
     /// # Ok(()) }
     /// ```
     pub fn hash_algo(mut self, algo: HashAlgorithm) -> Result<Self> {
-        self.hash_algo = algo;
-        Ok(self)
+        if self.acceptable_hash_algos.contains(&algo) {
+            self.hash_algo = Some(algo);
+            Ok(self)
+        } else {
+            Err(Error::NoAcceptableHash.into())
+        }
     }
 
     /// Sets the signature's creation time to `time`.
@@ -1180,7 +1350,7 @@ impl<'a> Signer<'a> {
     ///
     /// # let mut sink = vec![];
     /// let message = Message::new(&mut sink);
-    /// let message = Signer::new(message, signing_keypair)
+    /// let message = Signer::new(message, signing_keypair)?
     ///     .creation_time(Timestamp::now()
     ///                    .round_down(None, signing_key.creation_time())?)
     ///     .build()?;
@@ -1200,14 +1370,14 @@ impl<'a> Signer<'a> {
     ///
     /// The most useful filter to push to the writer stack next is the
     /// [`LiteralWriter`].  Note, if you are creating a signed OpenPGP
-    /// message (see [Section 11.3 of RFC 4880]), literal data *must*
+    /// message (see [Section 10.3 of RFC 9580]), literal data *must*
     /// be wrapped using the [`LiteralWriter`].  On the other hand, if
-    /// you are creating a detached signature (see [Section 11.4 of
-    /// RFC 4880]), the literal data *must not* be wrapped using the
+    /// you are creating a detached signature (see [Section 10.4 of
+    /// RFC 9580]), the literal data *must not* be wrapped using the
     /// [`LiteralWriter`].
     ///
-    ///   [Section 11.3 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-11.3
-    ///   [Section 11.4 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-11.4
+    ///   [Section 10.3 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-10.3
+    ///   [Section 10.4 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-10.4
     ///
     /// # Examples
     ///
@@ -1235,7 +1405,7 @@ impl<'a> Signer<'a> {
     /// #
     /// # let mut sink = vec![];
     /// let message = Message::new(&mut sink);
-    /// let message = Signer::new(message, signing_keypair)
+    /// let message = Signer::new(message, signing_keypair)?
     ///     // Customize the `Signer` here.
     ///     .build()?;
     /// # Ok(()) }
@@ -1245,35 +1415,22 @@ impl<'a> Signer<'a> {
         assert!(!self.signers.is_empty(), "The constructor adds a signer.");
         assert!(self.inner.is_some(), "The constructor adds an inner writer.");
 
-        for (keypair, signer_hash, _signer_salt) in self.signers.iter_mut() {
-            // First, compute a suitable hash algorithm, starting with
-            // the one configured using Self::hash_algo.
-            let mut acceptable_hashes =
-                std::iter::once(&self.hash_algo)
-                .chain(crate::crypto::hash::DEFAULT_HASHES.iter())
-                .cloned()
-                .collect::<Vec<_>>();
+        // Possibly configure any armor writer above us.
+        if self.signers.iter().all(|(kp, _, _, _)| kp.public().version() > 4) {
+            writer::Armorer::set_profile(&mut self, Profile::RFC9580);
+        }
 
-            let is_sorted = |data: &[HashAlgorithm]| {
-                data.windows(2).all(|w| w[0] <= w[1])
+        for (keypair, signer_hash, signer_salt, _) in self.signers.iter_mut() {
+            let algo = if let Some(a) = self.hash_algo {
+                a
+            } else {
+                self.acceptable_hash_algos.get(0)
+                    .expect("we make sure the set is never empty")
+                    .clone()
             };
-
-            let mut signer_hashes = keypair.acceptable_hashes();
-            let mut signer_hashes_;
-            if ! is_sorted(signer_hashes) {
-                signer_hashes_ = signer_hashes.to_vec();
-                signer_hashes_.sort();
-                signer_hashes = &signer_hashes_;
-            }
-            acceptable_hashes.retain(
-                |hash| signer_hashes.binary_search(hash).is_ok());
-
-            if acceptable_hashes.is_empty() {
-                return Err(Error::NoAcceptableHash.into());
-            }
-            let algo = acceptable_hashes[0];
             *signer_hash = algo;
-            let hash = algo.context()?;
+            let mut hash = algo.context()?
+                .for_signature(keypair.public().version());
 
             match keypair.public().version() {
                 4 => {
@@ -1281,10 +1438,31 @@ impl<'a> Signer<'a> {
                         if self.template.typ() == SignatureType::Text
                             || self.mode == SignatureMode::Cleartext
                         {
-                            HashingMode::Text(hash)
+                            HashingMode::Text(vec![], hash)
                         } else {
-                            HashingMode::Binary(hash)
+                            HashingMode::Binary(vec![], hash)
                         });
+                },
+                6 => {
+                    // Version 6 signatures are salted, and we
+                    // need to include it in the OPS packet.
+                    // Generate and remember the salt here.
+                    let mut salt = vec![0; algo.salt_size()?];
+                    crate::crypto::random(&mut salt)?;
+
+                    // Add the salted context.
+                    hash.update(&salt);
+                    self.hashes.push(
+                        if self.template.typ() == SignatureType::Text
+                            || self.mode == SignatureMode::Cleartext
+                        {
+                            HashingMode::Text(salt.clone(), hash)
+                        } else {
+                            HashingMode::Binary(salt.clone(), hash)
+                        });
+
+                    // And remember which signer used which salt.
+                    *signer_salt = salt;
                 },
                 v => return Err(Error::InvalidOperation(
                     format!("Unsupported Key version {}", v)).into()),
@@ -1296,7 +1474,7 @@ impl<'a> Signer<'a> {
                 // For every key we collected, build and emit a one pass
                 // signature packet.
                 let signers_count = self.signers.len();
-                for (i, (keypair, hash_algo, _salt)) in
+                for (i, (keypair, hash_algo, salt, _)) in
                     self.signers.iter().enumerate()
                 {
                     let last = i == signers_count - 1;
@@ -1308,6 +1486,18 @@ impl<'a> Signer<'a> {
                             ops.set_pk_algo(key.pk_algo());
                             ops.set_hash_algo(*hash_algo);
                             ops.set_issuer(key.keyid());
+                            ops.set_last(last);
+                            Packet::from(ops)
+                                .serialize(self.inner.as_mut().unwrap())?;
+                        },
+                        6 => {
+                            // Version 6 signatures are salted, and we
+                            // need to include it in the OPS packet.
+                            let mut ops = OnePassSig6::new(
+                                self.template.typ(), key.fingerprint());
+                            ops.set_pk_algo(key.pk_algo());
+                            ops.set_hash_algo(*hash_algo);
+                            ops.set_salt(salt.clone());
                             ops.set_last(last);
                             Packet::from(ops)
                                 .serialize(self.inner.as_mut().unwrap())?;
@@ -1326,7 +1516,7 @@ impl<'a> Signer<'a> {
                 let mut sink = self.inner.take().unwrap();
                 writeln!(sink, "-----BEGIN PGP SIGNED MESSAGE-----")?;
                 let mut hashes = self.signers.iter().filter_map(
-                    |(keypair, algo, _)| if keypair.public().version() == 4 {
+                    |(keypair, algo, _, _)| if keypair.public().version() == 4 {
                         Some(algo)
                     } else {
                         None
@@ -1381,14 +1571,15 @@ impl<'a> Signer<'a> {
             // Emit the signatures in reverse, so that the
             // one-pass-signature and signature packets "bracket" the
             // message.
-            for (signer, algo, _signer_salt) in self.signers.iter_mut().rev() {
+            for (signer, algo, signer_salt, userid) in self.signers.iter_mut().rev() {
                 let (mut sig, hash) = match signer.public().version() {
                     4 => {
                         // V4 signature.
 
                         let hash = self.hashes.iter()
                             .find_map(|hash| {
-                                if hash.as_ref().algo() == *algo
+                                if hash.salt().is_empty()
+                                    && hash.as_ref().algo() == *algo
                                 {
                                     Some(hash.clone())
                                 } else {
@@ -1398,7 +1589,29 @@ impl<'a> Signer<'a> {
                             .expect("we put it in there");
 
                         // Make and hash a signature packet.
-                        let sig = self.template.clone();
+                        let mut sig = self.template.clone();
+                        if let Some(userid) = userid {
+                            sig = sig.set_signers_user_id(userid.value())?;
+                        }
+
+                        (sig, hash)
+                    },
+                    6 => {
+                        // V6 signature.
+                        let hash = self.hashes.iter()
+                            .find_map(|hash| if signer_salt == hash.salt() {
+                                Some(hash.clone())
+                            } else {
+                                None
+                            })
+                            .expect("we put it in there");
+
+                        // Make and hash a signature packet.
+                        let mut sig = self.template.clone()
+                            .set_prefix_salt(signer_salt.clone()).0;
+                        if let Some(userid) = userid {
+                            sig = sig.set_signers_user_id(userid.value())?;
+                        }
 
                         (sig, hash)
                     },
@@ -1525,10 +1738,10 @@ impl<'a> writer::Stackable<'a, Cookie> for Signer<'a> {
 ///
 /// Literal data, i.e. the payload or plaintext, must be wrapped in a
 /// literal data packet to be transported over OpenPGP (see [Section
-/// 5.9 of RFC 4880]).  The body will be written using partial length
+/// 5.9 of RFC 9580]).  The body will be written using partial length
 /// encoding, or, if the body is short, using full length encoding.
 ///
-///   [Section 5.9 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-5.9
+///   [Section 5.9 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.9
 ///
 /// # Note on metadata
 ///
@@ -1595,12 +1808,12 @@ impl<'a> LiteralWriter<'a> {
     /// {
     ///     let message = Message::new(&mut sink);
     ///     let mut message = LiteralWriter::new(message)
-    ///         .format(DataFormat::Text)
+    ///         .format(DataFormat::Unicode)
     ///         .build()?;
     ///     message.write_all(b"Hello world.")?;
     ///     message.finalize()?;
     /// }
-    /// assert_eq!(b"\xcb\x12t\x00\x00\x00\x00\x00Hello world.",
+    /// assert_eq!(b"\xcb\x12u\x00\x00\x00\x00\x00Hello world.",
     ///            sink.as_slice());
     /// # Ok(()) }
     /// ```
@@ -2045,13 +2258,13 @@ impl<'a> writer::Stackable<'a, Cookie> for Compressor<'a> {
 ///
 /// OpenPGP messages are encrypted with the subkeys of recipients,
 /// identified by the keyid of said subkeys in the [`recipient`] field
-/// of [`PKESK`] packets (see [Section 5.1 of RFC 4880]).  The keyid
+/// of [`PKESK`] packets (see [Section 5.1 of RFC 9580]).  The keyid
 /// may be a wildcard (as returned by [`KeyID::wildcard()`]) to
 /// obscure the identity of the recipient.
 ///
 ///   [`recipient`]: crate::packet::PKESK#method.recipient
 ///   [`PKESK`]: crate::packet::PKESK
-///   [Section 5.1 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-5.1
+///   [Section 5.1 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.1
 ///   [`KeyID::wildcard()`]: crate::KeyID::wildcard()
 ///
 /// Note that several subkeys in a certificate may be suitable
@@ -2062,28 +2275,51 @@ impl<'a> writer::Stackable<'a, Cookie> for Compressor<'a> {
 /// however, suggest to encrypt to all suitable subkeys.
 #[derive(Debug)]
 pub struct Recipient<'a> {
-    keyid: KeyID,
+    handle: Option<KeyHandle>,
+    features: Features,
     key: &'a Key<key::PublicParts, key::UnspecifiedRole>,
 }
 assert_send_and_sync!(Recipient<'_>);
 
-impl<'a, P, R> From<&'a Key<P, R>> for Recipient<'a>
-    where P: key::KeyParts,
-          R: key::KeyRole,
+impl<'a, P> From<ValidSubordinateKeyAmalgamation<'a, P>>
+    for Recipient<'a>
+where
+    P: key::KeyParts,
 {
-    fn from(key: &'a Key<P, R>) -> Self {
-        Self::new(key.keyid(), key.parts_as_public().role_as_unspecified())
+    fn from(ka: ValidSubordinateKeyAmalgamation<'a, P>) -> Self {
+        let features = ka.valid_cert().features()
+            .unwrap_or_else(Features::empty);
+        let handle: KeyHandle = if features.supports_seipdv2() {
+            ka.key().fingerprint().into()
+        } else {
+            ka.key().keyid().into()
+        };
+
+        use crate::cert::Preferences;
+        use crate::cert::amalgamation::ValidAmalgamation;
+        Self::new(features, handle,
+                  ka.key().parts_as_public().role_as_unspecified())
     }
 }
 
-impl<'a, P, R, R2> From<ValidKeyAmalgamation<'a, P, R, R2>>
+impl<'a, P> From<ValidErasedKeyAmalgamation<'a, P>>
     for Recipient<'a>
-    where P: key::KeyParts,
-          R: key::KeyRole,
-          R2: Copy,
+where
+    P: key::KeyParts,
 {
-    fn from(ka: ValidKeyAmalgamation<'a, P, R, R2>) -> Self {
-        ka.key().into()
+    fn from(ka: ValidErasedKeyAmalgamation<'a, P>) -> Self {
+        let features = ka.valid_cert().features()
+            .unwrap_or_else(Features::empty);
+        let handle: KeyHandle = if features.supports_seipdv2() {
+            ka.key().fingerprint().into()
+        } else {
+            ka.key().keyid().into()
+        };
+
+        use crate::cert::Preferences;
+        use crate::cert::amalgamation::ValidAmalgamation;
+        Self::new(features, handle,
+                  ka.key().parts_as_public().role_as_unspecified())
     }
 }
 
@@ -2106,7 +2342,7 @@ impl<'a> Recipient<'a> {
     /// use sequoia_openpgp as openpgp;
     /// use openpgp::cert::prelude::*;
     /// use openpgp::serialize::stream::{
-    ///     Recipient, Message, Encryptor2,
+    ///     Recipient, Message, Encryptor,
     /// };
     /// use openpgp::policy::StandardPolicy;
     /// # use openpgp::parse::Parse;
@@ -2138,20 +2374,26 @@ impl<'a> Recipient<'a> {
     ///     cert.keys().with_policy(p, None).supported().alive().revoked(false)
     ///     // Or `for_storage_encryption()`, for data at rest.
     ///     .for_transport_encryption()
-    ///     .map(|ka| Recipient::new(ka.key().keyid(), ka.key()));
+    ///     // Make an anonymous recipient.
+    ///     .map(|ka| Recipient::new(ka.valid_cert().features(), None, ka.key()));
     ///
     /// # let mut sink = vec![];
     /// let message = Message::new(&mut sink);
-    /// let message = Encryptor2::for_recipients(message, recipients).build()?;
+    /// let message = Encryptor::for_recipients(message, recipients).build()?;
     /// # let _ = message;
     /// # Ok(()) }
     /// ```
-    pub fn new<P, R>(keyid: KeyID, key: &'a Key<P, R>) -> Recipient<'a>
-        where P: key::KeyParts,
-              R: key::KeyRole,
+    pub fn new<F, H, P, R>(features: F, handle: H, key: &'a Key<P, R>)
+                           -> Recipient<'a>
+    where
+        F: Into<Option<Features>>,
+        H: Into<Option<KeyHandle>>,
+        P: key::KeyParts,
+        R: key::KeyRole,
     {
         Recipient {
-            keyid,
+            features: features.into().unwrap_or_else(Features::sequoia),
+            handle: handle.into(),
             key: key.parts_as_public().role_as_unspecified(),
         }
     }
@@ -2199,15 +2441,19 @@ impl<'a> Recipient<'a> {
     ///     .map(Into::into)
     ///     .collect::<Vec<Recipient>>();
     ///
-    /// assert_eq!(recipients[0].keyid(),
-    ///            &"8BD8 8E94 C0D2 0333".parse()?);
+    /// assert_eq!(recipients[0].key_handle().unwrap(),
+    ///            "8BD8 8E94 C0D2 0333".parse()?);
     /// # Ok(()) }
     /// ```
-    pub fn keyid(&self) -> &KeyID {
-        &self.keyid
+    pub fn key_handle(&self) -> Option<KeyHandle> {
+        self.handle.clone()
     }
 
-    /// Sets the recipient keyid.
+    /// Sets the recipient key ID or fingerprint.
+    ///
+    /// When setting the recipient for a v6 key, either `None` or a
+    /// fingerprint must be supplied.  Returns
+    /// [`Error::InvalidOperation`] if a key ID is given instead.
     ///
     /// # Examples
     ///
@@ -2215,10 +2461,10 @@ impl<'a> Recipient<'a> {
     /// # fn main() -> sequoia_openpgp::Result<()> {
     /// use std::io::Write;
     /// use sequoia_openpgp as openpgp;
-    /// use openpgp::KeyID;
+    /// use openpgp::{KeyHandle, KeyID};
     /// use openpgp::cert::prelude::*;
     /// use openpgp::serialize::stream::{
-    ///     Recipient, Message, Encryptor2,
+    ///     Recipient, Message, Encryptor,
     /// };
     /// use openpgp::policy::StandardPolicy;
     /// # use openpgp::parse::Parse;
@@ -2252,18 +2498,33 @@ impl<'a> Recipient<'a> {
     ///     .for_transport_encryption()
     ///     .map(|ka| Recipient::from(ka)
     ///         // Set the recipient keyid to the wildcard id.
-    ///         .set_keyid(KeyID::wildcard())
+    ///         .set_key_handle(None)
+    ///             .expect("always safe")
+    ///         // Same, but explicit.  Don't do this.
+    ///         .set_key_handle(KeyHandle::KeyID(KeyID::wildcard()))
+    ///             .expect("safe for v4 recipient")
     ///     );
     ///
     /// # let mut sink = vec![];
     /// let message = Message::new(&mut sink);
-    /// let message = Encryptor2::for_recipients(message, recipients).build()?;
+    /// let message = Encryptor::for_recipients(message, recipients).build()?;
     /// # let _ = message;
     /// # Ok(()) }
     /// ```
-    pub fn set_keyid(mut self, keyid: KeyID) -> Self {
-        self.keyid = keyid;
-        self
+    pub fn set_key_handle<H>(mut self, handle: H) -> Result<Self>
+    where
+        H: Into<Option<KeyHandle>>,
+    {
+        let handle = handle.into();
+        if self.key.version() == 6
+            && matches!(handle, Some(KeyHandle::KeyID(_)))
+        {
+            return Err(Error::InvalidOperation(
+                "need a fingerprint for v6 recipient key".into()).into());
+        }
+
+        self.handle = handle;
+        Ok(self)
     }
 }
 
@@ -2293,16 +2554,16 @@ impl<'a> Recipient<'a> {
 /// # use openpgp::cert::prelude::*;
 /// # use openpgp::parse::Parse;
 /// use openpgp::serialize::stream::{
-///     Message, Encryptor2, LiteralWriter,
+///     Message, Encryptor, LiteralWriter,
 /// };
 /// use openpgp::policy::StandardPolicy;
 /// let p = &StandardPolicy::new();
 ///
 /// # let (cert_0, _) =
-/// #     CertBuilder::general_purpose(None, Some("Mr. Pink ☮☮☮"))
+/// #     CertBuilder::general_purpose(Some("Mr. Pink ☮☮☮"))
 /// #     .generate()?;
 /// # let (cert_1, _) =
-/// #     CertBuilder::general_purpose(None, Some("Mr. Pink ☮☮☮"))
+/// #     CertBuilder::general_purpose(Some("Mr. Pink ☮☮☮"))
 /// #     .generate()?;
 /// let recipient_certs = vec![cert_0, cert_1];
 /// let mut recipients = Vec::new();
@@ -2326,33 +2587,36 @@ impl<'a> Recipient<'a> {
 ///
 /// # let mut sink = vec![];
 /// let message = Message::new(&mut sink);
-/// let message = Encryptor2::for_recipients(message, recipients).build()?;
+/// let message = Encryptor::for_recipients(message, recipients).build()?;
 /// let mut w = LiteralWriter::new(message).build()?;
 /// w.write_all(b"Hello world.")?;
 /// w.finalize()?;
 /// # Ok(()) }
 /// ```
-pub struct Encryptor2<'a, 'b>
+pub struct Encryptor<'a, 'b>
 where 'b: 'a
 {
     inner: writer::BoxStack<'a, Cookie>,
     session_key: Option<SessionKey>,
     recipients: Vec<Recipient<'b>>,
     passwords: Vec<Password>,
+    s2k: Option<S2K>,
+    preserve_supplied_s2k_salt: bool,
     sym_algo: SymmetricAlgorithm,
     aead_algo: Option<AEADAlgorithm>,
-    hash: Box<dyn crypto::hash::Digest>,
+    /// For the MDC packet.
+    hash: crypto::hash::Context,
     cookie: Cookie,
 }
-assert_send_and_sync!(Encryptor2<'_, '_>);
+assert_send_and_sync!(Encryptor<'_, '_>);
 
-impl<'a, 'b> Encryptor2<'a, 'b> {
+impl<'a, 'b> Encryptor<'a, 'b> {
     /// Creates a new encryptor for the given recipients.
     ///
-    /// To add more recipients, use [`Encryptor2::add_recipients`].  To
-    /// add passwords, use [`Encryptor2::add_passwords`].  To change
+    /// To add more recipients, use [`Encryptor::add_recipients`].  To
+    /// add passwords, use [`Encryptor::add_passwords`].  To change
     /// the symmetric encryption algorithm, use
-    /// [`Encryptor2::symmetric_algo`].
+    /// [`Encryptor::symmetric_algo`].
     ///
     /// # Examples
     ///
@@ -2362,7 +2626,7 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     /// use sequoia_openpgp as openpgp;
     /// use openpgp::cert::prelude::*;
     /// use openpgp::serialize::stream::{
-    ///     Message, Encryptor2, LiteralWriter,
+    ///     Message, Encryptor, LiteralWriter,
     /// };
     /// use openpgp::policy::StandardPolicy;
     /// # use openpgp::parse::Parse;
@@ -2396,7 +2660,7 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     ///
     /// # let mut sink = vec![];
     /// let message = Message::new(&mut sink);
-    /// let message = Encryptor2::for_recipients(message, recipients).build()?;
+    /// let message = Encryptor::for_recipients(message, recipients).build()?;
     /// let mut w = LiteralWriter::new(message).build()?;
     /// w.write_all(b"Hello world.")?;
     /// w.finalize()?;
@@ -2411,19 +2675,21 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
             session_key: None,
             recipients: recipients.into_iter().map(|r| r.into()).collect(),
             passwords: Vec::new(),
+            s2k: None,
+            preserve_supplied_s2k_salt: false,
             sym_algo: Default::default(),
             aead_algo: Default::default(),
-            hash: HashAlgorithm::SHA1.context().unwrap(),
+            hash: HashAlgorithm::SHA1.context().unwrap().for_digest(),
             cookie: Default::default(), // Will be fixed in build.
         }
     }
 
     /// Creates a new encryptor for the given passwords.
     ///
-    /// To add more passwords, use [`Encryptor2::add_passwords`].  To
-    /// add recipients, use [`Encryptor2::add_recipients`].  To change
+    /// To add more passwords, use [`Encryptor::add_passwords`].  To
+    /// add recipients, use [`Encryptor::add_recipients`].  To change
     /// the symmetric encryption algorithm, use
-    /// [`Encryptor2::symmetric_algo`].
+    /// [`Encryptor::symmetric_algo`].
     ///
     /// # Examples
     ///
@@ -2432,12 +2698,12 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     /// use std::io::Write;
     /// use sequoia_openpgp as openpgp;
     /// use openpgp::serialize::stream::{
-    ///     Message, Encryptor2, LiteralWriter,
+    ///     Message, Encryptor, LiteralWriter,
     /// };
     ///
     /// # let mut sink = vec![];
     /// let message = Message::new(&mut sink);
-    /// let message = Encryptor2::with_passwords(
+    /// let message = Encryptor::with_passwords(
     ///     message, Some("совершенно секретно")).build()?;
     /// let mut w = LiteralWriter::new(message).build()?;
     /// w.write_all(b"Hello world.")?;
@@ -2453,9 +2719,11 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
             session_key: None,
             recipients: Vec::new(),
             passwords: passwords.into_iter().map(|p| p.into()).collect(),
+            s2k: None,
+            preserve_supplied_s2k_salt: false,
             sym_algo: Default::default(),
             aead_algo: Default::default(),
-            hash: HashAlgorithm::SHA1.context().unwrap(),
+            hash: HashAlgorithm::SHA1.context().unwrap().for_digest(),
             cookie: Default::default(), // Will be fixed in build.
         }
     }
@@ -2474,13 +2742,13 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     ///     session key.  Rather than falling back to replying
     ///     unencrypted, one can reuse the original message's session
     ///     key that was encrypted for every recipient and reuse the
-    ///     original [`PKESK`](crate::packet::PKESK)s.
+    ///     original [`PKESK`]s.
     ///
     ///   - Using the encryptor if the session key is transmitted or
     ///     derived using a scheme not supported by Sequoia.
     ///
-    /// To add more passwords, use [`Encryptor2::add_passwords`].  To
-    /// add recipients, use [`Encryptor2::add_recipients`].
+    /// To add more passwords, use [`Encryptor::add_passwords`].  To
+    /// add recipients, use [`Encryptor::add_recipients`].
     ///
     /// # Examples
     ///
@@ -2503,9 +2771,9 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     /// #
     /// // Generate two keys.
     /// let (alice, _) = CertBuilder::general_purpose(
-    ///         None, Some("Alice Lovelace <alice@example.org>")).generate()?;
+    ///         Some("Alice Lovelace <alice@example.org>")).generate()?;
     /// let (bob, _) = CertBuilder::general_purpose(
-    ///         None, Some("Bob Babbage <bob@example.org>")).generate()?;
+    ///         Some("Bob Babbage <bob@example.org>")).generate()?;
     ///
     /// // Encrypt a message for both keys.
     /// let recipients = vec![&alice, &bob].into_iter().flat_map(|cert| {
@@ -2515,7 +2783,7 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     ///
     /// let mut original = vec![];
     /// let message = Message::new(&mut original);
-    /// let message = Encryptor2::for_recipients(message, recipients).build()?;
+    /// let message = Encryptor::for_recipients(message, recipients).build()?;
     /// let mut w = LiteralWriter::new(message).build()?;
     /// w.write_all(b"Original message")?;
     /// w.finalize()?;
@@ -2532,7 +2800,10 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     /// for p in pkesks { // Emit the stashed PKESK packets.
     ///     Packet::from(p).serialize(&mut message)?;
     /// }
-    /// let message = Encryptor2::with_session_key(message, algo, sk)?.build()?;
+    /// let message = Encryptor::with_session_key(
+    ///     message, algo.unwrap_or_default(), sk)?
+    ///     .aead_algo(Default::default())
+    ///     .build()?;
     /// let mut w = LiteralWriter::new(message).build()?;
     /// w.write_all(b"Encrypted reply")?;
     /// w.finalize()?;
@@ -2545,7 +2816,7 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     /// /// Decrypts the message preserving algo, session key, and PKESKs.
     /// struct Helper {
     ///     key: Cert,
-    ///     recycling_bin: Option<(SymmetricAlgorithm, SessionKey, Vec<PKESK>)>,
+    ///     recycling_bin: Option<(Option<SymmetricAlgorithm>, SessionKey, Vec<PKESK>)>,
     /// }
     ///
     /// # impl Helper {
@@ -2555,10 +2826,10 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     /// # }
     /// #
     /// impl DecryptionHelper for Helper {
-    ///     fn decrypt<D>(&mut self, pkesks: &[PKESK], _skesks: &[SKESK],
-    ///                   sym_algo: Option<SymmetricAlgorithm>, mut decrypt: D)
-    ///                   -> Result<Option<Fingerprint>>
-    ///         where D: FnMut(SymmetricAlgorithm, &SessionKey) -> bool
+    ///     fn decrypt(&mut self, pkesks: &[PKESK], _skesks: &[SKESK],
+    ///                sym_algo: Option<SymmetricAlgorithm>,
+    ///                decrypt: &mut dyn FnMut(Option<SymmetricAlgorithm>, &SessionKey) -> bool)
+    ///                -> Result<Option<Cert>>
     ///     {
     ///         let p = &StandardPolicy::new();
     ///         let mut encryption_context = None;
@@ -2566,7 +2837,7 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     ///         for pkesk in pkesks { // Try each PKESK until we succeed.
     ///             for ka in self.key.keys().with_policy(p, None)
     ///                 .supported().unencrypted_secret()
-    ///                 .key_handle(pkesk.recipient())
+    ///                 .key_handles(pkesk.recipient())
     ///                 .for_storage_encryption().for_transport_encryption()
     ///             {
     ///                 let mut pair = ka.key().clone().into_keypair().unwrap();
@@ -2589,7 +2860,7 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     ///         }
     ///
     ///         self.recycling_bin = encryption_context; // Store for the reply.
-    ///         Ok(Some(self.key.fingerprint()))
+    ///         Ok(Some(self.key.clone()))
     ///     }
     /// }
     ///
@@ -2621,9 +2892,11 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
             session_key: Some(session_key),
             recipients: Vec::new(),
             passwords: Vec::with_capacity(0),
+            s2k: None,
+            preserve_supplied_s2k_salt: false,
             sym_algo,
             aead_algo: Default::default(),
-            hash: HashAlgorithm::SHA1.context().unwrap(),
+            hash: HashAlgorithm::SHA1.context().unwrap().for_digest(),
             cookie: Default::default(), // Will be fixed in build.
         })
     }
@@ -2641,7 +2914,7 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     /// use sequoia_openpgp as openpgp;
     /// use openpgp::cert::prelude::*;
     /// use openpgp::serialize::stream::{
-    ///     Message, Encryptor2, LiteralWriter,
+    ///     Message, Encryptor, LiteralWriter,
     /// };
     /// use openpgp::policy::StandardPolicy;
     /// # use openpgp::parse::Parse;
@@ -2693,7 +2966,7 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     /// # let mut sink = vec![];
     /// let message = Message::new(&mut sink);
     /// let message =
-    ///     Encryptor2::with_passwords(message, Some("совершенно секретно"))
+    ///     Encryptor::with_passwords(message, Some("совершенно секретно"))
     ///     .add_recipients(recipients)
     ///     .build()?;
     /// let mut message = LiteralWriter::new(message).build()?;
@@ -2724,7 +2997,7 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     /// use sequoia_openpgp as openpgp;
     /// use openpgp::cert::prelude::*;
     /// use openpgp::serialize::stream::{
-    ///     Message, Encryptor2, LiteralWriter,
+    ///     Message, Encryptor, LiteralWriter,
     /// };
     /// use openpgp::policy::StandardPolicy;
     /// # use openpgp::parse::Parse;
@@ -2776,7 +3049,7 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     /// # let mut sink = vec![];
     /// let message = Message::new(&mut sink);
     /// let message =
-    ///     Encryptor2::for_recipients(message, recipients)
+    ///     Encryptor::for_recipients(message, recipients)
     ///         .add_passwords(Some("совершенно секретно"))
     ///         .build()?;
     /// let mut message = LiteralWriter::new(message).build()?;
@@ -2794,6 +3067,32 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
         self
     }
 
+    /// Configures the `S2K` parameters.
+    ///
+    /// You only need to set this if you are using password-based
+    /// encryption and you want to override the default [`S2K`]
+    /// specifier.
+    ///
+    /// If the supplied S2K has a salt, the encryptor generates a fresh
+    /// random salt for each password.  Call
+    /// [`Encryptor::preserve_supplied_s2k_salt`] to use the supplied
+    /// salt for all passwords.
+    pub fn s2k(mut self, s2k: S2K) -> Self {
+        self.s2k = Some(s2k);
+        self
+    }
+
+    /// Uses the salt supplied with [`Encryptor::s2k`] for all
+    /// passwords.
+    ///
+    /// Note: if you enable this setting, and have multiple passwords,
+    /// then they will all use the same salt, which reduces the s2k's
+    /// security margin.
+    pub fn preserve_supplied_s2k_salt(mut self) -> Self {
+        self.preserve_supplied_s2k_salt = true;
+        self
+    }
+
     /// Sets the symmetric algorithm to use.
     ///
     /// # Examples
@@ -2804,13 +3103,13 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     /// use sequoia_openpgp as openpgp;
     /// use openpgp::types::SymmetricAlgorithm;
     /// use openpgp::serialize::stream::{
-    ///     Message, Encryptor2, LiteralWriter,
+    ///     Message, Encryptor, LiteralWriter,
     /// };
     ///
     /// # let mut sink = vec![];
     /// let message = Message::new(&mut sink);
     /// let message =
-    ///     Encryptor2::with_passwords(message, Some("совершенно секретно"))
+    ///     Encryptor::with_passwords(message, Some("совершенно секретно"))
     ///         .symmetric_algo(SymmetricAlgorithm::AES128)
     ///         .build()?;
     /// let mut message = LiteralWriter::new(message).build()?;
@@ -2825,8 +3124,6 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
 
     /// Enables AEAD and sets the AEAD algorithm to use.
     ///
-    /// This feature is [experimental](super::super#experimental-features).
-    ///
     /// # Examples
     ///
     /// ```
@@ -2835,13 +3132,13 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     /// use sequoia_openpgp as openpgp;
     /// use openpgp::types::AEADAlgorithm;
     /// use openpgp::serialize::stream::{
-    ///     Message, Encryptor2, LiteralWriter,
+    ///     Message, Encryptor, LiteralWriter,
     /// };
     ///
     /// # let mut sink = vec![];
     /// let message = Message::new(&mut sink);
     /// let message =
-    ///     Encryptor2::with_passwords(message, Some("совершенно секретно"))
+    ///     Encryptor::with_passwords(message, Some("совершенно секретно"))
     ///         .aead_algo(AEADAlgorithm::default())
     ///         .build()?;
     /// let mut message = LiteralWriter::new(message).build()?;
@@ -2849,10 +3146,6 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     /// message.finalize()?;
     /// # Ok(()) }
     /// ```
-    // Function hidden from the public API due to
-    // https://gitlab.com/sequoia-pgp/sequoia/-/issues/550
-    // It is used only for tests so that it does not bit-rot.
-    #[cfg(test)]
     pub fn aead_algo(mut self, algo: AEADAlgorithm) -> Self {
         self.aead_algo = Some(algo);
         self
@@ -2879,14 +3172,14 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     /// use std::io::Write;
     /// use sequoia_openpgp as openpgp;
     /// use openpgp::serialize::stream::{
-    ///     Message, Encryptor2, LiteralWriter,
+    ///     Message, Encryptor, LiteralWriter,
     /// };
     ///
     /// # let mut sink = vec![];
     /// let message = Message::new(&mut sink);
     /// let message =
-    ///     Encryptor2::with_passwords(message, Some("совершенно секретно"))
-    ///         // Customize the `Encryptor2` here.
+    ///     Encryptor::with_passwords(message, Some("совершенно секретно"))
+    ///         // Customize the `Encryptor` here.
     ///         .build()?;
     ///
     /// // Optionally add a `Padder` or `Compressor` here.
@@ -2906,19 +3199,34 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
             ).into());
         }
 
+        if self.aead_algo.is_none() {
+            // See whether all recipients support SEIPDv2.
+            if ! self.recipients.is_empty()
+                && self.recipients.iter().all(|r| {
+                    r.features.supports_seipdv2()
+                })
+            {
+                // This prefers OCB if supported.  OCB is MTI.
+                self.aead_algo = Some(AEADAlgorithm::default());
+            }
+        }
+
         struct AEADParameters {
             algo: AEADAlgorithm,
             chunk_size: usize,
-            nonce: Box<[u8]>,
+            salt: [u8; 32],
         }
 
         let aead = if let Some(algo) = self.aead_algo {
-            let mut nonce = vec![0; algo.nonce_size()?];
-            crypto::random(&mut nonce);
+            // Configure any armor writer above us.
+            writer::Armorer::set_profile(&mut self, Profile::RFC9580);
+
+            let mut salt = [0u8; 32];
+            crypto::random(&mut salt)?;
             Some(AEADParameters {
                 algo,
                 chunk_size: Self::AEAD_CHUNK_SIZE,
-                nonce: nonce.into_boxed_slice(),
+                salt,
             })
         } else {
             None
@@ -2930,7 +3238,8 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
         // Reuse existing session key or generate a new one.
         let sym_key_size = self.sym_algo.key_size()?;
         let sk = self.session_key.take()
-            .unwrap_or_else(|| SessionKey::new(sym_key_size));
+            .map(|sk| Ok(sk))
+            .unwrap_or_else(|| SessionKey::new(sym_key_size))?;
         if sk.len() != sym_key_size {
             return Err(Error::InvalidOperation(
                 format!("{} requires a {} bit key, but session key has {}",
@@ -2939,54 +3248,75 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
 
         // Write the PKESK packet(s).
         for recipient in self.recipients.iter() {
-            let mut pkesk =
-                PKESK3::for_recipient(self.sym_algo, &sk, recipient.key)?;
-            pkesk.set_recipient(recipient.keyid.clone());
-            Packet::PKESK(pkesk.into()).serialize(&mut inner)?;
+            if aead.is_some() {
+                let mut pkesk =
+                    PKESK6::for_recipient(&sk, recipient.key)?;
+                pkesk.set_recipient(recipient.key_handle()
+                                    .map(TryInto::try_into)
+                                    .transpose()?);
+                Packet::from(pkesk).serialize(&mut inner)?;
+            } else {
+                let mut pkesk =
+                    PKESK3::for_recipient(self.sym_algo, &sk, recipient.key)?;
+                pkesk.set_recipient(recipient.key_handle().map(Into::into));
+                Packet::PKESK(pkesk.into()).serialize(&mut inner)?;
+            }
         }
 
         // Write the SKESK packet(s).
         for password in self.passwords.iter() {
+            let s2k = match &self.s2k {
+                Some(s2k) if self.preserve_supplied_s2k_salt => s2k.clone(),
+                Some(s2k) => s2k.try_clone_with_fresh_salt()?,
+                None => S2K::default(),
+            };
             if let Some(aead) = aead.as_ref() {
-                let skesk = SKESK5::with_password(self.sym_algo,
+                let skesk = SKESK6::with_password(self.sym_algo,
                                                   self.sym_algo,
                                                   aead.algo,
-                                                  Default::default(),
+                                                  s2k,
                                                   &sk, password).unwrap();
                 Packet::SKESK(skesk.into()).serialize(&mut inner)?;
             } else {
                 let skesk = SKESK4::with_password(self.sym_algo,
                                                   self.sym_algo,
-                                                  Default::default(),
+                                                  s2k,
                                                   &sk, password).unwrap();
                 Packet::SKESK(skesk.into()).serialize(&mut inner)?;
             }
         }
 
         if let Some(aead) = aead {
-            // Write the AED packet.
-            CTB::new(Tag::AED).serialize(&mut inner)?;
+            // Write the SEIPDv2 packet.
+            CTB::new(Tag::SEIP).serialize(&mut inner)?;
             let mut inner = PartialBodyFilter::new(Message::from(inner),
                                                    Cookie::new(level));
-            let aed = AED1::new(self.sym_algo, aead.algo,
-                                aead.chunk_size as u64, aead.nonce)?;
-            aed.serialize_headers(&mut inner)?;
+            let seip = SEIP2::new(self.sym_algo, aead.algo,
+                                 aead.chunk_size as u64, aead.salt)?;
+            seip.serialize_headers(&mut inner)?;
 
-            use crate::crypto::aead::AEDv1Schedule;
-            let schedule = AEDv1Schedule::new(
-                aed.symmetric_algo(), aed.aead(), aead.chunk_size, aed.iv())?;
+            use crate::crypto::aead::SEIPv2Schedule;
+            let schedule = SEIPv2Schedule::new(
+                &sk,
+                seip.symmetric_algo(), seip.aead(), aead.chunk_size,
+                seip.salt())?;
+
+            // Note: we have consumed self, and we are returning a
+            // different encryptor here.  self will be dropped, and
+            // therefore, Self::emit_mdc will not be invoked.
 
             writer::AEADEncryptor::new(
                 inner,
-                Cookie::new(level),
-                aed.symmetric_algo(),
-                aed.aead(),
+                Cookie::new(level).set_private(Private::Encryptor {
+                    profile: Profile::RFC9580,
+                }),
+                seip.symmetric_algo(),
+                seip.aead(),
                 aead.chunk_size,
                 schedule,
-                sk,
             )
         } else {
-            // Write the SEIP packet.
+            // Write the SEIPDv1 packet.
             CTB::new(Tag::SEIP).serialize(&mut inner)?;
             let mut inner = PartialBodyFilter::new(Message::from(inner),
                                                    Cookie::new(level));
@@ -2999,14 +3329,17 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
                 self.sym_algo,
                 &sk,
             )?.into();
-            self.cookie = Cookie::new(level);
+            self.cookie = Cookie::new(level)
+                .set_private(Private::Encryptor {
+                    profile: Profile::RFC4880,
+                });
 
             // Write the initialization vector, and the quick-check
             // bytes.  The hash for the MDC must include the
             // initialization vector, hence we must write this to
             // self after installing the encryptor at self.inner.
             let mut iv = vec![0; self.sym_algo.block_size()?];
-            crypto::random(&mut iv);
+            crypto::random(&mut iv)?;
             self.write_all(&iv)?;
             self.write_all(&iv[iv.len() - 2..])?;
 
@@ -3015,6 +3348,11 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     }
 
     /// Emits the MDC packet and recovers the original writer.
+    ///
+    /// Note: This is only invoked for SEIPDv1 messages, because
+    /// Self::build consumes self, and will only return a writer stack
+    /// with Self on top for SEIPDv1 messages.  For SEIPDv2 messages,
+    /// a different writer is returned.
     fn emit_mdc(mut self) -> Result<writer::BoxStack<'a, Cookie>> {
         let mut w = self.inner;
 
@@ -3039,7 +3377,7 @@ impl<'a, 'b> Encryptor2<'a, 'b> {
     }
 }
 
-impl<'a, 'b> fmt::Debug for Encryptor2<'a, 'b>
+impl<'a, 'b> fmt::Debug for Encryptor<'a, 'b>
     where 'b: 'a
 {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -3049,7 +3387,7 @@ impl<'a, 'b> fmt::Debug for Encryptor2<'a, 'b>
     }
 }
 
-impl<'a, 'b> Write for Encryptor2<'a, 'b>
+impl<'a, 'b> Write for Encryptor<'a, 'b>
     where 'b: 'a
 {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -3065,7 +3403,7 @@ impl<'a, 'b> Write for Encryptor2<'a, 'b>
     }
 }
 
-impl<'a, 'b> writer::Stackable<'a, Cookie> for Encryptor2<'a, 'b>
+impl<'a, 'b> writer::Stackable<'a, Cookie> for Encryptor<'a, 'b>
     where 'b: 'a
 {
     fn pop(&mut self) -> Result<Option<writer::BoxStack<'a, Cookie>>> {
@@ -3098,174 +3436,13 @@ impl<'a, 'b> writer::Stackable<'a, Cookie> for Encryptor2<'a, 'b>
     }
 }
 
-/// Encrypts a message.
-///
-/// Use [`Encryptor2`] instead.  `Encryptor2` is exactly the same as
-/// `Encryptor`, but `Encryptor` only uses a single lifetime, which is
-/// in some situations is too restrictive.  `Encryptor2` fixes that
-/// issue without breaking the API.
-#[deprecated(note = "Use Encryptor2 instead")]
-pub struct Encryptor<'a> {
-    inner: Encryptor2<'a, 'a>,
-}
-// We can't use #[allow(deprecated)] on assert_send_and_sync, but we
-// can put it in a module and allow deprecated symbols within the
-// module.
-#[allow(deprecated)]
-mod encryptor_assert_send_and_sync {
-    use super::Encryptor;
-    assert_send_and_sync!(Encryptor<'_>);
-}
-
-#[allow(deprecated)]
-impl<'a> Encryptor<'a> {
-    /// Creates a new encryptor for the given recipients.
-    ///
-    /// See [`Encryptor2::for_recipients`].
-    pub fn for_recipients<R>(inner: Message<'a>, recipients: R) -> Self
-        where R: IntoIterator,
-              R::Item: Into<Recipient<'a>>,
-    {
-        Encryptor {
-            inner: Encryptor2::for_recipients(inner, recipients),
-        }
-    }
-
-    /// Creates a new encryptor for the given passwords.
-    ///
-    /// See [`Encryptor2::with_passwords`].
-    pub fn with_passwords<P>(inner: Message<'a>, passwords: P) -> Self
-        where P: IntoIterator,
-              P::Item: Into<Password>,
-    {
-        Encryptor {
-            inner: Encryptor2::with_passwords(inner, passwords),
-        }
-    }
-
-    /// Creates a new encryptor for the given algorithm and session
-    /// key.
-    ///
-    /// See [`Encryptor2::with_session_key`].
-    pub fn with_session_key(inner: Message<'a>,
-                            sym_algo: SymmetricAlgorithm,
-                            session_key: SessionKey)
-                            -> Result<Self>
-    {
-        Ok(Encryptor {
-            inner: Encryptor2::with_session_key(inner, sym_algo, session_key)?,
-        })
-    }
-
-    /// Adds recipients.
-    ///
-    /// See [`Encryptor2::add_recipients`].
-    pub fn add_recipients<R>(self, recipients: R) -> Self
-        where R: IntoIterator,
-              R::Item: Into<Recipient<'a>>,
-    {
-        Encryptor {
-            inner: self.inner.add_recipients(recipients),
-        }
-    }
-
-    /// Adds passwords to encrypt with.
-    ///
-    /// See [`Encryptor2::add_passwords`].
-    pub fn add_passwords<P>(self, passwords: P) -> Self
-        where P: IntoIterator,
-              P::Item: Into<Password>,
-    {
-        Encryptor {
-            inner: self.inner.add_passwords(passwords),
-        }
-    }
-
-    /// Sets the symmetric algorithm to use.
-    ///
-    /// See [`Encryptor2::symmetric_algo`].
-    pub fn symmetric_algo(self, algo: SymmetricAlgorithm) -> Self {
-        Encryptor {
-            inner: self.inner.symmetric_algo(algo),
-        }
-    }
-
-    /// Enables AEAD and sets the AEAD algorithm to use.
-    ///
-    /// See [`Encryptor2::aead_algo`].
-    #[cfg(test)]
-    pub fn aead_algo(self, algo: AEADAlgorithm) -> Self {
-        Encryptor {
-            inner: self.inner.aead_algo(algo),
-        }
-    }
-
-    /// Builds the encryptor, returning the writer stack.
-    ///
-    /// See [`Encryptor2::build`].
-    pub fn build(self) -> Result<Message<'a>> {
-        self.inner.build()
-    }
-}
-
-#[allow(deprecated)]
-impl<'a> fmt::Debug for Encryptor<'a> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        self.inner.fmt(f)
-    }
-}
-
-#[allow(deprecated)]
-impl<'a> Write for Encryptor<'a> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.inner.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-#[allow(deprecated)]
-impl<'a> writer::Stackable<'a, Cookie> for Encryptor<'a>
-{
-    fn pop(&mut self) -> Result<Option<writer::BoxStack<'a, Cookie>>> {
-        self.inner.pop()
-    }
-    /// Sets the inner stackable.
-    fn mount(&mut self, new: writer::BoxStack<'a, Cookie>) {
-        self.inner.mount(new)
-    }
-    fn inner_ref(&self) -> Option<&(dyn writer::Stackable<'a, Cookie> + Send + Sync)> {
-        self.inner.inner_ref()
-    }
-    fn inner_mut(&mut self) -> Option<&mut (dyn writer::Stackable<'a, Cookie> + Send + Sync)> {
-        self.inner.inner_mut()
-    }
-    fn into_inner(self: Box<Self>) -> Result<Option<writer::BoxStack<'a, Cookie>>> {
-        Box::new(self.inner).into_inner()
-    }
-    fn cookie_set(&mut self, cookie: Cookie) -> Cookie {
-        self.inner.cookie_set(cookie)
-    }
-    fn cookie_ref(&self) -> &Cookie {
-        self.inner.cookie_ref()
-    }
-    fn cookie_mut(&mut self) -> &mut Cookie {
-        self.inner.cookie_mut()
-    }
-    fn position(&self) -> u64 {
-        self.inner.position()
-    }
-}
-
 #[cfg(test)]
 mod test {
     use std::io::Read;
-    use crate::{Packet, PacketPile, packet::CompressedData};
+    use crate::{Packet, PacketPile, Profile, packet::CompressedData};
     use crate::parse::{Parse, PacketParserResult, PacketParser};
     use super::*;
-    use crate::types::DataFormat::Text as T;
+    use crate::types::DataFormat::Unicode as T;
     use crate::policy::Policy;
     use crate::policy::StandardPolicy as P;
 
@@ -3275,7 +3452,7 @@ mod test {
         {
             let m = Message::new(&mut o);
             let mut ustr = ArbitraryWriter::new(m, Tag::Literal).unwrap();
-            ustr.write_all(b"t").unwrap(); // type
+            ustr.write_all(b"u").unwrap(); // type
             ustr.write_all(b"\x00").unwrap(); // fn length
             ustr.write_all(b"\x00\x00\x00\x00").unwrap(); // date
             ustr.write_all(b"Hello world.").unwrap(); // body
@@ -3284,7 +3461,7 @@ mod test {
 
         let mut pp = PacketParser::from_bytes(&o).unwrap().unwrap();
         if let Packet::Literal(ref l) = pp.packet {
-                assert_eq!(l.format(), DataFormat::Text);
+                assert_eq!(l.format(), DataFormat::Unicode);
                 assert_eq!(l.filename(), None);
                 assert_eq!(l.date(), None);
         } else {
@@ -3314,13 +3491,13 @@ mod test {
         two.set_body(b"two".to_vec());
         let mut three = Literal::new(T);
         three.set_body(b"three".to_vec());
-        let mut reference = Vec::new();
-        reference.push(
+        let reference = vec![
             CompressedData::new(CompressionAlgorithm::Uncompressed)
                 .push(one.into())
                 .push(two.into())
-                .into());
-        reference.push(three.into());
+                .into(),
+            three.into(),
+        ];
 
         let mut o = vec![];
         {
@@ -3369,8 +3546,7 @@ mod test {
         three.set_body(b"three".to_vec());
         let mut four = Literal::new(T);
         four.set_body(b"four".to_vec());
-        let mut reference = Vec::new();
-        reference.push(
+        let reference = vec![
             CompressedData::new(CompressionAlgorithm::Uncompressed)
                 .push(CompressedData::new(CompressionAlgorithm::Uncompressed)
                       .push(one.into())
@@ -3380,7 +3556,8 @@ mod test {
                       .push(three.into())
                       .push(four.into())
                       .into())
-                .into());
+                .into(),
+        ];
 
         let mut o = vec![];
         {
@@ -3462,9 +3639,9 @@ mod test {
             }).collect::<Vec<KeyPair>>();
 
             let m = Message::new(&mut o);
-            let mut signer = Signer::new(m, signers.pop().unwrap());
+            let mut signer = Signer::new(m, signers.pop().unwrap()).unwrap();
             for s in signers.into_iter() {
-                signer = signer.add_signer(s);
+                signer = signer.add_signer(s).unwrap();
             }
             let signer = signer.build().unwrap();
             let mut ls = LiteralWriter::new(signer).build().unwrap();
@@ -3478,7 +3655,7 @@ mod test {
             if let Packet::Signature(sig) = &mut pp.packet {
                 let key = keys.get(sig.issuer_fingerprints().next().unwrap())
                     .unwrap();
-                sig.verify(key).unwrap();
+                sig.verify_document(key).unwrap();
                 good += 1;
             }
 
@@ -3490,6 +3667,8 @@ mod test {
 
     #[test]
     fn encryptor() {
+        let p = &P::new();
+
         let passwords = vec!["streng geheim".into(),
                              "top secret".into()];
         let message = b"Hello world.";
@@ -3498,7 +3677,7 @@ mod test {
         let mut o = vec![];
         {
             let m = Message::new(&mut o);
-            let encryptor = Encryptor2::with_passwords(m, passwords.clone())
+            let encryptor = Encryptor::with_passwords(m, passwords.clone())
                 .build().unwrap();
             let mut literal = LiteralWriter::new(encryptor).build()
                 .unwrap();
@@ -3510,7 +3689,7 @@ mod test {
         #[derive(Debug, PartialEq)]
         enum State {
             Start,
-            Decrypted(Vec<(SymmetricAlgorithm, SessionKey)>),
+            Decrypted(Vec<(Option<SymmetricAlgorithm>, SessionKey)>),
             Deciphered,
             MDC,
             Done,
@@ -3525,7 +3704,7 @@ mod test {
                     // Look for the SKESK packet.
                     State::Start =>
                         if let Packet::SKESK(ref skesk) = pp.packet {
-                            match skesk.decrypt(password) {
+                            match skesk.decrypt_with_policy(password, p) {
                                 Ok((algo, key))
                                     => State::Decrypted(
                                         vec![(algo, key)]),
@@ -3551,7 +3730,7 @@ mod test {
                                     }
                                 },
                             Packet::SKESK(ref skesk) =>
-                                match skesk.decrypt(password) {
+                                match skesk.decrypt_with_policy(password, p) {
                                     Ok((algo, key)) => {
                                         keys.push((algo, key));
                                         State::Decrypted(keys)
@@ -3596,6 +3775,72 @@ mod test {
     }
 
     #[test]
+    fn encryptor_s2k_salts() -> Result<()> {
+        let s2k = S2K::argon2_defaults()?;
+        let S2K::Argon2 { salt: original_salt, .. } = s2k else {
+            panic!("Expected an Argon2 S2K");
+        };
+
+        for version in [4, 6] {
+            for s2k in [None, Some(&s2k)] {
+                for preserve_supplied_s2k_salt in [false, true] {
+                    let mut sink = vec![];
+                    let message = Message::new(&mut sink);
+                    let mut encryptor =
+                        Encryptor::with_passwords(message, ["one", "two"]);
+                    if version == 6 {
+                        encryptor = encryptor.aead_algo(AEADAlgorithm::default());
+                    }
+                    if let Some(s2k) = s2k {
+                        encryptor = encryptor.s2k(s2k.clone());
+                    }
+                    if preserve_supplied_s2k_salt {
+                        encryptor = encryptor.preserve_supplied_s2k_salt();
+                    }
+                    let message = encryptor.build()?;
+                    let mut message = LiteralWriter::new(message).build()?;
+                    message.write_all(b"Hello world.")?;
+                    message.finalize()?;
+
+                    let packets = PacketPile::from_bytes(&sink)?;
+                    let s2ks: Vec<_> = packets.children()
+                        .filter_map(|p| match p {
+                            Packet::SKESK(skesk) => Some({
+                                assert_eq!(skesk.version(), version);
+                                match skesk {
+                                    SKESK::V4(skesk) => skesk.s2k(),
+                                    SKESK::V6(skesk) => skesk.s2k(),
+                                }
+                            }),
+                            _ => None,
+                        }).collect();
+                    assert_eq!(s2ks.len(), 2);
+
+                    match (s2k, preserve_supplied_s2k_salt) {
+                        (Some(s2k), true) => assert_eq!(s2ks, [s2k, s2k]),
+                        (Some(s2k), false) => {
+                            assert_ne!(s2ks[0], s2ks[1]);
+                            for fresh in s2ks {
+                                let mut fresh = fresh.clone();
+                                let S2K::Argon2 { salt, .. } = &mut fresh
+                                else {
+                                    panic!("Expected an Argon2 S2K");
+                                };
+                                assert_ne!(*salt, original_salt);
+                                *salt = original_salt;
+                                assert_eq!(&fresh, s2k);
+                            }
+                        },
+                        (None, _) => assert_ne!(s2ks[0], s2ks[1]),
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn aead_eax() -> Result<()> {
         test_aead_messages(AEADAlgorithm::EAX)
     }
@@ -3611,6 +3856,16 @@ mod test {
     }
 
     fn test_aead_messages(algo: AEADAlgorithm) -> Result<()> {
+        test_aead_messages_v(algo, Profile::RFC4880)?;
+        test_aead_messages_v(algo, Profile::RFC9580)?;
+        Ok(())
+    }
+
+    fn test_aead_messages_v(algo: AEADAlgorithm, profile: Profile)
+                            -> Result<()>
+    {
+        eprintln!("Testing with {:?}", profile);
+
         if ! algo.is_supported() {
             eprintln!("Skipping because {} is not supported.", algo);
             return Ok(());
@@ -3649,6 +3904,7 @@ mod test {
 
         let (tsk, _) = CertBuilder::new()
             .set_cipher_suite(CipherSuite::Cv25519)
+            .set_profile(profile)?
             .add_transport_encryption_subkey()
             .generate().unwrap();
 
@@ -3671,10 +3927,10 @@ mod test {
             }
         }
         impl<'a> DecryptionHelper for Helper<'a> {
-            fn decrypt<D>(&mut self, pkesks: &[PKESK], _skesks: &[SKESK],
-                          sym_algo: Option<SymmetricAlgorithm>,
-                          mut decrypt: D) -> Result<Option<crate::Fingerprint>>
-                where D: FnMut(SymmetricAlgorithm, &SessionKey) -> bool
+            fn decrypt(&mut self, pkesks: &[PKESK], _skesks: &[SKESK],
+                       sym_algo: Option<SymmetricAlgorithm>,
+                       decrypt: &mut dyn FnMut(Option<SymmetricAlgorithm>, &SessionKey) -> bool)
+                       -> Result<Option<Cert>>
             {
                 let mut keypair = self.tsk.keys().with_policy(self.policy, None)
                     .for_transport_encryption()
@@ -3687,12 +3943,12 @@ mod test {
             }
         }
 
-        let p = &crate::policy::NullPolicy::new();
+        let p = unsafe { &crate::policy::NullPolicy::new() };
 
         for chunks in 0..3 {
             for msg_len in
-                      cmp::max(24, chunks * Encryptor2::AEAD_CHUNK_SIZE) - 24
-                          ..chunks * Encryptor2::AEAD_CHUNK_SIZE + 24
+                      cmp::max(24, chunks * Encryptor::AEAD_CHUNK_SIZE) - 24
+                          ..chunks * Encryptor::AEAD_CHUNK_SIZE + 24
             {
                 eprintln!("Encrypting message of size: {}", msg_len);
 
@@ -3707,7 +3963,7 @@ mod test {
                     let recipients = tsk
                         .keys().with_policy(p, None)
                         .for_storage_encryption().for_transport_encryption();
-                    let encryptor = Encryptor2::for_recipients(m, recipients)
+                    let encryptor = Encryptor::for_recipients(m, recipients)
                         .aead_algo(algo)
                         .build().unwrap();
                     let mut literal = LiteralWriter::new(encryptor).build()
@@ -3718,9 +3974,9 @@ mod test {
 
                 for &read_len in &[
                     37,
-                    Encryptor2::AEAD_CHUNK_SIZE - 1,
-                    Encryptor2::AEAD_CHUNK_SIZE,
-                    100 * Encryptor2::AEAD_CHUNK_SIZE
+                    Encryptor::AEAD_CHUNK_SIZE - 1,
+                    Encryptor::AEAD_CHUNK_SIZE,
+                    100 * Encryptor::AEAD_CHUNK_SIZE
                 ] {
                     for &do_err in &[ false, true ] {
                         let mut msg = msg.clone();
@@ -3744,8 +4000,7 @@ mod test {
                             Err(err) => panic!("Decrypting message: {}", err),
                         };
 
-                        let mut buffer = Vec::new();
-                        buffer.resize(read_len, 0);
+                        let mut buffer = vec![0; read_len];
 
                         let mut decrypted_content = Vec::new();
                         loop {
@@ -3771,7 +4026,7 @@ mod test {
                         }
 
                         // We only corrupted the final tag, so we
-                        // should get all of the content.
+                        // should get all the content.
                         assert_eq!(msg_len, decrypted_content.len());
                         assert_eq!(content, decrypted_content);
                     }
@@ -3811,7 +4066,7 @@ mod test {
                     .expect("expected unencrypted secret key");
 
             let m = Message::new(&mut o);
-            let signer = Signer::new(m, signer_keypair);
+            let signer = Signer::new(m, signer_keypair).unwrap();
             let signer = signer.creation_time(timestamp);
             let signer = signer.build().unwrap();
 
@@ -3826,7 +4081,7 @@ mod test {
         while let PacketParserResult::Some(mut pp) = ppr {
             if let Packet::Signature(sig) = &mut pp.packet {
                 assert_eq!(sig.signature_creation_time(), Some(timestamp));
-                sig.verify(ka.key()).unwrap();
+                sig.verify_document(ka.key()).unwrap();
                 good += 1;
             }
 
@@ -3874,7 +4129,7 @@ mod test {
                 let mut message = Signer::with_template(
                     message, signing_keypair,
                     signature::SignatureBuilder::new(SignatureType::Text)
-                ).detached().build()?;
+                )?.detached().build()?;
                 message.write_all(data)?;
                 message.finalize()?;
             }
@@ -3887,19 +4142,15 @@ mod test {
                         Cert::from_bytes(crate::tests::key("testy-new.pgp"))?])
                 }
                 fn check(&mut self, structure: MessageStructure) -> Result<()> {
-                    for (i, layer) in structure.iter().enumerate() {
-                        assert_eq!(i, 0);
-                        if let MessageLayer::SignatureGroup { results } = layer
-                        {
-                            assert_eq!(results.len(), 1);
-                            results[0].as_ref().unwrap();
-                            assert!(results[0].is_ok());
-                            return Ok(());
-                        } else {
-                            unreachable!();
-                        }
-                    }
-                    unreachable!()
+                    let [layer]: [&MessageLayer; 1] = structure
+                        .iter().collect::<Vec<_>>().try_into().unwrap();
+                    let MessageLayer::SignatureGroup { results } = layer else {
+                        unreachable!();
+                    };
+                    assert_eq!(results.len(), 1);
+                    results[0].as_ref().unwrap();
+                    assert!(results[0].is_ok());
+                    return Ok(());
                 }
             }
 
@@ -3967,16 +4218,15 @@ mod test {
         let mut signature = vec![];
         let message = Message::new(&mut signature);
 
-        Signer::new(message, GoodSigner::default()).build().unwrap();
+        Signer::new(message, GoodSigner::default()).unwrap().build().unwrap();
     }
 
     #[test]
     fn no_overlapping_hashes() {
         let mut signature = vec![];
         let message = Message::new(&mut signature);
-        let signer = Signer::new(message, BadSigner);
 
-        if let Err(e) = signer.build() {
+        if let Err(e) = Signer::new(message, BadSigner) {
             assert_eq!(e.downcast_ref::<Error>(), Some(&Error::NoAcceptableHash));
         } else {
             unreachable!();
@@ -3988,10 +4238,8 @@ mod test {
         let mut signature = vec![];
         let message = Message::new(&mut signature);
 
-        let mut signer = Signer::new(message, GoodSigner::default());
-        signer = signer.add_signer(BadSigner);
-
-        if let Err(e) = signer.build() {
+        let signer = Signer::new(message, GoodSigner::default()).unwrap();
+        if let Err(e) = signer.add_signer(BadSigner) {
             assert_eq!(e.downcast_ref::<Error>(), Some(&Error::NoAcceptableHash));
         } else {
             unreachable!();
@@ -4017,8 +4265,8 @@ mod test {
 
         let mut sink = Vec::new();
         let message = Message::new(&mut sink);
-        let message = Signer::new(message, signer_a)
-            .add_signer(signer_b)
+        let message = Signer::new(message, signer_a)?
+            .add_signer(signer_b)?
             .build()?;
         let mut message = LiteralWriter::new(message).build()?;
         message.write_all(b"Make it so, number one!")?;
@@ -4064,7 +4312,7 @@ mod test {
     // Example copied from `Encryptor::aead_algo` and slightly
     // adjusted since the doctest from `Encryptor::aead_algo` does not
     // run.  Additionally this test case utilizes
-    // `AEADAlgorithm::const_default` to detect which algorithm to
+    // `AEADAlgorithm::default` to detect which algorithm to
     // use.
     #[test]
     fn experimental_aead_encryptor() -> Result<()> {
@@ -4072,7 +4320,7 @@ mod test {
         use crate::types::AEADAlgorithm;
         use crate::policy::NullPolicy;
         use crate::serialize::stream::{
-            Message, Encryptor2, LiteralWriter,
+            Message, Encryptor, LiteralWriter,
         };
         use crate::parse::stream::{
             DecryptorBuilder, VerificationHelper,
@@ -4082,8 +4330,8 @@ mod test {
         let mut sink = vec![];
         let message = Message::new(&mut sink);
         let message =
-          Encryptor2::with_passwords(message, Some("совершенно секретно"))
-              .aead_algo(AEADAlgorithm::const_default())
+          Encryptor::with_passwords(message, Some("совершенно секретно"))
+              .aead_algo(AEADAlgorithm::default())
               .build()?;
         let mut message = LiteralWriter::new(message).build()?;
         message.write_all(b"Hello world.")?;
@@ -4102,18 +4350,21 @@ mod test {
         }
 
         impl DecryptionHelper for Helper {
-            fn decrypt<D>(&mut self, _: &[PKESK], skesks: &[SKESK],
-                          _sym_algo: Option<SymmetricAlgorithm>,
-                          mut decrypt: D) -> Result<Option<crate::Fingerprint>>
-            where D: FnMut(SymmetricAlgorithm, &SessionKey) -> bool
+            fn decrypt(&mut self, _: &[PKESK], skesks: &[SKESK],
+                       _sym_algo: Option<SymmetricAlgorithm>,
+                       decrypt: &mut dyn FnMut(Option<SymmetricAlgorithm>, &SessionKey) -> bool)
+                       -> Result<Option<Cert>>
             {
-                skesks[0].decrypt(&"совершенно секретно".into())
+                let p = P::new();
+
+                skesks[0].decrypt_with_policy(
+                    &"совершенно секретно".into(), &p)
                     .map(|(algo, session_key)| decrypt(algo, &session_key))?;
                 Ok(None)
             }
         }
 
-        let p = &NullPolicy::new();
+        let p = unsafe { &NullPolicy::new() };
         let mut v = DecryptorBuilder::from_bytes(&sink)?.with_policy(p, None, Helper)?;
         let mut content = vec![];
         v.read_to_end(&mut content)?;
@@ -4139,12 +4390,12 @@ mod test {
         ] {
             eprintln!("Test vector {:?}...", alg);
             let key = Cert::from_bytes(crate::tests::key(
-                &format!("signing/{}.gpg", alg)))?;
+                &format!("signing/{}.pgp", alg)))?;
             if let Some(k) = key.with_policy(&p, None).ok()
                 .and_then(|vcert| vcert.keys().for_signing().supported().next())
             {
                 use crate::crypto::mpi::PublicKey;
-                match k.mpis() {
+                match k.key().mpis() {
                     PublicKey::ECDSA { curve, .. } |
                     PublicKey::EdDSA { curve, .. }
                     if ! curve.is_supported() => {
@@ -4168,13 +4419,13 @@ mod test {
 
             let mut sink = vec![];
             let message = Message::new(&mut sink);
-            let message = Signer::new(message, signing_keypair)
+            let message = Signer::new(message, signing_keypair)?
                 .build()?;
             let mut message = LiteralWriter::new(message).build()?;
             message.write_all(b"Hello world.")?;
             message.finalize()?;
 
-            let h = VHelper::new(1, 0, 0, 0, vec![key]);
+            let h = VHelper::new(1, 0, 0, 0, false, vec![key]);
             let mut d = VerifierBuilder::from_bytes(&sink)?
                 .with_policy(&p, None, h)?;
             assert!(d.message_processed());
@@ -4203,6 +4454,9 @@ mod test {
             "brainpoolP256r1", "brainpoolP384r1", "brainpoolP512r1",
             "secp256k1",
         ].iter().map(|alg| format!("messages/encrypted/{}.sec.pgp", alg))
+            .chain(vec![
+                "crypto-refresh/v6-minimal-secret.key".into(),
+            ].into_iter())
         {
             eprintln!("Test vector {:?}...", path);
             let key = Cert::from_bytes(crate::tests::file(&path))?;
@@ -4210,7 +4464,7 @@ mod test {
                 key.with_policy(&p, None)?.keys().subkeys().supported().next()
             {
                 use crate::crypto::mpi::PublicKey;
-                match k.mpis() {
+                match k.key().mpis() {
                     PublicKey::ECDH { curve, .. } if ! curve.is_supported() => {
                         eprintln!("Skipping {} because we don't support \
                                    the curve {}", path, curve);
@@ -4230,7 +4484,7 @@ mod test {
             let mut sink = vec![];
             let message = Message::new(&mut sink);
             let message =
-                Encryptor2::for_recipients(message, recipients)
+                Encryptor::for_recipients(message, recipients)
                 .build()?;
             let mut message = LiteralWriter::new(message).build()?;
             message.write_all(b"Hello world.")?;
@@ -4255,7 +4509,7 @@ mod test {
     {
         // See https://gitlab.com/sequoia-pgp/sequoia/-/issues/1028
         //
-        // Using Encryptor instead of Encryptor2, we get the error:
+        // Using Encryptor instead of Encryptor, we get the error:
         //
         // pub fn _encrypt_data<'a, B: AsRef<[u8]>, R>(data: B, recipients: R)
         //                      -- lifetime `'a` defined here
@@ -4277,12 +4531,491 @@ mod test {
             let mut sink = vec![];
             let message = Message::new(&mut sink);
             let armorer = Armorer::new(message).build()?;
-            let encryptor = Encryptor2::for_recipients(armorer, recipients).build()?;
+            let encryptor = Encryptor::for_recipients(armorer, recipients).build()?;
             let mut writer = LiteralWriter::new(encryptor).build()?;
             writer.write_all(data.as_ref())?;
             writer.finalize()?;
 
             Ok(sink)
         }
+    }
+
+    /// Encrypts to a v4 and a v6 recipient using SEIPDv1.
+    #[test]
+    fn mixed_recipients_seipd1() -> Result<()> {
+        let alice = CertBuilder::general_purpose(Some("alice"))
+            .set_profile(Profile::RFC9580)?
+            .generate()?.0;
+        let bob = CertBuilder::general_purpose(Some("bob"))
+            .set_profile(Profile::RFC4880)?
+            .set_features(Features::empty().set_seipdv1())?
+            .generate()?.0;
+        mixed_recipients_intern(alice, bob, 1)
+    }
+
+    /// Encrypts to a v4 and a v6 recipient using SEIPDv2.
+    #[test]
+    fn mixed_recipients_seipd2() -> Result<()> {
+        let alice = CertBuilder::general_purpose(Some("alice"))
+            .set_profile(Profile::RFC9580)?
+            .generate()?.0;
+        let bob = CertBuilder::general_purpose(Some("bob"))
+            .set_profile(Profile::RFC4880)?
+            .generate()?.0;
+        mixed_recipients_intern(alice, bob, 2)
+    }
+
+    fn mixed_recipients_intern(alice: Cert, bob: Cert, seipdv: u8)
+                               -> Result<()>
+    {
+        use crate::policy::StandardPolicy;
+        use crate::parse::stream::{
+            DecryptorBuilder,
+            test::VHelper,
+        };
+
+        let p = StandardPolicy::new();
+        let recipients = [&alice, &bob].into_iter().flat_map(
+            |c| c.keys().with_policy(&p, None).for_storage_encryption());
+
+        let mut sink = vec![];
+        let message = Message::new(&mut sink);
+        let message =
+            Encryptor::for_recipients(message, recipients)
+            .build()?;
+        let mut message = LiteralWriter::new(message).build()?;
+        message.write_all(b"Hello world.")?;
+        message.finalize()?;
+
+        for key in [alice, bob] {
+            eprintln!("Decrypting with key version {}",
+                      key.primary_key().key().version());
+            let h = VHelper::for_decryption(0, 0, 0, 0, Vec::new(),
+                                            vec![key], Vec::new());
+            let mut d = DecryptorBuilder::from_bytes(&sink)?
+                .with_policy(&p, None, h)?;
+            assert!(d.message_processed());
+
+            let mut content = Vec::new();
+            d.read_to_end(&mut content).unwrap();
+            assert_eq!(&b"Hello world."[..], &content[..]);
+
+            use Packet::*;
+            match seipdv {
+                1 => d.helper_ref().packets.iter().for_each(
+                    |p| match p {
+                        PKESK(p) => assert_eq!(p.version(), 3),
+                        SKESK(p) => assert_eq!(p.version(), 4),
+                        SEIP(p) => assert_eq!(p.version(), 1),
+                        _ => (),
+                    }),
+
+                2 => d.helper_ref().packets.iter().for_each(
+                    |p| match p {
+                        PKESK(p) => assert_eq!(p.version(), 6),
+                        SKESK(p) => assert_eq!(p.version(), 6),
+                        SEIP(p) => assert_eq!(p.version(), 2),
+                        _ => (),
+                    }),
+
+                _ => unreachable!(),
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_pqc_certificates() -> Result<()> {
+        use crate::policy::StandardPolicy;
+        use crate::parse::stream::{
+            DecryptorBuilder,
+            test::VHelper,
+        };
+        use crate::tests::PQC_CERT_PAIRS;
+
+        let test_message = b"Hello World";
+
+        let p = &StandardPolicy::new();
+        for (_, cert_file, key_file) in PQC_CERT_PAIRS {
+
+            eprintln!("Roundtrip\n- key: {}\n- cert: {}", key_file, cert_file);
+
+            // encrypt
+            let enc_cert = Cert::from_bytes(crate::tests::file(cert_file))?;
+
+            if let Some(unknown) = enc_cert.keys().find_map(|ka| {
+                if ka.key().pk_algo().is_supported() {
+                    None
+                } else {
+                    Some(ka.key().pk_algo())
+                }
+            })
+            {
+                eprintln!("{}: {} is not supported, skipping.",
+                          cert_file, unknown);
+                continue;
+            }
+
+            let vc = enc_cert.with_policy(p, None)?;
+
+            let keys: Vec<_> = vc
+                .keys()
+                .supported()
+                .alive()
+                .revoked(false)
+                .for_transport_encryption()
+                .collect();
+
+            let mut encrypted = Vec::new();
+            let message = Message::new(&mut encrypted);
+            let message = Encryptor::for_recipients(message, keys).build()?;
+            let mut message = LiteralWriter::new(message).build()?;
+
+            message.write_all(test_message)?;
+            message.finalize()?;
+
+            assert_ne!(test_message, encrypted.as_slice());
+
+            // decrypt
+            let dec_cert = Cert::from_bytes(crate::tests::file(key_file))?;
+            let vhelper = VHelper::for_decryption(
+                0, 0, 0, 0, Vec::new(), vec![dec_cert], Vec::new());
+            let mut decryptor = DecryptorBuilder::from_bytes(&encrypted)?
+                .with_policy(p, None, vhelper)?;
+            assert!(decryptor.message_processed());
+
+            let mut decrypted = Vec::new();
+            decryptor.read_to_end(&mut decrypted).unwrap();
+            assert_eq!(test_message, decrypted.as_slice());
+
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_pqc_signatures() -> Result<()> {
+        use crate::policy::StandardPolicy;
+        use crate::tests::PQC_CERT_PAIRS;
+        use crate::parse::stream::{
+            VerifierBuilder,
+            test::VHelper,
+        };
+
+        let test_message = b"Hello World";
+        let p = &StandardPolicy::new();
+        for (algo, _,  key_file) in PQC_CERT_PAIRS {
+            eprintln!("Signature test\n- key: {}", key_file);
+
+            let cert = Cert::from_bytes(crate::tests::file(key_file))?;
+
+            if let Some(unknown) = cert.keys().find_map(|ka| {
+                if ka.key().pk_algo().is_supported() {
+                    None
+                } else {
+                    Some(ka.key().pk_algo())
+                }
+            })
+            {
+                eprintln!("{}: {} is not supported, skipping.",
+                          key_file, unknown);
+                continue;
+            }
+
+            let vc = cert.with_policy(p, None)?;
+
+            let key_pair = vc
+                .keys()
+                .secret()
+                .supported()
+                .alive()
+                .revoked(false)
+                .for_signing()
+                .nth(0).unwrap()
+                .key().clone().into_keypair()?;
+
+            let mut sink = Vec::new();
+            let message = Message::new(&mut sink);
+            let message = Signer::new(message, key_pair)?
+                .build()?;
+            let mut message = LiteralWriter::new(message).build()?;
+            message.write_all(test_message)?;
+            message.finalize()?;
+
+            let pp = crate::PacketPile::from_bytes(&sink)?;
+            for packet in pp.children() {
+                match packet {
+                    Packet::Signature(sig) => {
+                        assert_eq!(sig.pk_algo(), *algo);
+                    },
+                    _ => { }
+                }
+            }
+
+            let vhelper = VHelper::new(1, 0, 0, 0, false, vec![cert]);
+            let mut verifier = VerifierBuilder::from_bytes(&sink)?
+                .with_policy(p, None, vhelper)?;
+            assert!(verifier.message_processed());
+
+            let mut content = Vec::new();
+            verifier.read_to_end(&mut content).unwrap();
+            assert_eq!(test_message, content.as_slice());
+        }
+        Ok(())
+    }
+
+    /// Tests that we correctly set the signer's user ID.
+    #[test]
+    fn signers_userid() -> Result<()> {
+        use crate::{
+            packet::key::{Key4, PrimaryRole},
+            types::Curve,
+        };
+
+        let signer_a =
+            Key4::<_, PrimaryRole>::generate_ecc(true, Curve::Ed25519)?
+            .into_keypair()?;
+
+        let signer_b =
+            Key4::<_, PrimaryRole>::generate_ecc(true, Curve::Ed25519)?
+            .into_keypair()?;
+
+        let userid1 = UserID::from("one");
+        let userid2 = UserID::from("22222");
+
+        for signers in [
+            // One signer.
+            &[(signer_a.clone(), None)][..],
+            &[(signer_a.clone(), Some(&userid1))][..],
+
+            // Multiple signers.
+            &[(signer_a.clone(), None), (signer_b.clone(), None)][..],
+            &[(signer_a.clone(), None), (signer_b.clone(), Some(&userid1))][..],
+            &[(signer_a.clone(), Some(&userid1)), (signer_b.clone(), None)][..],
+            &[(signer_a.clone(), Some(&userid1)), (signer_b.clone(), Some(&userid2))][..],
+
+            // Same signer, different (or no) signer user ID.
+            &[(signer_a.clone(), None), (signer_a.clone(), Some(&userid1))][..],
+            &[(signer_a.clone(), Some(&userid1)), (signer_a.clone(), None)][..],
+            &[(signer_a.clone(), Some(&userid1)), (signer_a.clone(), Some(&userid2))][..],
+        ] {
+            eprintln!("\n--------------------------------");
+            eprintln!("Signing message with {} signers", signers.len());
+
+            let mut sink = Vec::new();
+            let message = Message::new(&mut sink);
+
+            let mut message = Signer::with_userid(
+                message,
+                signers[0].0.clone(),
+                signers[0].1.map(|u| u.clone()))?;
+            eprintln!("Adding {}, {:?}",
+                      signers[0].0.public().fingerprint(), signers[0].1);
+            for (signer, userid) in signers.iter().skip(1) {
+                message = message.add_signer_with_userid(
+                    signer.clone(),
+                    userid.map(|u| u.clone()))?;
+                eprintln!("Adding {}, {:?}",
+                          signer.public().fingerprint(), userid);
+            }
+
+            let message = message.build()?;
+            let mut message = LiteralWriter::new(message).build()?;
+            message.write_all(b"Make it so, number one!")?;
+            message.finalize()?;
+
+            let pp = crate::PacketPile::from_bytes(&sink)?;
+            // We expect a literal packet and an OPS and a Signature
+            // packet for each signer.
+            let packets = signers.len() * 2 + 1;
+            assert_eq!(pp.children().count(), packets);
+            assert!(matches!(pp.path_ref(&[packets / 2]).unwrap(),
+                             Packet::Literal(_)));
+
+            for (i, (signer, userid)) in signers.iter().enumerate() {
+                if let Packet::Signature(sig)
+                    = pp.path_ref(&[packets - 1 - i]).unwrap()
+                {
+                    let issuers = sig.get_issuers();
+                    let signers_userid
+                        = sig.signers_user_id().map(|u| UserID::from(u));
+
+                    eprintln!("Signature #{}:\nissuers: {:?}\nsigner user ID: {:?}",
+                              i + 1, issuers, signers_userid);
+
+                    for issuer in issuers {
+                        assert!(signer.public().key_handle().aliases(issuer));
+                    }
+
+                    assert_eq!(userid, &signers_userid.as_ref());
+                } else {
+                    panic!("expected signature packet")
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Checks that an explicitly selected armor profile is not
+    /// overridden by the profile that the filters above the `Armor`er
+    /// select automatically.
+    #[test]
+    fn armorer_explicit_profile() -> Result<()> {
+        let (cert, _) = CertBuilder::general_purpose(Some("alice"))
+            .set_profile(Profile::RFC9580)?
+            .generate()?;
+        let keypair = cert.primary_key().key().clone()
+            .parts_into_secret().unwrap().into_keypair()?;
+
+        let mut sink = vec![];
+        {
+            let message = Message::new(&mut sink);
+            let message = Armorer::new(message)
+                .set_profile(Profile::RFC4880)
+                .build()?;
+            let mut message = Signer::new(message, keypair)?.build()?;
+            message.write_all(b"Hello world.")?;
+            message.finalize()?;
+        }
+
+        // The v6 key makes the `Signer` select RFC 9580 armor, which
+        // has no checksum, but we explicitly asked for RFC 4880 armor,
+        // which does.  The checksum is the line starting with '='.
+        let armor = std::str::from_utf8(&sink)?;
+        assert!(armor.lines().any(|line| line.starts_with('=')),
+                "expected a CRC-24 checksum:\n{}", armor);
+        Ok(())
+    }
+
+    /// Checks that an explicitly selected armor profile is honored
+    /// when no filter selects a profile itself.
+    #[test]
+    fn armorer_explicit_profile_no_checksum() -> Result<()> {
+        // A v4 key, so the `Signer` doesn't select a profile.
+        let (cert, _) = CertBuilder::general_purpose(Some("alice"))
+            .generate()?;
+        let keypair = cert.primary_key().key().clone()
+            .parts_into_secret().unwrap().into_keypair()?;
+
+        let mut sink = vec![];
+        {
+            let message = Message::new(&mut sink);
+            let message = Armorer::new(message)
+                .set_profile(Profile::RFC9580)
+                .build()?;
+            let mut message = Signer::new(message, keypair)?.build()?;
+            message.write_all(b"Hello world.")?;
+            message.finalize()?;
+        }
+
+        // Left to itself, the `Armorer` would produce RFC 4880 armor,
+        // which has a CRC-24 checksum line starting with '='.
+        let armor = std::str::from_utf8(&sink)?;
+        assert!(!armor.lines().any(|line| line.starts_with('=')),
+                "unexpected CRC-24 checksum:\n{}", armor);
+        Ok(())
+    }
+
+    #[test]
+    fn argon2() {
+        use crate::parse::stream::DecryptionHelper;
+        use crate::parse::stream::DecryptorBuilder;
+        use crate::parse::stream::MessageStructure;
+        use crate::parse::stream::VerificationHelper;
+        use crate::policy::Policy;
+        use crate::policy::StandardPolicy;
+
+        const PASSWORD: &str = "12345";
+
+        struct Helper<'a> {
+            policy: &'a dyn Policy,
+        }
+
+        impl VerificationHelper for Helper<'_> {
+            fn get_certs(&mut self, _ids: &[KeyHandle]) -> Result<Vec<Cert>> {
+                Ok(vec![])
+            }
+
+            fn check(&mut self, _structure: MessageStructure) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        impl DecryptionHelper for Helper<'_> {
+            fn decrypt(&mut self, _pkesks: &[PKESK], skesks: &[SKESK],
+                       _sym_algo: Option<SymmetricAlgorithm>,
+                       decrypt: &mut dyn FnMut(Option<SymmetricAlgorithm>, &SessionKey) -> bool)
+                -> Result<Option<Cert>>
+            {
+                for skesk in skesks.iter() {
+                    let r = skesk.decrypt_with_policy(
+                        &PASSWORD.into(), self.policy);
+                    if let Ok((algo, sk)) = r {
+                        if decrypt(algo, &sk) {
+                            return Ok(None);
+                        }
+                    }
+                }
+
+                Err(Error::MissingSessionKey("Decryption failed".into()).into())
+            }
+        }
+
+        // Check that when configured, we really use Argon2.  Further,
+        // make sure the default argon parameters are accepted by the
+        // standard policy.
+
+        let policy = &StandardPolicy::new();
+
+        const MESSAGE: &[u8] = b"foo";
+
+        let argon2 = S2K::argon2_defaults().expect("can argon");
+
+        // Encrypt.
+        let mut encrypted_message = vec![];
+        let message = Message::new(&mut encrypted_message);
+        let message = Encryptor::with_passwords(message, Some(PASSWORD))
+            .s2k(argon2.clone())
+            .preserve_supplied_s2k_salt()
+            .build()
+            .expect("Can build message");
+        let mut message = LiteralWriter::new(message).build()
+            .expect("can create a literal writer");
+
+        message.write_all(MESSAGE)
+            .expect("can write to encryptor");
+        message.finalize()
+            .expect("can encrypt message");
+
+        // Check the SKESK packet.
+        let pp = PacketPile::from_bytes(&encrypted_message)
+            .expect("can parse encrypted message");
+        let Packet::SKESK(skesk) = pp.into_children().next()
+            .expect("have a packet")
+        else {
+            panic!("Expected an SKESK packet");
+        };
+
+        let s2k = match skesk {
+            SKESK::V4(ref skesk) => skesk.s2k(),
+            SKESK::V6(ref skesk) => skesk.s2k(),
+        };
+        eprintln!("s2k: {:?}", s2k);
+        assert_eq!(s2k, &argon2);
+
+        // Decrypt
+        let helper = Helper {
+            policy,
+        };
+        let mut decryptor = DecryptorBuilder::from_bytes(&encrypted_message)
+            .expect("can create decryptor")
+            .with_policy(policy, None, helper)
+            .expect("can decrypt policy");
+        assert!(decryptor.message_processed());
+
+        let mut decrypted = Vec::new();
+        decryptor.read_to_end(&mut decrypted).unwrap();
+        assert_eq!(MESSAGE, decrypted.as_slice());
     }
 }

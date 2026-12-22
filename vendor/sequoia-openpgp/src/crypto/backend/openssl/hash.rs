@@ -2,52 +2,72 @@ use crate::crypto::hash::Digest;
 use crate::types::HashAlgorithm;
 use crate::Result;
 
-use openssl::error::ErrorStack;
-use openssl::hash::{Hasher, MessageDigest};
-use openssl::nid::Nid;
+use ossl::digest::{DigestAlg, OsslDigest};
 
-#[derive(Clone)]
-struct OpenSslDigest {
-    digest_size: usize,
-    algo: HashAlgorithm,
-    hasher: Hasher,
-    update_result: std::result::Result<(), ErrorStack>,
-}
-
-impl OpenSslDigest {
-    fn new(algo: HashAlgorithm) -> Result<Self> {
-        if let Some(md) = get_md(algo) {
-            Ok(Self {
-                digest_size: md.size(),
-                algo,
-                update_result: Ok(()),
-                hasher: Hasher::new(md)?,
-            })
-        } else {
-            Err(crate::Error::UnsupportedHashAlgorithm(algo).into())
+impl TryFrom<HashAlgorithm> for DigestAlg {
+    type Error = crate::Error;
+    fn try_from(a: HashAlgorithm) -> std::result::Result<Self, Self::Error> {
+        match a {
+            HashAlgorithm::MD5 => Ok(DigestAlg::Md5),
+            HashAlgorithm::RipeMD => Ok(DigestAlg::RipeMd160),
+            HashAlgorithm::SHA1 => Ok(DigestAlg::Sha1),
+            HashAlgorithm::SHA256 => Ok(DigestAlg::Sha2_256),
+            HashAlgorithm::SHA384 => Ok(DigestAlg::Sha2_384),
+            HashAlgorithm::SHA512 => Ok(DigestAlg::Sha2_512),
+            HashAlgorithm::SHA224 => Ok(DigestAlg::Sha2_224),
+            HashAlgorithm::SHA3_256 => Ok(DigestAlg::Sha3_256),
+            HashAlgorithm::SHA3_512 => Ok(DigestAlg::Sha3_512),
+            HashAlgorithm::Private(_)
+                | HashAlgorithm::Unknown (_)
+                => Err(crate::Error::UnsupportedHashAlgorithm(a)),
         }
     }
 }
 
+struct OpenSslDigest {
+    digest: OsslDigest,
+    digest_size: usize,
+    update_result: std::result::Result<(), ossl::Error>,
+}
+
+impl Clone for OpenSslDigest {
+    fn clone(&self) -> Self {
+        Self {
+            digest: self.digest.try_clone()
+                .expect("Sequoia requires clone to succeed"),
+            digest_size: self.digest_size,
+            update_result: self.update_result.clone(),
+        }
+    }
+}
+
+impl OpenSslDigest {
+    fn new(algo: HashAlgorithm) -> Result<Self> {
+        let ctx = super::context();
+
+        Ok(Self {
+            digest: OsslDigest::new(&ctx, algo.try_into()?, None)?,
+            digest_size: algo.digest_size()?,
+            update_result: Ok(()),
+        })
+    }
+}
+
 impl Digest for OpenSslDigest {
-    fn algo(&self) -> HashAlgorithm {
-        self.algo
-    }
-
-    fn digest_size(&self) -> usize {
-        self.digest_size
-    }
-
     fn update(&mut self, data: &[u8]) {
         if self.update_result.is_ok() {
-            self.update_result = self.hasher.update(data);
+            self.update_result = self.digest.update(data);
         }
     }
 
     fn digest(&mut self, digest: &mut [u8]) -> Result<()> {
         self.update_result.clone()?;
-        let result = self.hasher.finish()?;
-        digest.copy_from_slice(&result[..digest.len()]);
+
+        let mut buf = vec![0; self.digest_size];
+        self.digest.finalize(&mut buf)?;
+
+        let l = digest.len().min(buf.len());
+        digest[..l].copy_from_slice(&buf[..l]);
         Ok(())
     }
 }
@@ -63,27 +83,11 @@ impl std::io::Write for OpenSslDigest {
     }
 }
 
-fn get_md(algo: HashAlgorithm) -> Option<MessageDigest> {
-    use HashAlgorithm::*;
-    let nid = match algo {
-        MD5 => Nid::MD5,
-        RipeMD => Nid::RIPEMD160,
-        SHA1 => Nid::SHA1,
-        SHA256 => Nid::SHA256,
-        SHA384 => Nid::SHA384,
-        SHA512 => Nid::SHA512,
-        SHA224 => Nid::SHA224,
-        HashAlgorithm::Private(_) |
-        HashAlgorithm::Unknown(_) => return None,
-    };
-    MessageDigest::from_nid(nid)
-}
-
 impl HashAlgorithm {
     /// Whether Sequoia supports this algorithm.
     pub fn is_supported(self) -> bool {
         // Try to construct a digest.  This indirectly looks up
-        // digest's Nid and tries to initialize OpenSSL hasher.  If
+        // digest's Nid and tries to initialize OpenSSL digest.  If
         // all of that succeeds the algorithm is supported by the
         // OpenSSL backend.
         OpenSslDigest::new(self).is_ok()

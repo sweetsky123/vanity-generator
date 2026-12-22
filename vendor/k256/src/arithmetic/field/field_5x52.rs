@@ -3,6 +3,7 @@
 
 use crate::FieldBytes;
 use elliptic_curve::{
+    bigint::{ArrayEncoding, U256},
     subtle::{Choice, ConditionallySelectable, ConstantTimeEq, CtOption},
     zeroize::Zeroize,
 };
@@ -25,46 +26,7 @@ impl FieldElement5x52 {
     /// Attempts to parse the given byte array as an SEC1-encoded field element.
     /// Does not check the result for being in the correct range.
     pub(crate) const fn from_bytes_unchecked(bytes: &[u8; 32]) -> Self {
-        let w0 = (bytes[31] as u64)
-            | ((bytes[30] as u64) << 8)
-            | ((bytes[29] as u64) << 16)
-            | ((bytes[28] as u64) << 24)
-            | ((bytes[27] as u64) << 32)
-            | ((bytes[26] as u64) << 40)
-            | (((bytes[25] & 0xFu8) as u64) << 48);
-
-        let w1 = ((bytes[25] >> 4) as u64)
-            | ((bytes[24] as u64) << 4)
-            | ((bytes[23] as u64) << 12)
-            | ((bytes[22] as u64) << 20)
-            | ((bytes[21] as u64) << 28)
-            | ((bytes[20] as u64) << 36)
-            | ((bytes[19] as u64) << 44);
-
-        let w2 = (bytes[18] as u64)
-            | ((bytes[17] as u64) << 8)
-            | ((bytes[16] as u64) << 16)
-            | ((bytes[15] as u64) << 24)
-            | ((bytes[14] as u64) << 32)
-            | ((bytes[13] as u64) << 40)
-            | (((bytes[12] & 0xFu8) as u64) << 48);
-
-        let w3 = ((bytes[12] >> 4) as u64)
-            | ((bytes[11] as u64) << 4)
-            | ((bytes[10] as u64) << 12)
-            | ((bytes[9] as u64) << 20)
-            | ((bytes[8] as u64) << 28)
-            | ((bytes[7] as u64) << 36)
-            | ((bytes[6] as u64) << 44);
-
-        let w4 = (bytes[5] as u64)
-            | ((bytes[4] as u64) << 8)
-            | ((bytes[3] as u64) << 16)
-            | ((bytes[2] as u64) << 24)
-            | ((bytes[1] as u64) << 32)
-            | ((bytes[0] as u64) << 40);
-
-        Self([w0, w1, w2, w3, w4])
+        Self::from_u256_unchecked(U256::from_be_slice(bytes))
     }
 
     /// Attempts to parse the given byte array as an SEC1-encoded field element.
@@ -73,9 +35,7 @@ impl FieldElement5x52 {
     /// [0, p).
     #[inline]
     pub fn from_bytes(bytes: &FieldBytes) -> CtOption<Self> {
-        let res = Self::from_bytes_unchecked(bytes.as_ref());
-        let overflow = res.get_overflow();
-        CtOption::new(res, !overflow)
+        Self::from_u256(U256::from_be_byte_array(*bytes))
     }
 
     pub const fn from_u64(val: u64) -> Self {
@@ -86,40 +46,37 @@ impl FieldElement5x52 {
 
     /// Returns the SEC1 encoding of this field element.
     pub fn to_bytes(self) -> FieldBytes {
-        let mut ret = FieldBytes::default();
-        ret[0] = (self.0[4] >> 40) as u8;
-        ret[1] = (self.0[4] >> 32) as u8;
-        ret[2] = (self.0[4] >> 24) as u8;
-        ret[3] = (self.0[4] >> 16) as u8;
-        ret[4] = (self.0[4] >> 8) as u8;
-        ret[5] = self.0[4] as u8;
-        ret[6] = (self.0[3] >> 44) as u8;
-        ret[7] = (self.0[3] >> 36) as u8;
-        ret[8] = (self.0[3] >> 28) as u8;
-        ret[9] = (self.0[3] >> 20) as u8;
-        ret[10] = (self.0[3] >> 12) as u8;
-        ret[11] = (self.0[3] >> 4) as u8;
-        ret[12] = ((self.0[2] >> 48) as u8 & 0xFu8) | ((self.0[3] as u8 & 0xFu8) << 4);
-        ret[13] = (self.0[2] >> 40) as u8;
-        ret[14] = (self.0[2] >> 32) as u8;
-        ret[15] = (self.0[2] >> 24) as u8;
-        ret[16] = (self.0[2] >> 16) as u8;
-        ret[17] = (self.0[2] >> 8) as u8;
-        ret[18] = self.0[2] as u8;
-        ret[19] = (self.0[1] >> 44) as u8;
-        ret[20] = (self.0[1] >> 36) as u8;
-        ret[21] = (self.0[1] >> 28) as u8;
-        ret[22] = (self.0[1] >> 20) as u8;
-        ret[23] = (self.0[1] >> 12) as u8;
-        ret[24] = (self.0[1] >> 4) as u8;
-        ret[25] = ((self.0[0] >> 48) as u8 & 0xFu8) | ((self.0[1] as u8 & 0xFu8) << 4);
-        ret[26] = (self.0[0] >> 40) as u8;
-        ret[27] = (self.0[0] >> 32) as u8;
-        ret[28] = (self.0[0] >> 24) as u8;
-        ret[29] = (self.0[0] >> 16) as u8;
-        ret[30] = (self.0[0] >> 8) as u8;
-        ret[31] = self.0[0] as u8;
-        ret
+        self.to_u256().to_be_byte_array()
+    }
+
+    #[inline(always)]
+    pub const fn to_u256(self) -> U256 {
+        let words = &self.0;
+        let mut out = [0u64; 4];
+        out[0] = words[0] | (words[1] << 52); // 52 bits | 12 bits
+        out[1] = (words[1] >> 12) | (words[2] << 40); // 40 bits | 24 bits
+        out[2] = (words[2] >> 24) | (words[3] << 28); // 28 bits | 36 bits
+        out[3] = (words[3] >> 36) | (words[4] << 16); // 16 bits | 48 bits
+        U256::from_words(out)
+    }
+
+    #[inline(always)]
+    pub const fn from_u256_unchecked(value: U256) -> Self {
+        const WORD_MASK: u64 = u64::MAX >> 12;
+        let words = value.as_words();
+        let mut out = [0u64; 5];
+        out[0] = words[0] & WORD_MASK;
+        out[1] = ((words[0] >> 52) | (words[1] << 12)) & WORD_MASK;
+        out[2] = ((words[1] >> 40) | (words[2] << 24)) & WORD_MASK;
+        out[3] = ((words[2] >> 28) | (words[3] << 36)) & WORD_MASK;
+        out[4] = words[3] >> 16;
+        Self(out)
+    }
+
+    pub fn from_u256(value: U256) -> CtOption<Self> {
+        let res = Self::from_u256_unchecked(value);
+        let overflow = res.get_overflow();
+        CtOption::new(res, !overflow)
     }
 
     /// Adds `x * (2^256 - modulus)`.
@@ -158,7 +115,7 @@ impl FieldElement5x52 {
             | ((self.0[4] == 0x0FFFFFFFFFFFFu64)
                 & (m == 0xFFFFFFFFFFFFFu64)
                 & (self.0[0] >= 0xFFFFEFFFFFC2Fu64));
-        Choice::from(x as u8)
+        Choice::from(u8::from(x))
     }
 
     /// Brings the field element's magnitude to 1, but does not necessarily normalize it.
@@ -192,7 +149,7 @@ impl FieldElement5x52 {
 
         // If the last limb didn't carry to bit 48 already,
         // then it should have after any final reduction
-        debug_assert!(x == (overflow.unwrap_u8() as u64));
+        debug_assert!(x == u64::from(overflow.unwrap_u8()));
 
         Self::conditional_select(&res, &res_corrected, overflow)
     }
@@ -211,7 +168,7 @@ impl FieldElement5x52 {
         let z0 = t0 | t1 | t2 | t3 | t4;
         let z1 = (t0 ^ 0x1000003D0u64) & t1 & t2 & t3 & (t4 ^ 0xF000000000000u64);
 
-        Choice::from(((z0 == 0) | (z1 == 0xFFFFFFFFFFFFFu64)) as u8)
+        Choice::from(u8::from((z0 == 0) | (z1 == 0xFFFFFFFFFFFFFu64)))
     }
 
     /// Determine if this `FieldElement5x52` is zero.
@@ -220,7 +177,9 @@ impl FieldElement5x52 {
     ///
     /// If zero, return `Choice(1)`.  Otherwise, return `Choice(0)`.
     pub fn is_zero(&self) -> Choice {
-        Choice::from(((self.0[0] | self.0[1] | self.0[2] | self.0[3] | self.0[4]) == 0) as u8)
+        Choice::from(u8::from(
+            (self.0[0] | self.0[1] | self.0[2] | self.0[3] | self.0[4]) == 0,
+        ))
     }
 
     /// Determine if this `FieldElement5x52` is odd in the SEC1 sense: `self mod 2 == 1`.
@@ -229,7 +188,7 @@ impl FieldElement5x52 {
     ///
     /// If odd, return `Choice(1)`.  Otherwise, return `Choice(0)`.
     pub fn is_odd(&self) -> Choice {
-        (self.0[0] as u8 & 1).into()
+        ((self.0[0] & 1) as u8).into()
     }
 
     /// The maximum number `m` for which `0xFFFFFFFFFFFFF * 2 * (m + 1) < 2^64`
@@ -277,6 +236,7 @@ impl FieldElement5x52 {
     }
 
     #[inline(always)]
+    #[allow(clippy::cast_possible_truncation)]
     fn mul_inner(&self, rhs: &Self) -> Self {
         /*
         `square()` is just `mul()` with equal arguments. Rust compiler is smart enough
@@ -289,16 +249,16 @@ impl FieldElement5x52 {
         arguments in `square()`, compiler is able to use that fact after inlining.
         */
 
-        let a0 = self.0[0] as u128;
-        let a1 = self.0[1] as u128;
-        let a2 = self.0[2] as u128;
-        let a3 = self.0[3] as u128;
-        let a4 = self.0[4] as u128;
-        let b0 = rhs.0[0] as u128;
-        let b1 = rhs.0[1] as u128;
-        let b2 = rhs.0[2] as u128;
-        let b3 = rhs.0[3] as u128;
-        let b4 = rhs.0[4] as u128;
+        let a0 = u128::from(self.0[0]);
+        let a1 = u128::from(self.0[1]);
+        let a2 = u128::from(self.0[2]);
+        let a3 = u128::from(self.0[3]);
+        let a4 = u128::from(self.0[4]);
+        let b0 = u128::from(rhs.0[0]);
+        let b1 = u128::from(rhs.0[1]);
+        let b2 = u128::from(rhs.0[2]);
+        let b3 = u128::from(rhs.0[3]);
+        let b4 = u128::from(rhs.0[4]);
         let m = 0xFFFFFFFFFFFFFu128;
         let r = 0x1000003D10u128;
 
@@ -338,10 +298,10 @@ impl FieldElement5x52 {
         let d64 = d as u64;
         // [c 0 0 0 0 d t3 0 0 0] = [p8 0 0 0 0 p3 0 0 0]
 
-        d = d64 as u128 + a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
+        d = u128::from(d64) + a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
         debug_assert!(d >> 115 == 0);
         // [c 0 0 0 0 d t3 0 0 0] = [p8 0 0 0 p4 p3 0 0 0]
-        d += c64 as u128 * r;
+        d += u128::from(c64) * r;
         debug_assert!(d >> 116 == 0);
         // [d t3 0 0 0] = [p8 0 0 0 p4 p3 0 0 0]
         let t4 = (d & m) as u64;
@@ -359,7 +319,7 @@ impl FieldElement5x52 {
         c = a0 * b0;
         debug_assert!(c >> 112 == 0);
         // [d t4+(tx<<48) t3 0 0 c] = [p8 0 0 0 p4 p3 0 0 p0]
-        d = d64 as u128 + a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1;
+        d = u128::from(d64) + a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1;
         debug_assert!(d >> 115 == 0);
         // [d t4+(tx<<48) t3 0 0 c] = [p8 0 0 p5 p4 p3 0 0 p0]
         let u0 = (d & m) as u64;
@@ -372,7 +332,7 @@ impl FieldElement5x52 {
         let u0 = (u0 << 4) | tx;
         debug_assert!(u0 >> 56 == 0);
         // [d 0 t4+(u0<<48) t3 0 0 c] = [p8 0 0 p5 p4 p3 0 0 p0]
-        c += u0 as u128 * ((r as u64) >> 4) as u128;
+        c += u128::from(u0) * u128::from((r as u64) >> 4);
         debug_assert!(c >> 115 == 0);
         // [d 0 t4 t3 0 0 c] = [p8 0 0 p5 p4 p3 0 0 p0]
         let r0 = (c & m) as u64;
@@ -382,10 +342,10 @@ impl FieldElement5x52 {
         let c64 = c as u64;
         // [d 0 t4 t3 0 c r0] = [p8 0 0 p5 p4 p3 0 0 p0]
 
-        c = c64 as u128 + a0 * b1 + a1 * b0;
+        c = u128::from(c64) + a0 * b1 + a1 * b0;
         debug_assert!(c >> 114 == 0);
         // [d 0 t4 t3 0 c r0] = [p8 0 0 p5 p4 p3 0 p1 p0]
-        d = d64 as u128 + a2 * b4 + a3 * b3 + a4 * b2;
+        d = u128::from(d64) + a2 * b4 + a3 * b3 + a4 * b2;
         debug_assert!(d >> 114 == 0);
         // [d 0 t4 t3 0 c r0] = [p8 0 p6 p5 p4 p3 0 p1 p0]
         c += (d & m) * r;
@@ -401,10 +361,10 @@ impl FieldElement5x52 {
         let c64 = c as u64;
         // [d 0 0 t4 t3 c r1 r0] = [p8 0 p6 p5 p4 p3 0 p1 p0]
 
-        c = c64 as u128 + a0 * b2 + a1 * b1 + a2 * b0;
+        c = u128::from(c64) + a0 * b2 + a1 * b1 + a2 * b0;
         debug_assert!(c >> 114 == 0);
         // [d 0 0 t4 t3 c r1 r0] = [p8 0 p6 p5 p4 p3 p2 p1 p0]
-        d = d64 as u128 + a3 * b4 + a4 * b3;
+        d = u128::from(d64) + a3 * b4 + a4 * b3;
         debug_assert!(d >> 114 == 0);
         // [d 0 0 t4 t3 c t1 r0] = [p8 p7 p6 p5 p4 p3 p2 p1 p0]
         c += (d & m) * r;
@@ -421,7 +381,7 @@ impl FieldElement5x52 {
         debug_assert!(c >> 63 == 0);
         let c64 = c as u64;
         // [d 0 0 0 t4 t3+c r2 r1 r0] = [p8 p7 p6 p5 p4 p3 p2 p1 p0]
-        c = c64 as u128 + (d64 as u128) * r + t3 as u128;
+        c = u128::from(c64) + u128::from(d64) * r + u128::from(t3);
         debug_assert!(c >> 100 == 0);
         // [t4 c r2 r1 r0] = [p8 p7 p6 p5 p4 p3 p2 p1 p0]
         let r3 = (c & m) as u64;
@@ -430,7 +390,7 @@ impl FieldElement5x52 {
         debug_assert!(c >> 48 == 0);
         let c64 = c as u64;
         // [t4+c r3 r2 r1 r0] = [p8 p7 p6 p5 p4 p3 p2 p1 p0]
-        c = c64 as u128 + t4 as u128;
+        c = u128::from(c64) + u128::from(t4);
         debug_assert!(c >> 49 == 0);
         // [c r3 r2 r1 r0] = [p8 p7 p6 p5 p4 p3 p2 p1 p0]
         let r4 = c as u64;
@@ -533,5 +493,22 @@ mod tests {
         let z_reference = FieldElement5x52([0x1000003d1, 0, 0, 0, 0]);
 
         assert_eq!(z_normalized.0, z_reference.0);
+    }
+
+    #[test]
+    fn u256_roundtrip() {
+        let a = FieldElement5x52::from_bytes_unchecked(&[
+            0x7f, 0xf0, 0xff, 0xff, 0xff, 0xf1, 0xff, 0xff, 0xff, 0xf2, 0xff, 0xff, 0xff, 0xf3,
+            0xff, 0xf3, 0xff, 0xff, 0xff, 0xf4, 0xff, 0xff, 0xff, 0xf5, 0xff, 0xff, 0xff, 0xf6,
+            0x7f, 0xff, 0xfe, 0x18,
+        ]);
+
+        assert_eq!(FieldElement5x52::from_u256_unchecked(a.to_u256()).0, a.0);
+
+        let bs = a.to_bytes();
+        assert_eq!(
+            FieldElement5x52::from_bytes(&bs).expect("decode error").0,
+            a.0
+        );
     }
 }

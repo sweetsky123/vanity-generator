@@ -1,9 +1,31 @@
 //! Low-level RSA tests.
 
 use crate::Result;
-use crate::crypto::{mpi, hash::Digest};
+use crate::crypto::mpi::PublicKey;
+use crate::crypto::mpi;
 use crate::packet::{prelude::*, signature::subpacket::*};
 use crate::types::*;
+
+fn rsa_parameters(key: &Key4<key::SecretParts, key::PrimaryRole>)
+    -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)
+{
+    match key.secret() {
+        SecretKeyMaterial::Unencrypted(s) => s.map(|s| {
+            match (key.mpis(), s) {
+                (PublicKey::RSA { e, n },
+                 mpi::SecretKeyMaterial::RSA { d, p, q, u }) =>
+                    (e.value().into(),
+                     n.value().into(),
+                     d.value().into(),
+                     p.value().into(),
+                     q.value().into(),
+                     u.value().into()),
+                _ => unreachable!(),
+            }
+        }),
+        _ => unreachable!(),
+    }
+}
 
 #[test]
 fn p_less_than_q() -> Result<()> {
@@ -15,7 +37,7 @@ fn p_less_than_q() -> Result<()> {
         // Check that p < q holds when generating an RSA key.
         let key0 = Key4::generate_rsa(1024)?;
         let t = key0.creation_time();
-        let (d0, p, q, u0) = extract(&key0);
+        let (e0, n0, d0, p, q, u0) = rsa_parameters(&key0);
         assert_eq!(raw_bigint_cmp(&p, &q), Ordering::Less);
 
         // Check that p < q holds when importing an RSA key.
@@ -23,27 +45,57 @@ fn p_less_than_q() -> Result<()> {
         // Note: p and q are swapped, i.e. p < q doesn't hold in the
         // arguments of import_secret_rsa:
         let key1 = Key4::import_secret_rsa(&d0, &q, &p, t)?;
-        let (d1, p, q, u1) = extract(&key1);
+        let (e1, n1, d1, p, q, u1) = rsa_parameters(&key1);
         assert_eq!(raw_bigint_cmp(&p, &q), Ordering::Less);
+        assert_eq!(e0, e1);
+        assert_eq!(n0, n1);
         assert_eq!(d0, d1);
         assert_eq!(u0, u1);
     }
 
-    fn extract(key: &Key4<key::SecretParts, key::PrimaryRole>)
-               -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)
-    {
-        match key.secret() {
-            SecretKeyMaterial::Unencrypted(s) => s.map(|s| match s {
-                mpi::SecretKeyMaterial::RSA { d, p, q, u } =>
-                    (d.value().into(),
-                     p.value().into(),
-                     q.value().into(),
-                     u.value().into()),
-                _ => unreachable!(),
-            }),
-            _ => unreachable!(),
-        }
-    }
+    Ok(())
+}
+
+#[test]
+fn gcm_reduction() -> Result<()> {
+    // Given a private key, we derive e from d, p and q.  Make sure we
+    // derive the right value.  In particular, make sure we use `e*d =
+    // 1 mod (lcm(p-1, q-1))` to find `e` and not `e*d = 1 mod ((p-1)
+    // * (q-1))`.  If the implementation follows FIPS 186-5 when
+    // generating a key (like Botan), then using the former equality
+    // is necessary.  If not, the equality should not change anything.
+    //
+    // See https://github.com/randombit/botan/issues/5524
+
+    let d = &b"\x1e\x3e\x60\x70\xbc\x57\x8c\x08\xc7\x11\x3f\xf8\x36\xc2\xee\x26\x65\x70\x5c\x68\xf5\xcf\xdc\x7b\x97\x39\x2a\x89\xe9\x99\x81\xd8\x75\x60\xbf\x25\x1a\xf2\xd6\xbd\x64\xae\x2f\x6a\x71\xa9\x56\xe4\x58\x3d\xf2\x3d\xd8\x03\x57\xd0\xb9\x45\x3c\x7d\x2d\x66\xf2\x9f\x01\x44\xad\x09\xcf\xbb\x0e\x81\xb7\x30\xc3\x1a\xa0\xc8\xbf\x9c\xf4\x8e\x94\x15\x4b\xb0\xcc\x68\xbe\x0c\x49\x82\xc5\x33\x50\xaa\xfe\xe0\xb6\x13\xc5\xee\x24\x7a\x56\xdd\x6a\x9f\x33\xc5\x29\xd4\x66\x6f\x89\x47\x45\xf9\x42\x18\x9c\x72\xac\xb9\x4d\x8a\xd8\x6b"[..];
+    let p = &b"\xd9\x00\xa2\x5b\xb8\xce\xe8\x86\xce\xf6\xe8\x0d\x5e\x42\x59\x12\xf5\xa6\x3b\x19\x56\xf5\xa2\x99\xa0\x57\x5a\x98\x05\x03\xba\xbb\xc6\xac\x89\x7c\x40\xd7\x40\x85\xed\x24\x8f\xae\xf4\x8d\x8f\x32\x79\xe3\x36\x93\x01\x04\x7b\xb5\xa9\x67\x3c\x14\xf6\xd9\xe0\x8b"[..];
+    let q = &b"\xd7\xf8\x7b\xc9\xed\xb5\x3b\x76\xfe\xd8\xce\xda\x7b\xd1\x2d\x8d\x6c\x44\x26\xb6\xd4\xe3\x2f\x75\x62\x37\x61\xee\x0a\x28\x58\xd5\x05\x81\x92\xa6\x5f\xc6\xcb\xb1\x6a\x21\x51\xf4\xa6\xe9\xae\x23\xab\xdd\x72\x76\x89\x9e\x49\x61\x9c\x7b\xa9\xba\xf2\x07\x48\xa7"[..];
+    let e = &b"\x01\x00\x01"[..];
+    let n = &b"\xb7\x12\x29\xe6\xca\x11\x8f\xb3\xb7\x44\xcd\xc2\xf1\x3e\xb9\x5a\x47\x4e\xb4\xe0\x30\xe2\xbb\x06\xca\x7d\x5a\x1f\xe6\x7b\x33\x64\x39\x74\x47\x4f\x47\xa1\x8d\xff\x55\x05\x6f\xc9\xdc\xdd\xc9\x79\xa3\x02\xe2\x61\x35\xdf\x1f\x1f\x4d\xd3\x90\xc0\x9b\xf7\x10\x12\x7e\x0b\xd0\xfc\x43\x2b\x34\xa8\xe0\x3c\xf8\x11\x8e\x13\x14\x01\x27\x4a\xe9\x78\x1c\xb3\x5d\x87\x84\xf9\xd8\x74\x23\x2f\x8a\x8e\xee\x42\xe6\x90\x34\xc9\x57\xe9\x3f\xed\xfc\x22\xd5\x94\xf7\xb5\x22\xb2\x6a\x53\x8b\x5d\x99\x24\xc7\x7c\xb5\x50\xd9\x15\x92\xad"[..];
+    let u = &b"\x22\x9f\xe1\x17\xe4\x0c\xb4\x29\x86\xab\x21\x45\x17\x8f\xd2\xef\x17\x50\xe2\x92\x9e\xf0\x2c\x3f\xe7\x27\x13\x3b\x05\xfe\xa6\x2c\x16\xdc\xb1\x1d\xb5\x8e\xfc\xa9\x22\xa8\xd4\x75\x69\x0a\x77\x78\xf0\x9a\xbf\xb4\x45\x37\xf7\x26\xc4\x62\xa8\xaf\x98\x92\xfa\xfe"[..];
+
+    let key = Key4::import_secret_rsa(&d, &q, &p, std::time::UNIX_EPOCH)?;
+
+    let (e2, n2, d2, p2, q2, u2) = rsa_parameters(&key);
+
+    assert_eq!(e, e2);
+    assert_eq!(n, n2);
+    // The implementation should make sure p is smaller than q.
+    assert_eq!(p, q2);
+    assert_eq!(q, p2);
+    assert_eq!(d, d2);
+    assert_eq!(u, u2);
+
+    // Adding lcm(p-1, q-1) to d gives an equivalent private exponent.
+    let d_unreduced = &b"\x3c\xc1\x67\x6c\x88\xaf\xce\xa6\xba\xf2\x0c\xee\x09\xa2\xb7\xb5\x71\x52\xcf\xe3\xa8\xa0\x50\xfc\xb8\xf8\xb9\x8f\x3a\xae\x0a\x69\x29\x9e\xcb\x07\xa6\xe3\x19\x12\x9d\x84\x6c\xb6\xc1\x23\xa3\x23\x48\xbe\x6d\x4e\x0b\xa8\x87\xab\x46\x3d\xd4\x9d\x47\x65\x75\x4c\x78\xc7\xca\xd8\x3f\x2c\x3b\xf3\x8f\x98\x4d\xf6\xe9\x73\x57\x2d\x15\x74\x00\x06\x9e\x7f\xe3\xa7\x7e\x73\x78\xd5\x1d\xde\x8f\x2a\xaf\x39\x82\x7b\x5e\xa0\x06\x6d\x52\xf9\x6f\x09\xbd\x74\xc8\xe4\x3b\x42\x7e\xd3\x9b\x6d\xba\xc5\x87\x61\xa4\xa4\x20\x3e\x3f\x55"[..];
+    let key = Key4::import_secret_rsa(&d_unreduced, &q, &p, std::time::UNIX_EPOCH)?;
+    let (e3, n3, d3, p3, q3, u3) = rsa_parameters(&key);
+    assert_eq!(e, e3);
+    assert_eq!(n, n3);
+    assert_eq!(p, q3);
+    assert_eq!(q, p3);
+    assert_eq!(d_unreduced, d3);
+    assert_eq!(u, u3);
 
     Ok(())
 }
@@ -73,7 +125,7 @@ fn fips_186_3_verification() -> Result<()> {
                           e: mpi::MPI::new(e),
                           n: mpi::MPI::new(n),
                       })?.into();
-        let mut h = hash.context()?;
+        let mut h = hash.context()?.for_digest();
         h.update(msg);
         let mut d = h.into_digest()?;
         let sig: Signature =

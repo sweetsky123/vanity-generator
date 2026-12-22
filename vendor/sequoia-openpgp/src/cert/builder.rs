@@ -5,10 +5,12 @@ use crate::packet;
 use crate::packet::{
     Key,
     key::Key4,
-    key::KeyRole,
+    key::Key6,
+    key::UnspecifiedRole,
     key::SecretKey as KeySecretKey,
     key::SecretParts as KeySecretParts,
 };
+use crate::Profile;
 use crate::Result;
 use crate::packet::Signature;
 use crate::packet::signature::{
@@ -23,9 +25,10 @@ use crate::types::{
     Features,
     HashAlgorithm,
     KeyFlags,
+    PublicKeyAlgorithmSpecification,
+    RevocationKey,
     SignatureType,
     SymmetricAlgorithm,
-    RevocationKey,
 };
 
 mod key;
@@ -47,23 +50,27 @@ pub use key::{
 ///
 /// # fn main() -> openpgp::Result<()> {
 /// let (ecc, _) =
-///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+///     CertBuilder::general_purpose(Some("alice@example.org"))
 ///         .set_cipher_suite(CipherSuite::Cv25519)
 ///         .generate()?;
-/// assert_eq!(ecc.primary_key().pk_algo(), PublicKeyAlgorithm::EdDSA);
+/// assert_eq!(ecc.primary_key().key().pk_algo(), PublicKeyAlgorithm::EdDSA);
 ///
 /// let (rsa, _) =
-///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+///     CertBuilder::general_purpose(Some("alice@example.org"))
 ///         .set_cipher_suite(CipherSuite::RSA4k)
 ///         .generate()?;
-/// assert_eq!(rsa.primary_key().pk_algo(), PublicKeyAlgorithm::RSAEncryptSign);
+/// assert_eq!(rsa.primary_key().key().pk_algo(), PublicKeyAlgorithm::RSAEncryptSign);
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+#[allow(non_camel_case_types)]
 pub enum CipherSuite {
     /// EdDSA and ECDH over Curve25519 with SHA512 and AES256
     Cv25519,
+    /// EdDSA and ECDH over Curve448 with SHA512 and AES256
+    Cv448,
     /// 3072 bit RSA with SHA512 and AES256
     RSA3k,
     /// EdDSA and ECDH over NIST P-256 with SHA256 and AES256
@@ -76,6 +83,14 @@ pub enum CipherSuite {
     RSA2k,
     /// 4096 bit RSA with SHA512 and AES256
     RSA4k,
+
+    /// Composite signature algorithm MLDSA65+Ed25519, and composite
+    /// KEM MLKEM768+X25519.
+    MLDSA65_Ed25519,
+
+    /// Composite signature algorithm MLDSA78+Ed448, and composite
+    /// KEM MLKEM1024+X448.
+    MLDSA87_Ed448,
 
     // If you add a variant here, be sure to update
     // CipherSuite::variants below.
@@ -93,7 +108,8 @@ impl CipherSuite {
     pub fn variants() -> impl Iterator<Item=CipherSuite> {
         use CipherSuite::*;
 
-        [ Cv25519, RSA3k, P256, P384, P521, RSA2k, RSA4k ]
+        [ Cv25519, Cv448, RSA3k, P256, P384, P521, RSA2k, RSA4k,
+          MLDSA65_Ed25519, MLDSA87_Ed448 ]
             .into_iter()
     }
 
@@ -129,6 +145,10 @@ impl CipherSuite {
                 check_pk!(PublicKeyAlgorithm::ECDH);
                 check_curve!(Curve::Cv25519);
             },
+            Cv448 => {
+                check_pk!(PublicKeyAlgorithm::X448);
+                check_pk!(PublicKeyAlgorithm::Ed448);
+            },
             RSA2k | RSA3k | RSA4k => {
                 check_pk!(PublicKeyAlgorithm::RSAEncryptSign);
             },
@@ -147,14 +167,31 @@ impl CipherSuite {
                 check_curve!(Curve::NistP521);
                 check_pk!(PublicKeyAlgorithm::ECDH);
             },
+            MLDSA65_Ed25519 => {
+                check_pk!(PublicKeyAlgorithm::MLDSA65_Ed25519);
+                check_pk!(PublicKeyAlgorithm::MLKEM768_X25519);
+            }
+            MLDSA87_Ed448 => {
+                check_pk!(PublicKeyAlgorithm::MLDSA87_Ed448);
+                check_pk!(PublicKeyAlgorithm::MLKEM1024_X448);
+            }
         }
         Ok(())
     }
 
-    fn generate_key<K, R>(self, flags: K)
-        -> Result<Key<KeySecretParts, R>>
-        where R: KeyRole,
-              K: AsRef<KeyFlags>,
+    fn generate_key<K>(self, flags: K, profile: Profile)
+        -> Result<Key<KeySecretParts, UnspecifiedRole>>
+        where K: AsRef<KeyFlags>,
+    {
+        match profile {
+            Profile::RFC9580 => Ok(self.generate_v6_key(flags)?.into()),
+            Profile::RFC4880 => Ok(self.generate_v4_key(flags)?.into()),
+        }
+    }
+
+    fn generate_v4_key<K>(self, flags: K)
+        -> Result<Key4<KeySecretParts, UnspecifiedRole>>
+        where K: AsRef<KeyFlags>,
     {
         use crate::types::Curve;
 
@@ -165,6 +202,25 @@ impl CipherSuite {
                 Key4::generate_rsa(3072),
             CipherSuite::RSA4k =>
                 Key4::generate_rsa(4096),
+            CipherSuite::Cv448 => {
+                let flags = flags.as_ref();
+                let sign = flags.for_certification() || flags.for_signing()
+                    || flags.for_authentication();
+                let encrypt = flags.for_transport_encryption()
+                    || flags.for_storage_encryption();
+                match (sign, encrypt) {
+                    (true, false) => Key4::generate_ed448(),
+                    (false, true) => Key4::generate_x448(),
+                    (true, true) =>
+                        Err(Error::InvalidOperation(
+                            "Can't use key for encryption and signing".into())
+                            .into()),
+                    (false, false) =>
+                        Err(Error::InvalidOperation(
+                            "No key flags set".into())
+                            .into()),
+                }
+            }
             CipherSuite::Cv25519 | CipherSuite::P256 |
             CipherSuite::P384 | CipherSuite::P521 => {
                 let flags = flags.as_ref();
@@ -199,7 +255,108 @@ impl CipherSuite {
                             .into()),
                 }
             },
-        }.map(|key| key.into())
+
+            CipherSuite::MLDSA65_Ed25519 | CipherSuite::MLDSA87_Ed448 =>
+                Err(Error::InvalidOperation(
+                    "can't use algorithms for v4 keys".into())
+                    .into()),
+        }
+    }
+
+    fn generate_v6_key<K>(self, flags: K)
+        -> Result<Key6<KeySecretParts, UnspecifiedRole>>
+        where K: AsRef<KeyFlags>,
+    {
+        use crate::types::Curve;
+
+        let flags = flags.as_ref();
+        let sign = flags.for_certification() || flags.for_signing()
+            || flags.for_authentication();
+        let encrypt = flags.for_transport_encryption()
+            || flags.for_storage_encryption();
+
+        match self {
+            CipherSuite::Cv25519 => match (sign, encrypt) {
+                (true, false) => Key6::generate_ed25519(),
+                (false, true) => Key6::generate_x25519(),
+                (true, true) =>
+                    Err(Error::InvalidOperation(
+                        "Can't use key for encryption and signing".into())
+                        .into()),
+                (false, false) =>
+                    Err(Error::InvalidOperation(
+                        "No key flags set".into())
+                        .into()),
+            },
+            CipherSuite::RSA2k =>
+                Key6::generate_rsa(2048),
+            CipherSuite::RSA3k =>
+                Key6::generate_rsa(3072),
+            CipherSuite::RSA4k =>
+                Key6::generate_rsa(4096),
+            CipherSuite::Cv448 => match (sign, encrypt) {
+                (true, false) => Key6::generate_ed448(),
+                (false, true) => Key6::generate_x448(),
+                (true, true) =>
+                    Err(Error::InvalidOperation(
+                        "Can't use key for encryption and signing".into())
+                        .into()),
+                (false, false) =>
+                    Err(Error::InvalidOperation(
+                        "No key flags set".into())
+                        .into()),
+            },
+            CipherSuite::P256 | CipherSuite::P384 | CipherSuite::P521 => {
+                let curve = match self {
+                    CipherSuite::Cv25519 if sign => Curve::Ed25519,
+                    CipherSuite::Cv25519 if encrypt => Curve::Cv25519,
+                    CipherSuite::Cv25519 => {
+                        return Err(Error::InvalidOperation(
+                            "No key flags set".into())
+                            .into());
+                    }
+                    CipherSuite::P256 => Curve::NistP256,
+                    CipherSuite::P384 => Curve::NistP384,
+                    CipherSuite::P521 => Curve::NistP521,
+                    _ => unreachable!(),
+                };
+
+                match (sign, encrypt) {
+                    (true, false) => Key6::generate_ecc(true, curve),
+                    (false, true) => Key6::generate_ecc(false, curve),
+                    (true, true) =>
+                        Err(Error::InvalidOperation(
+                            "Can't use key for encryption and signing".into())
+                            .into()),
+                    (false, false) =>
+                        Err(Error::InvalidOperation(
+                            "No key flags set".into())
+                            .into()),
+                }
+            },
+
+            a @ CipherSuite::MLDSA65_Ed25519 | a @ CipherSuite::MLDSA87_Ed448 =>
+                match (sign, encrypt, a) {
+                    (true, false, CipherSuite::MLDSA65_Ed25519) =>
+                        Key6::generate_mldsa65_ed25519(),
+                    (true, false, CipherSuite::MLDSA87_Ed448) =>
+                        Key6::generate_mldsa87_ed448(),
+                    (true, false, _) => unreachable!(),
+                    (false, true, CipherSuite::MLDSA65_Ed25519) =>
+                        Key6::generate_mlkem768_x25519(),
+                    (false, true, CipherSuite::MLDSA87_Ed448) =>
+                        Key6::generate_mlkem1024_x448(),
+                    (false, true, _) => unreachable!(),
+                    (true, true, _) =>
+                        Err(Error::InvalidOperation(
+                            "Can't use key for encryption and signing".into())
+                            .into()),
+                    (false, false, _) =>
+                        Err(Error::InvalidOperation(
+                            "No key flags set".into())
+                            .into()),
+                },
+        }
     }
 }
 
@@ -210,6 +367,8 @@ pub struct KeyBlueprint {
     // If not None, uses the specified ciphersuite.  Otherwise, uses
     // CertBuilder::ciphersuite.
     ciphersuite: Option<CipherSuite>,
+    for_signing: Option<PublicKeyAlgorithmSpecification>,
+    for_encryption: Option<PublicKeyAlgorithmSpecification>,
 }
 assert_send_and_sync!(KeyBlueprint);
 
@@ -272,14 +431,46 @@ assert_send_and_sync!(KeyBlueprint);
 ///
 /// # fn main() -> openpgp::Result<()> {
 /// let (cert, rev) =
-///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+///     CertBuilder::general_purpose(Some("alice@example.org"))
 ///         .generate()?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Generate a general-purpose certificate that uses post-quantum
+/// cryptography.  To do this, we select a post-quantum cipher suite,
+/// and we use the RFC 9580 profile, which is required for a
+/// post-quantum resistant certificate.
+///
+/// ```
+/// use sequoia_openpgp as openpgp;
+/// use openpgp::Profile;
+/// use openpgp::cert::CertBuilder;
+/// use openpgp::cert::CipherSuite;
+/// # use openpgp::types::PublicKeyAlgorithm;
+///
+/// # fn main() -> openpgp::Result<()> {
+/// # if ! PublicKeyAlgorithm::MLDSA65_Ed25519.is_supported()
+/// #     || ! PublicKeyAlgorithm::MLKEM768_X25519.is_supported()
+/// # {
+/// #     return Ok(());
+/// # }
+/// let (cert, rev) = CertBuilder::general_purpose(Some("<post-quantum@example.org>"))
+///     .set_profile(Profile::RFC9580)?
+///     .set_cipher_suite(CipherSuite::MLDSA65_Ed25519)
+///     .generate()?;
 /// # Ok(())
 /// # }
 /// ```
 pub struct CertBuilder<'a> {
     creation_time: Option<std::time::SystemTime>,
     ciphersuite: CipherSuite,
+    for_encryption: Option<PublicKeyAlgorithmSpecification>,
+    for_signing: Option<PublicKeyAlgorithmSpecification>,
+    profile: Profile,
+
+    /// Advertised features.
+    features: Features,
     primary: KeyBlueprint,
     subkeys: Vec<(Option<SignatureBuilder>, KeyBlueprint)>,
     userids: Vec<(Option<SignatureBuilder>, packet::UserID)>,
@@ -291,7 +482,6 @@ pub struct CertBuilder<'a> {
 }
 assert_send_and_sync!(CertBuilder<'_>);
 
-#[allow(clippy::new_without_default)]
 impl CertBuilder<'_> {
     /// Returns a new `CertBuilder`.
     ///
@@ -333,10 +523,16 @@ impl CertBuilder<'_> {
         CertBuilder {
             creation_time: None,
             ciphersuite: CipherSuite::default(),
-            primary: KeyBlueprint{
+            for_encryption: None,
+            for_signing: None,
+            profile: Default::default(),
+            features: Features::sequoia(),
+            primary: KeyBlueprint {
                 flags: KeyFlags::empty().set_certification(),
                 validity: None,
                 ciphersuite: None,
+                for_encryption: None,
+                for_signing: None,
             },
             subkeys: vec![],
             userids: vec![],
@@ -367,20 +563,25 @@ impl CertBuilder<'_> {
     ///
     /// # fn main() -> openpgp::Result<()> {
     /// let (cert, rev) =
-    ///     CertBuilder::general_purpose(None,
-    ///                                  Some("Alice Lovelace <alice@example.org>"))
+    ///     CertBuilder::general_purpose(["Alice Lovelace", "<alice@example.org>"])
+    ///         .generate()?;
+    /// # assert_eq!(cert.keys().count(), 3);
+    /// # assert_eq!(cert.userids().count(), 2);
+    ///
+    /// let (cert, rev) =
+    ///     CertBuilder::general_purpose(["Alice Lovelace <alice@example.org>"])
     ///         .generate()?;
     /// # assert_eq!(cert.keys().count(), 3);
     /// # assert_eq!(cert.userids().count(), 1);
     /// # Ok(())
     /// # }
     /// ```
-    pub fn general_purpose<C, U>(ciphersuite: C, userid: Option<U>) -> Self
-        where C: Into<Option<CipherSuite>>,
-              U: Into<packet::UserID>
+    pub fn general_purpose<U>(userids: U) -> Self
+    where
+        U: IntoIterator,
+        U::Item: Into<packet::UserID>,
     {
         let mut builder = Self::new()
-            .set_cipher_suite(ciphersuite.into().unwrap_or_default())
             .set_primary_key_flags(KeyFlags::empty().set_certification())
             .set_validity_period(
                 time::Duration::new(3 * 52 * 7 * 24 * 60 * 60, 0))
@@ -388,8 +589,9 @@ impl CertBuilder<'_> {
             .add_subkey(KeyFlags::empty()
                         .set_transport_encryption()
                         .set_storage_encryption(), None, None);
-        if let Some(u) = userid.map(Into::into) {
-            builder = builder.add_userid(u);
+
+        for u in userids {
+            builder = builder.add_userid(u.into());
         }
 
         builder
@@ -443,8 +645,7 @@ impl CertBuilder<'_> {
     /// let t = SystemTime::from(Timestamp::try_from(t)?);
     ///
     /// let (cert, rev) =
-    ///     CertBuilder::general_purpose(None,
-    ///                                  Some("Alice Lovelace <alice@example.org>"))
+    ///     CertBuilder::general_purpose(Some("Alice Lovelace <alice@example.org>"))
     ///         .set_creation_time(t)
     ///         .generate()?;
     /// assert_eq!(cert.primary_key().self_signatures().nth(0).unwrap()
@@ -493,6 +694,12 @@ impl CertBuilder<'_> {
     /// This method controls the set of algorithms that is used to
     /// generate the certificate's keys.
     ///
+    /// The set of cipher suites represent reasonable defaults and
+    /// combinations.  You can set a particular encryption algorithm
+    /// using [`CertBuilder::set_encryption_algorithm`], and a
+    /// particular signing algorithm using
+    /// [`CertBuilder::set_signing_algorithm`].
+    ///
     /// # Examples
     ///
     /// ```
@@ -502,16 +709,16 @@ impl CertBuilder<'_> {
     ///
     /// # fn main() -> openpgp::Result<()> {
     /// let (ecc, _) =
-    ///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///     CertBuilder::general_purpose(Some("alice@example.org"))
     ///         .set_cipher_suite(CipherSuite::Cv25519)
     ///         .generate()?;
-    /// assert_eq!(ecc.primary_key().pk_algo(), PublicKeyAlgorithm::EdDSA);
+    /// assert_eq!(ecc.primary_key().key().pk_algo(), PublicKeyAlgorithm::EdDSA);
     ///
     /// let (rsa, _) =
-    ///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///     CertBuilder::general_purpose(Some("alice@example.org"))
     ///         .set_cipher_suite(CipherSuite::RSA2k)
     ///         .generate()?;
-    /// assert_eq!(rsa.primary_key().pk_algo(), PublicKeyAlgorithm::RSAEncryptSign);
+    /// assert_eq!(rsa.primary_key().key().pk_algo(), PublicKeyAlgorithm::RSAEncryptSign);
     /// # Ok(())
     /// # }
     /// ```
@@ -524,11 +731,11 @@ impl CertBuilder<'_> {
     ///
     /// This method controls whether the certificate is exportable.
     /// If the certificate builder is configured to make a
-    /// non-exportable certificate, then all of the signatures that it
-    /// creates include the an [Exportable Certification] subpacket
+    /// non-exportable certificate, then all the signatures that it
+    /// creates include the [Exportable Certification] subpacket
     /// that is set to `false`.
     ///
-    /// [Exportable Certification]: https://datatracker.ietf.org/doc/html/rfc4880#section-5.2.3.11
+    /// [Exportable Certification]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.19
     ///
     /// # Examples
     ///
@@ -545,7 +752,7 @@ impl CertBuilder<'_> {
     ///
     /// # fn main() -> openpgp::Result<()> {
     /// let (cert, _) =
-    ///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///     CertBuilder::general_purpose(Some("alice@example.org"))
     ///         .set_exportable(false)
     ///         .generate()?;
     /// let mut exported = Vec::new();
@@ -563,6 +770,72 @@ impl CertBuilder<'_> {
         self
     }
 
+    /// Sets the version of OpenPGP to generate keys for.
+    ///
+    /// Supported are [`Profile::RFC9580`] which will generate version
+    /// 6 keys, and [`Profile::RFC4880`] which will version 4 keys.
+    /// The default is the default value of [`Profile`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use sequoia_openpgp as openpgp;
+    /// use openpgp::cert::prelude::*;
+    ///
+    /// # fn main() -> openpgp::Result<()> {
+    /// let (key, _) =
+    ///     CertBuilder::general_purpose(Some("alice@example.org"))
+    ///         .set_profile(openpgp::Profile::RFC9580)?
+    ///         .generate()?;
+    /// assert_eq!(key.primary_key().key().version(), 6);
+    ///
+    /// let (key, _) =
+    ///     CertBuilder::general_purpose(Some("bob@example.org"))
+    ///         .set_profile(openpgp::Profile::RFC4880)?
+    ///         .generate()?;
+    /// assert_eq!(key.primary_key().key().version(), 4);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_profile(mut self, profile: Profile) -> Result<Self> {
+        self.profile = profile;
+        Ok(self)
+    }
+
+    /// Sets the features the certificate will advertise.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use sequoia_openpgp as openpgp;
+    /// use openpgp::cert::prelude::*;
+    /// use openpgp::types::Features;
+    ///
+    /// # fn main() -> openpgp::Result<()> {
+    /// let (key, _) =
+    ///     CertBuilder::general_purpose(Some("alice@example.org"))
+    ///         .set_profile(openpgp::Profile::RFC9580)?
+    ///         .generate()?;
+    /// assert_eq!(key.primary_key().key().version(), 6);
+    ///
+    /// // Bob is old-school: he needs this key to work on an old
+    /// // phone.  Therefore, he doesn't want to get SEIPDv2 messages,
+    /// // which his phone doesn't handle.  He advertises support for
+    /// // SEIPDv1 only.
+    /// let (key, _) =
+    ///     CertBuilder::general_purpose(Some("bob@example.org"))
+    ///         .set_profile(openpgp::Profile::RFC4880)?
+    ///         .set_features(Features::empty().set_seipdv1())?
+    ///         .generate()?;
+    /// assert_eq!(key.primary_key().key().version(), 4);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_features(mut self, features: Features) -> Result<Self> {
+        self.features = features;
+        Ok(self)
+    }
+
     /// Adds a User ID.
     ///
     /// Adds a User ID to the certificate.  The first User ID that is
@@ -571,7 +844,7 @@ impl CertBuilder<'_> {
     /// ID flag] set.
     ///
     /// [`CertBuilder::general_purpose`]: CertBuilder::general_purpose()
-    /// [primary User ID flag]: https://tools.ietf.org/html/rfc4880#section-5.2.3.19
+    /// [primary User ID flag]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.27
     ///
     /// # Examples
     ///
@@ -585,15 +858,14 @@ impl CertBuilder<'_> {
     /// let p = &StandardPolicy::new();
     ///
     /// let (cert, rev) =
-    ///     CertBuilder::general_purpose(None,
-    ///                                  Some("Alice Lovelace <alice@example.org>"))
+    ///     CertBuilder::general_purpose(Some("Alice Lovelace <alice@example.org>"))
     ///         .add_userid("Alice Lovelace <alice@lovelace.name>")
     ///         .generate()?;
     ///
     /// assert_eq!(cert.userids().count(), 2);
     /// let mut userids = cert.with_policy(p, None)?.userids().collect::<Vec<_>>();
     /// // Sort lexicographically.
-    /// userids.sort_by(|a, b| a.value().cmp(b.value()));
+    /// userids.sort_by(|a, b| a.userid().value().cmp(b.userid().value()));
     /// assert_eq!(userids[0].userid(),
     ///            &UserID::from("Alice Lovelace <alice@example.org>"));
     /// assert_eq!(userids[1].userid(),
@@ -647,7 +919,7 @@ impl CertBuilder<'_> {
     ///   [`PersonaCertification`]: crate::types::SignatureType::PersonaCertification
     ///   [`CasualCertification`]: crate::types::SignatureType::CasualCertification
     ///   [`PositiveCertification`]: crate::types::SignatureType::PositiveCertification
-    ///   [primary User ID flag]: https://tools.ietf.org/html/rfc4880#section-5.2.3.19
+    ///   [primary User ID flag]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.27
     ///
     /// # Examples
     ///
@@ -664,7 +936,7 @@ impl CertBuilder<'_> {
     /// #
     /// let (cert, revocation_cert) =
     ///     CertBuilder::general_purpose(
-    ///         None, Some("Alice Lovelace <alice@example.org>"))
+    ///         Some("Alice Lovelace <alice@example.org>"))
     ///     .add_userid_with(
     ///         "trinity",
     ///         SignatureBuilder::new(SignatureType::CasualCertification)
@@ -676,7 +948,7 @@ impl CertBuilder<'_> {
     /// assert_eq!(cert.userids().count(), 2);
     /// let mut userids = cert.with_policy(policy, None)?.userids().collect::<Vec<_>>();
     /// // Sort lexicographically.
-    /// userids.sort_by(|a, b| a.value().cmp(b.value()));
+    /// userids.sort_by(|a, b| a.userid().value().cmp(b.userid().value()));
     /// assert_eq!(userids[0].userid(),
     ///            &UserID::from("Alice Lovelace <alice@example.org>"));
     /// assert_eq!(userids[1].userid(),
@@ -716,7 +988,7 @@ impl CertBuilder<'_> {
     /// this interface or another interface, will have the [primary
     /// User ID flag] set.
     ///
-    /// [primary User ID flag]: https://tools.ietf.org/html/rfc4880#section-5.2.3.19
+    /// [primary User ID flag]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.27
     ///
     /// # Examples
     ///
@@ -824,7 +1096,7 @@ impl CertBuilder<'_> {
     ///   [`PersonaCertification`]: crate::types::SignatureType::PersonaCertification
     ///   [`CasualCertification`]: crate::types::SignatureType::CasualCertification
     ///   [`PositiveCertification`]: crate::types::SignatureType::PositiveCertification
-    ///   [primary User ID flag]: https://tools.ietf.org/html/rfc4880#section-5.2.3.19
+    ///   [primary User ID flag]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.27
     ///
     /// # Examples
     ///
@@ -848,7 +1120,7 @@ impl CertBuilder<'_> {
     /// #   UserAttribute::new(&[Subpacket::Unknown(7, vec![7; 7].into())])?;
     /// let (cert, revocation_cert) =
     ///     CertBuilder::general_purpose(
-    ///         None, Some("Alice Lovelace <alice@example.org>"))
+    ///         Some("Alice Lovelace <alice@example.org>"))
     ///     .add_user_attribute_with(
     ///         user_attribute,
     ///         SignatureBuilder::new(SignatureType::CasualCertification)
@@ -1000,7 +1272,7 @@ impl CertBuilder<'_> {
                         None, None)
     }
 
-    /// Adds an certification-capable subkey.
+    /// Adds a certification-capable subkey.
     ///
     /// The key uses the default cipher suite (see
     /// [`CertBuilder::set_cipher_suite`]), and is not set to expire.
@@ -1135,6 +1407,8 @@ impl CertBuilder<'_> {
             flags,
             validity: validity.into(),
             ciphersuite: cs.into(),
+            for_encryption: None,
+            for_signing: None,
         }));
         self
     }
@@ -1179,7 +1453,7 @@ impl CertBuilder<'_> {
     /// # use openpgp::types::*;
     /// let (cert, revocation_cert) =
     ///     CertBuilder::general_purpose(
-    ///         None, Some("Alice Lovelace <alice@example.org>"))
+    ///         Some("Alice Lovelace <alice@example.org>"))
     ///     .add_subkey_with(
     ///         KeyFlags::empty().set_signing(), None, None,
     ///         SignatureBuilder::new(SignatureType::SubkeyBinding)
@@ -1213,6 +1487,8 @@ impl CertBuilder<'_> {
                     flags,
                     validity: validity.into(),
                     ciphersuite: cs.into(),
+                    for_encryption: None,
+                    for_signing: None,
                 }));
                 Ok(self)
             },
@@ -1243,8 +1519,7 @@ impl CertBuilder<'_> {
     /// let p = &StandardPolicy::new();
     ///
     /// let (cert, rev) =
-    ///     CertBuilder::general_purpose(None,
-    ///                                  Some("Alice Lovelace <alice@example.org>"))
+    ///     CertBuilder::general_purpose(Some("Alice Lovelace <alice@example.org>"))
     ///         .set_primary_key_flags(KeyFlags::empty().set_signing())
     ///         .generate()?;
     ///
@@ -1273,13 +1548,12 @@ impl CertBuilder<'_> {
     /// # fn main() -> Result<()> {
     /// // Make the certificate expire in 10 minutes.
     /// let (cert, rev) =
-    ///     CertBuilder::general_purpose(None,
-    ///                                  Some("Alice Lovelace <alice@example.org>"))
+    ///     CertBuilder::general_purpose(Some("Alice Lovelace <alice@example.org>"))
     ///         .set_password(Some("1234".into()))
     ///         .generate()?;
     ///
     /// for ka in cert.keys() {
-    ///     assert!(ka.has_secret());
+    ///     assert!(ka.key().has_secret());
     /// }
     /// # Ok(()) }
     /// ```
@@ -1356,10 +1630,10 @@ impl CertBuilder<'_> {
     /// let p = &StandardPolicy::new();
     ///
     /// let (alice, _) =
-    ///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///     CertBuilder::general_purpose(Some("alice@example.org"))
     ///         .generate()?;
     /// let (bob, _) =
-    ///     CertBuilder::general_purpose(None, Some("bob@example.org"))
+    ///     CertBuilder::general_purpose(Some("bob@example.org"))
     ///         .set_revocation_keys(vec![(&alice).into()])
     ///         .generate()?;
     ///
@@ -1372,6 +1646,93 @@ impl CertBuilder<'_> {
         -> Self
     {
         self.revocation_keys = Some(revocation_keys);
+        self
+    }
+
+    /// Set the algorithm used for encryption.
+    ///
+    /// This is a separate, higher-priority parameter from the [cipher
+    /// suite](CertBuilder::set_cipher_suite) parameter.  When
+    /// generating a key that will be used for signing (certification,
+    /// data signing or authentication), this parameter is first
+    /// considered.  If it is unset, then the algorithm selection
+    /// falls back to using the cipher suite parameter.  Note: if the
+    /// key flags indicate that the key should be used for both
+    /// signing and encryption, then we also fall back to the cipher
+    /// suite parameter.
+    ///
+    /// ```
+    /// use sequoia_openpgp as openpgp;
+    /// # use openpgp::Result;
+    /// use openpgp::cert::prelude::*;
+    /// # use openpgp::policy::StandardPolicy;
+    /// # use openpgp::types::PublicKeyAlgorithm;
+    /// use openpgp::types::PublicKeyAlgorithmSpecification;
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let p = &StandardPolicy::new();
+    /// let (alice, _) =
+    ///     CertBuilder::general_purpose(Some("alice@example.org"))
+    ///         .set_encryption_algorithm(PublicKeyAlgorithmSpecification::rsa(4096))
+    ///         .generate()?;
+    /// # alice
+    /// #   .with_policy(p, None).expect("valid cert")
+    /// #   .keys()
+    /// #   .for_transport_encryption()
+    /// #   .for_storage_encryption()
+    /// #   .for_each(|k| assert_eq!(k.key().pk_algo(),
+    /// #             PublicKeyAlgorithm::RSAEncryptSign));
+    /// # Ok(()) }
+    /// ```
+    pub fn set_encryption_algorithm(
+        mut self, spec: PublicKeyAlgorithmSpecification)
+        -> Self
+    {
+        self.for_encryption = Some(spec);
+        self
+    }
+
+    /// Set the algorithm used for signing.
+    ///
+    /// This is a separate, higher-priority parameter from the [cipher
+    /// suite](CertBuilder::set_cipher_suite) parameter.  When
+    /// generating a key that will be used for signing (certification,
+    /// data signing or authentication), this parameter is first
+    /// considered.  If it is unset, then the algorithm selection
+    /// falls back to using the cipher suite parameter.  Note: if the
+    /// key flags indicate that the key should be used for both
+    /// signing and encryption, then we also fall back to the cipher
+    /// suite parameter.
+    ///
+    /// ```
+    /// use sequoia_openpgp as openpgp;
+    /// # use openpgp::Result;
+    /// use openpgp::cert::prelude::*;
+    /// # use openpgp::policy::StandardPolicy;
+    /// # use openpgp::types::PublicKeyAlgorithm;
+    /// use openpgp::types::PublicKeyAlgorithmSpecification;
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let p = &StandardPolicy::new();
+    /// let (alice, _) =
+    ///     CertBuilder::general_purpose(Some("alice@example.org"))
+    ///         .set_signing_algorithm(PublicKeyAlgorithmSpecification::rsa(4096))
+    ///         .generate()?;
+    /// # alice
+    /// #   .with_policy(p, None).expect("valid cert")
+    /// #   .keys()
+    /// #   .for_signing()
+    /// #   .for_certification()
+    /// #   .for_authentication()
+    /// #   .for_each(|k| assert_eq!(k.key().pk_algo(),
+    /// #             PublicKeyAlgorithm::RSAEncryptSign));
+    /// # Ok(()) }
+    /// ```
+    pub fn set_signing_algorithm(
+        mut self, spec: PublicKeyAlgorithmSpecification)
+        -> Self
+    {
+        self.for_signing = Some(spec);
         self
     }
 
@@ -1390,11 +1751,11 @@ impl CertBuilder<'_> {
     /// let p = &StandardPolicy::new();
     ///
     /// let (alice, _) =
-    ///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+    ///     CertBuilder::general_purpose(Some("alice@example.org"))
     ///         .generate()?;
     /// # Ok(()) }
     /// ```
-    pub fn generate(self) -> Result<(Cert, Signature)> {
+    pub fn generate(mut self) -> Result<(Cert, Signature)> {
         use crate::Packet;
         use crate::types::ReasonForRevocation;
 
@@ -1414,7 +1775,9 @@ impl CertBuilder<'_> {
             Packet::SecretKey({
                 let mut primary = primary.clone();
                 if let Some(ref password) = self.password {
-                    primary.secret_mut().encrypt_in_place(password)?;
+                    let (k, mut secret) = primary.take_secret();
+                    secret.encrypt_in_place(&k, password)?;
+                    primary = k.add_secret(secret).0;
                 }
                 primary
             }),
@@ -1440,12 +1803,12 @@ impl CertBuilder<'_> {
         let mut emitted_primary_user_thing = false;
 
         // Sign UserIDs.
-        for (template, uid) in self.userids.into_iter() {
+        for (template, uid) in std::mem::take(&mut self.userids).into_iter() {
             let sig = template.unwrap_or_else(
                 || SignatureBuilder::new(SignatureType::PositiveCertification));
             let sig = Self::signature_common(sig, creation_time,
                                              self.exportable)?;
-            let mut sig = Self::add_primary_key_metadata(sig, &self.primary)?;
+            let mut sig = self.add_primary_key_metadata(sig)?;
 
             // Make sure we mark exactly one User ID or Attribute as
             // primary.
@@ -1471,12 +1834,12 @@ impl CertBuilder<'_> {
         }
 
         // Sign UserAttributes.
-        for (template, ua) in self.user_attributes.into_iter() {
+        for (template, ua) in std::mem::take(&mut self.user_attributes) {
             let sig = template.unwrap_or_else(
                 || SignatureBuilder::new(SignatureType::PositiveCertification));
             let sig = Self::signature_common(
                 sig, creation_time, self.exportable)?;
-            let mut sig = Self::add_primary_key_metadata(sig, &self.primary)?;
+            let mut sig = self.add_primary_key_metadata(sig)?;
 
             // Make sure we mark exactly one User ID or Attribute as
             // primary.
@@ -1504,9 +1867,43 @@ impl CertBuilder<'_> {
         // Sign subkeys.
         for (template, blueprint) in self.subkeys {
             let flags = &blueprint.flags;
-            let mut subkey = blueprint.ciphersuite
-                .unwrap_or(self.ciphersuite)
-                .generate_key(flags)?;
+
+            let for_signing = flags.for_signing()
+                || flags.for_certification()
+                || flags.for_authentication();
+            let for_encryption = flags.for_transport_encryption()
+                || flags.for_storage_encryption();
+
+            let subkey = match (for_signing, for_encryption) {
+                (true, false) => if let Some(spec) = blueprint.for_signing {
+                    spec.generate_key_for(self.profile, flags)?
+                } else if let Some(ciphersuite) = blueprint.ciphersuite {
+                    ciphersuite.generate_key(flags, self.profile)?
+                } else if let Some(ref spec) = self.for_signing {
+                    spec.generate_key_for(self.profile, flags)?
+                } else {
+                    self.ciphersuite.generate_key(flags, self.profile)?
+                },
+                (false, true) => if let Some(spec) = blueprint.for_encryption {
+                    spec.generate_key_for(self.profile, flags)?
+                } else if let Some(ciphersuite) = blueprint.ciphersuite {
+                    ciphersuite.generate_key(flags, self.profile)?
+                } else if let Some(ref spec) = self.for_encryption {
+                    spec.generate_key_for(self.profile, flags)?
+                } else {
+                    self.ciphersuite.generate_key(flags, self.profile)?
+                },
+                (_, _) => {
+                    // Either the key should be used for encryption
+                    // and signing or neither.  In either case, fall
+                    // back to the ciphersuite parameter.
+                    blueprint.ciphersuite
+                        .unwrap_or(self.ciphersuite)
+                        .generate_key(flags, self.profile)?
+                }
+            };
+
+            let mut subkey = subkey.role_into_subordinate();
             subkey.set_creation_time(creation_time)?;
 
             let sig = template.unwrap_or_else(
@@ -1535,14 +1932,16 @@ impl CertBuilder<'_> {
             let signature = subkey.bind(&mut signer, &cert, builder)?;
 
             if let Some(ref password) = self.password {
-                subkey.secret_mut().encrypt_in_place(password)?;
+                let (k, mut secret) = subkey.take_secret();
+                secret.encrypt_in_place(&k, password)?;
+                subkey = k.add_secret(secret).0;
             }
             acc.push(subkey.into());
             acc.push(signature.into());
         }
 
         // Now add the new components and canonicalize once.
-        let cert = cert.insert_packets(acc)?;
+        let cert = cert.insert_packets(acc)?.0;
 
         let revocation = CertRevocationBuilder::new()
             .set_signature_creation_time(creation_time)?
@@ -1561,17 +1960,27 @@ impl CertBuilder<'_> {
     fn primary_key(&self, creation_time: std::time::SystemTime)
         -> Result<(KeySecretKey, Signature, Box<dyn Signer>)>
     {
-        let mut key = self.primary.ciphersuite
-            .unwrap_or(self.ciphersuite)
-            .generate_key(KeyFlags::empty().set_certification())?;
+        let key_flags = KeyFlags::empty().set_certification();
+        let key = if let Some(algo) = self.primary.for_signing.as_ref() {
+            algo.generate_key_for(self.profile, key_flags)?
+        } else if let Some(ciphersuite) = self.primary.ciphersuite {
+            ciphersuite.generate_key(key_flags, self.profile)?
+        } else if let Some(algo) = self.for_signing.as_ref() {
+            algo.generate_key_for(self.profile, key_flags)?
+        } else {
+            self.ciphersuite.generate_key(key_flags, self.profile)?
+        };
+        let mut key = key.role_into_primary();
         key.set_creation_time(creation_time)?;
         let sig = SignatureBuilder::new(SignatureType::DirectKey);
         let sig = Self::signature_common(
             sig, creation_time, self.exportable)?;
-        let mut sig = Self::add_primary_key_metadata(sig, &self.primary)?;
+        let mut sig = self.add_primary_key_metadata(sig)?;
 
         if let Some(ref revocation_keys) = self.revocation_keys {
-            sig = sig.set_revocation_key(revocation_keys.clone())?;
+            for k in revocation_keys.into_iter().cloned() {
+                sig = sig.add_revocation_key(k)?;
+            }
         }
 
         let mut signer = key.clone().into_keypair()
@@ -1599,14 +2008,14 @@ impl CertBuilder<'_> {
 
 
     /// Adds primary key metadata to the signature.
-    fn add_primary_key_metadata(builder: SignatureBuilder,
-                                primary: &KeyBlueprint)
+    fn add_primary_key_metadata(&self,
+                                builder: SignatureBuilder)
                                 -> Result<SignatureBuilder>
     {
         builder
-            .set_features(Features::sequoia())?
-            .set_key_flags(primary.flags.clone())?
-            .set_key_validity_period(primary.validity)?
+            .set_features(self.features.clone())?
+            .set_key_flags(self.primary.flags.clone())?
+            .set_key_validity_period(self.primary.validity)?
             .set_preferred_hash_algorithms(vec![
                 HashAlgorithm::SHA512,
                 HashAlgorithm::SHA256,
@@ -1624,11 +2033,14 @@ mod tests {
 
     use super::*;
     use crate::Fingerprint;
+    use crate::crypto::mpi::PublicKey;
     use crate::packet::signature::subpacket::{SubpacketTag, SubpacketValue};
+    use crate::types::Curve;
     use crate::types::PublicKeyAlgorithm;
     use crate::parse::Parse;
     use crate::policy::StandardPolicy as P;
     use crate::serialize::Serialize;
+    use crate::types::PublicKeyAlgorithmSpecification;
 
     #[test]
     fn all_opts() {
@@ -1644,7 +2056,7 @@ mod tests {
             .generate().unwrap();
 
         let mut userids = cert.userids().with_policy(p, None)
-            .map(|u| String::from_utf8_lossy(u.userid().value()).into_owned())
+            .map(|u| u.userid().to_string())
             .collect::<Vec<String>>();
         userids.sort();
 
@@ -1681,17 +2093,17 @@ mod tests {
             .set_cipher_suite(CipherSuite::RSA3k)
             .set_cipher_suite(CipherSuite::Cv25519)
             .generate().unwrap();
-        assert_eq!(cert1.primary_key().pk_algo(), PublicKeyAlgorithm::EdDSA);
+        assert_eq!(cert1.primary_key().key().pk_algo(), PublicKeyAlgorithm::EdDSA);
 
         let (cert2, _) = CertBuilder::new()
-            .set_cipher_suite(CipherSuite::RSA3k)
+            .set_cipher_suite(CipherSuite::P256)
             .add_userid("test2@example.com")
             .add_transport_encryption_subkey()
             .generate().unwrap();
-        assert_eq!(cert2.primary_key().pk_algo(),
-                   PublicKeyAlgorithm::RSAEncryptSign);
+        assert_eq!(cert2.primary_key().key().pk_algo(),
+                   PublicKeyAlgorithm::ECDSA);
         assert_eq!(cert2.subkeys().next().unwrap().key().pk_algo(),
-                   PublicKeyAlgorithm::RSAEncryptSign);
+                   PublicKeyAlgorithm::ECDH);
     }
 
     #[test]
@@ -1700,7 +2112,7 @@ mod tests {
         let (cert1, _) = CertBuilder::new()
             .add_userid("test2@example.com")
             .generate().unwrap();
-        assert_eq!(cert1.primary_key().pk_algo(),
+        assert_eq!(cert1.primary_key().key().pk_algo(),
                    PublicKeyAlgorithm::EdDSA);
         assert!(cert1.subkeys().next().is_none());
         assert!(cert1.with_policy(p, None).unwrap().primary_userid().unwrap()
@@ -1727,7 +2139,7 @@ mod tests {
             .add_subkey(KeyFlags::empty().set_certification(), None, None)
             .generate().unwrap();
         let sig_pkts = cert1.subkeys().next().unwrap().bundle()
-            .self_signatures2().next().unwrap().hashed_area();
+            .self_signatures().next().unwrap().hashed_area();
 
         match sig_pkts.subpacket(SubpacketTag::KeyFlags).unwrap().value() {
             SubpacketValue::KeyFlags(ref ks) => assert!(ks.for_certification()),
@@ -1747,7 +2159,7 @@ mod tests {
         assert_eq!(cert.revocation_status(p, None),
                    RevocationStatus::NotAsFarAsWeKnow);
 
-        let cert = cert.insert_packets(revocation.clone()).unwrap();
+        let cert = cert.insert_packets(revocation.clone()).unwrap().0;
         assert_eq!(cert.revocation_status(p, None),
                    RevocationStatus::Revoked(vec![ &revocation ]));
     }
@@ -1772,19 +2184,20 @@ mod tests {
             .set_cipher_suite(CipherSuite::Cv25519)
             .set_password(Some(String::from("streng geheim").into()))
             .generate().unwrap();
-        assert!(cert.primary_key().optional_secret().unwrap().is_encrypted());
+        assert!(cert.primary_key().key().optional_secret().unwrap().is_encrypted());
     }
 
     #[test]
     fn all_ciphersuites() {
-        use self::CipherSuite::*;
-
-        for cs in vec![Cv25519, RSA3k, P256, P384, P521, RSA2k, RSA4k]
+        for cs in CipherSuite::variants()
             .into_iter().filter(|cs| cs.is_supported().is_ok())
         {
-            assert!(CertBuilder::new()
+            CertBuilder::new()
+                .set_profile(crate::Profile::RFC9580).unwrap()
                 .set_cipher_suite(cs)
-                .generate().is_ok());
+                .add_transport_encryption_subkey()
+                .generate()
+                .unwrap();
         }
     }
 
@@ -1805,7 +2218,7 @@ mod tests {
             .generate().unwrap();
 
         let key = cert.primary_key().key();
-        let sig = &cert.primary_key().bundle().self_signatures2().next().unwrap();
+        let sig = &cert.primary_key().bundle().self_signatures().next().unwrap();
         assert!(sig.key_alive(key, now).is_ok());
         assert!(sig.key_alive(key, now + 590 * s).is_ok());
         assert!(! sig.key_alive(key, now + 610 * s).is_ok());
@@ -1835,7 +2248,7 @@ mod tests {
             .add_signing_subkey()
             .generate().unwrap();
 
-        assert_eq!(cert.primary_key().creation_time(), UNIX_EPOCH);
+        assert_eq!(cert.primary_key().key().creation_time(), UNIX_EPOCH);
         assert_eq!(cert.primary_key().with_policy(p, None).unwrap()
                    .binding_signature()
                    .signature_creation_time().unwrap(), UNIX_EPOCH);
@@ -1878,12 +2291,12 @@ mod tests {
         ];
 
         let (cert,_)
-            = CertBuilder::general_purpose(None, Some("alice@example.org"))
+            = CertBuilder::general_purpose(Some("alice@example.org"))
             .set_revocation_keys(revokers.clone())
             .generate()?;
         let cert = cert.with_policy(p, None)?;
 
-        assert_eq!(cert.revocation_keys(None).collect::<HashSet<_>>(),
+        assert_eq!(cert.revocation_keys().collect::<HashSet<_>>(),
                    revokers.iter().collect::<HashSet<_>>());
 
         // Do it again, with a key that has no User IDs.
@@ -1893,7 +2306,7 @@ mod tests {
         let cert = cert.with_policy(p, None)?;
         assert!(cert.primary_userid().is_err());
 
-        assert_eq!(cert.revocation_keys(None).collect::<HashSet<_>>(),
+        assert_eq!(cert.revocation_keys().collect::<HashSet<_>>(),
                    revokers.iter().collect::<HashSet<_>>());
 
         // The designated revokers on all signatures should be
@@ -1907,15 +2320,16 @@ mod tests {
 
         // Add a newer direct key signature.
         use crate::crypto::hash::Hash;
-        let mut hash = HashAlgorithm::SHA512.context()?;
-        cert.primary_key().hash(&mut hash);
         let mut primary_signer =
             cert.primary_key().key().clone().parts_into_secret()?
             .into_keypair()?;
+        let mut hash = HashAlgorithm::SHA512.context()?
+            .for_signature(primary_signer.public().version());
+        cert.primary_key().key().hash(&mut hash)?;
         let sig = signature::SignatureBuilder::new(SignatureType::DirectKey)
             .set_signature_creation_time(then)?
             .sign_hash(&mut primary_signer, hash)?;
-        let cert = cert.insert_packets(sig)?;
+        let cert = cert.insert_packets(sig)?.0;
 
         assert!(cert.with_policy(p, then)?.primary_userid().is_err());
         assert_eq!(cert.revocation_keys(p).collect::<HashSet<_>>(),
@@ -1928,7 +2342,7 @@ mod tests {
     #[test]
     fn primary_user_things() -> Result<()> {
         fn count_primary_user_things(c: Cert) -> usize {
-            c.into_packets2().map(|p| match p {
+            c.into_packets().map(|p| match p {
                 Packet::Signature(s) if s.primary_userid().unwrap_or(false)
                     => 1,
                 _ => 0,
@@ -2004,7 +2418,7 @@ mod tests {
                 SignatureBuilder::new(positive).set_primary_userid(true)?)?
             .generate()?;
         let vc = c.with_policy(p, None)?;
-        assert_eq!(vc.primary_userid()?.value(), b"bar");
+        assert_eq!(vc.primary_userid()?.userid().value(), b"bar");
         assert_eq!(count_primary_user_things(c), 1);
 
         Ok(())
@@ -2016,12 +2430,12 @@ mod tests {
         // nothing is exported.
 
         let (cert, _) =
-            CertBuilder::general_purpose(None, Some("alice@example.org"))
+            CertBuilder::general_purpose(Some("alice@example.org"))
             .set_exportable(false)
             .generate()?;
 
         let (bob, _) =
-            CertBuilder::general_purpose(None, Some("bob@example.org"))
+            CertBuilder::general_purpose(Some("bob@example.org"))
             .generate()?;
 
         // Have Bob certify Alice's primary User ID with an exportable
@@ -2030,10 +2444,11 @@ mod tests {
         let mut keypair = bob.primary_key().key().clone()
             .parts_into_secret()?.into_keypair()?;
         let certification = cert.userids().nth(0).unwrap()
+            .userid()
             .certify(&mut keypair, &cert,
                      SignatureType::PositiveCertification,
                      None, None)?;
-        let cert = cert.insert_packets(certification)?;
+        let cert = cert.insert_packets(certification)?.0;
 
         macro_rules! check {
             ($cert: expr, $export: ident, $expected: expr) => {
@@ -2070,15 +2485,16 @@ mod tests {
         check!(cert.as_tsk().armored(), export, 0);
         check!(cert.as_tsk().armored(), serialize, 1);
 
-        // Have Alice add a exportable self signature.  Now her's
+        // Have Alice add an exportable self signature.  Now her
         // certificate should be exportable.
         let mut keypair = cert.primary_key().key().clone()
             .parts_into_secret()?.into_keypair()?;
         let certification = cert.userids().nth(0).unwrap()
+            .userid()
             .certify(&mut keypair, &cert,
                      SignatureType::PositiveCertification,
                      None, None)?;
-        let cert = cert.insert_packets(certification)?;
+        let cert = cert.insert_packets(certification)?.0;
 
         macro_rules! check {
             ($cert: expr, $export: ident, $expected: expr) => {
@@ -2116,5 +2532,251 @@ mod tests {
         check!(cert.as_tsk().armored(), serialize, 1);
 
         Ok(())
+    }
+
+    #[test]
+    fn check_algos() {
+        for (cipher_suite, profile, algos, curves) in [
+            (CipherSuite::Cv25519,
+             Profile::RFC4880,
+             &[ PublicKeyAlgorithm::EdDSA, PublicKeyAlgorithm::ECDH ][..],
+             &[ Curve::Ed25519, Curve::Cv25519, ][..]),
+            (CipherSuite::Cv25519,
+             Profile::RFC9580,
+             &[ PublicKeyAlgorithm::Ed25519, PublicKeyAlgorithm::X25519 ],
+             &[]),
+
+            (CipherSuite::Cv448,
+             Profile::RFC4880,
+             &[ PublicKeyAlgorithm::Ed448, PublicKeyAlgorithm::X448 ],
+             &[]),
+            (CipherSuite::Cv448,
+             Profile::RFC9580,
+             &[ PublicKeyAlgorithm::Ed448, PublicKeyAlgorithm::X448 ],
+             &[]),
+
+            (CipherSuite::RSA2k,
+             Profile::RFC4880,
+             &[ PublicKeyAlgorithm::RSAEncryptSign ],
+             &[]),
+            (CipherSuite::RSA2k,
+             Profile::RFC9580,
+             &[ PublicKeyAlgorithm::RSAEncryptSign ],
+             &[]),
+
+            (CipherSuite::RSA3k,
+             Profile::RFC4880,
+             &[ PublicKeyAlgorithm::RSAEncryptSign ],
+             &[]),
+            (CipherSuite::RSA3k,
+             Profile::RFC9580,
+             &[ PublicKeyAlgorithm::RSAEncryptSign ],
+             &[]),
+
+            (CipherSuite::RSA4k,
+             Profile::RFC4880,
+             &[ PublicKeyAlgorithm::RSAEncryptSign ],
+             &[]),
+            (CipherSuite::RSA4k,
+             Profile::RFC9580,
+             &[ PublicKeyAlgorithm::RSAEncryptSign ],
+             &[]),
+
+            (CipherSuite::P256,
+             Profile::RFC4880,
+             &[ PublicKeyAlgorithm::ECDSA, PublicKeyAlgorithm::ECDH ],
+             &[ Curve::NistP256 ]),
+            (CipherSuite::P256,
+             Profile::RFC9580,
+             &[ PublicKeyAlgorithm::ECDSA, PublicKeyAlgorithm::ECDH ],
+             &[ Curve::NistP256 ]),
+
+            (CipherSuite::P384,
+             Profile::RFC4880,
+             &[ PublicKeyAlgorithm::ECDSA, PublicKeyAlgorithm::ECDH ],
+             &[ Curve::NistP384 ]),
+            (CipherSuite::P384,
+             Profile::RFC9580,
+             &[ PublicKeyAlgorithm::ECDSA, PublicKeyAlgorithm::ECDH ],
+             &[ Curve::NistP384 ]),
+
+            (CipherSuite::P521,
+             Profile::RFC4880,
+             &[ PublicKeyAlgorithm::ECDSA, PublicKeyAlgorithm::ECDH ],
+             &[ Curve::NistP521 ]),
+            (CipherSuite::P521,
+             Profile::RFC9580,
+             &[ PublicKeyAlgorithm::ECDSA, PublicKeyAlgorithm::ECDH ],
+             &[ Curve::NistP521 ]),
+        ]
+        {
+            eprintln!("Testing that generating {:?}, {:?} results in \
+                       algorithms: {}; curves: {}",
+                      cipher_suite, profile,
+                      algos
+                          .iter()
+                          .map(|a| a.to_string())
+                          .collect::<Vec<_>>()
+                          .join(", "),
+                      if curves.is_empty() {
+                          "none".to_string()
+                      } else {
+                          curves
+                              .iter()
+                              .map(|a| a.to_string())
+                              .collect::<Vec<_>>()
+                              .join(", ")
+                      });
+
+            if let Err(err) = cipher_suite.is_supported() {
+                eprintln!("Skipping, cipher suite is not supported: {}", err);
+                continue;
+            }
+
+            let (cert, _) = CertBuilder::general_purpose(Some("x@example.org"))
+                .set_cipher_suite(cipher_suite)
+                .set_profile(profile)
+                .expect("Profile is supported")
+                .generate()
+                .expect("Cipher suite is supported");
+
+            let mut algos_got = cert.keys()
+                .map(|ka| ka.key().pk_algo())
+                .collect::<Vec<_>>();
+            algos_got.sort();
+            algos_got.dedup();
+
+            let mut algos_expected = algos.to_vec();
+            algos_expected.sort();
+
+            assert_eq!(&algos_expected, &algos_got,
+                       "\n\
+                        algos expected: {}\n\
+                        algos got:      {}",
+                       algos_expected
+                           .iter()
+                           .map(|a| a.to_string())
+                           .collect::<Vec<_>>()
+                           .join(", "),
+                       algos_got
+                           .iter()
+                           .map(|a| a.to_string())
+                           .collect::<Vec<_>>()
+                           .join(", "));
+
+
+            let mut curves_got = cert.keys()
+                .filter_map(|ka| match ka.key().mpis() {
+                    PublicKey::EdDSA { curve, .. }
+                    | PublicKey::ECDSA { curve, .. }
+                    | PublicKey::ECDH { curve, .. } =>
+                    {
+                        Some(curve.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            curves_got.sort();
+            curves_got.dedup();
+
+            let mut curves_expected = curves.to_vec();
+            curves_expected.sort();
+
+            assert_eq!(&curves_expected, &curves_got,
+                       "\n\
+                        curves expected: {}\n\
+                        curves got:      {}",
+                       if curves_expected.is_empty() {
+                           "(none)".to_string()
+                       } else {
+                           curves_expected
+                               .iter()
+                               .map(|a| a.to_string())
+                               .collect::<Vec<_>>()
+                               .join(", ")
+                       },
+                       if curves_got.is_empty() {
+                           "(none)".to_string()
+                       } else {
+                           curves_got
+                               .iter()
+                               .map(|a| a.to_string())
+                               .collect::<Vec<_>>()
+                               .join(", ")
+                       });
+        }
+    }
+
+    #[test]
+    fn for_encryption_for_signing() {
+        // Override the algorithm using `PublicKeyAlgorithmSpecification`s..
+        let p = &P::new();
+
+        // Try a few combinations.
+        let rsa = PublicKeyAlgorithmSpecification::rsa(2048);
+        let nist_signing = PublicKeyAlgorithmSpecification::nistp256_for_signing();
+        let ed25519 = PublicKeyAlgorithmSpecification::ed25519();
+
+        let cv25519 = PublicKeyAlgorithmSpecification::legacy_cv25519();
+        let bp_encryption = PublicKeyAlgorithmSpecification::brainpoolp256_for_encryption();
+
+        for signing in [ rsa.clone(), nist_signing.clone(), ed25519.clone() ] {
+            for encryption in [ rsa.clone(), cv25519.clone(), bp_encryption.clone() ] {
+                eprintln!("Testing {:?} and {:?}", signing, encryption);
+                if ! signing.is_supported() {
+                    eprintln!("Skipping, {:?} is not supported", signing);
+                    continue;
+                }
+                if ! encryption.is_supported() {
+                    eprintln!("Skipping, {:?} is not supported", signing);
+                    continue;
+                }
+
+                let (cert, _) = CertBuilder::general_purpose(Some("alice@example.org"))
+                    .set_encryption_algorithm(encryption.clone())
+                    .set_signing_algorithm(signing.clone())
+                    // Add some extra subkeys.
+                    .add_signing_subkey()
+                    .add_transport_encryption_subkey()
+                    .generate()
+                    .expect("can create key");
+
+                cert
+                    .with_policy(p, None).expect("valid cert")
+                    .keys()
+                    .for_each(|k| {
+                        let flags = k.key_flags().expect("non-empty key flags");
+
+                        let for_signing = flags.for_signing()
+                            || flags.for_certification()
+                            || flags.for_authentication();
+                        let for_encryption = flags.for_transport_encryption()
+                            || flags.for_storage_encryption();
+
+                        // One or the other, but not both.
+                        assert_eq!(for_signing, ! for_encryption);
+
+                        if for_signing {
+                            assert_eq!(k.key().pk_algo(),
+                                       signing.pk_algo());
+                        } else {
+                            assert_eq!(k.key().pk_algo(),
+                                       encryption.pk_algo());
+                        }
+                    })
+            }
+        }
+
+        CertBuilder::general_purpose(Some("alice@example.org"))
+            .set_encryption_algorithm(cv25519.clone())
+            .set_signing_algorithm(cv25519.clone())
+            .generate()
+            .expect_err("can't use encryption algorithm for signing keys");
+
+        CertBuilder::general_purpose(Some("alice@example.org"))
+            .set_encryption_algorithm(ed25519.clone())
+            .set_signing_algorithm(ed25519.clone())
+            .generate()
+            .expect_err("can't use signing algorithm for encryption keys");
     }
 }

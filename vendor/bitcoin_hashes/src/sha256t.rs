@@ -1,28 +1,19 @@
-// Bitcoin Hashes Library
-// Written in 2019 by
-//   The rust-bitcoin developers.
-//
-// To the extent possible under law, the author(s) have dedicated all
-// copyright and related and neighboring rights to this software to
-// the public domain worldwide. This software is distributed without
-// any warranty.
-//
-// You should have received a copy of the CC0 Public Domain Dedication
-// along with this software.
-// If not, see <http://creativecommons.org/publicdomain/zero/1.0/>.
-//
+// SPDX-License-Identifier: CC0-1.0
 
 //! SHA256t implementation (tagged SHA256).
 //!
 
-use core::{cmp, str};
-#[cfg(feature = "serde")] use core::fmt;
 use core::marker::PhantomData;
 use core::ops::Index;
 use core::slice::SliceIndex;
+use core::{cmp, str};
 
-use crate::{Error, hex, sha256};
-#[cfg(feature="serde")] use crate::Hash as _;
+#[cfg(feature = "schemars")]
+use alloc::{borrow::ToOwned, boxed::Box, string::String};
+
+use crate::{sha256, FromSliceError};
+
+type HashEngine = sha256::HashEngine;
 
 /// Trait representing a tag that can be used as a context for SHA256t hashes.
 pub trait Tag {
@@ -31,31 +22,40 @@ pub trait Tag {
 }
 
 /// Output of the SHA256t hash function.
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[repr(transparent)]
-pub struct Hash<T: Tag>(
-    #[cfg_attr(feature = "schemars", schemars(schema_with = "crate::util::json_hex_string::len_32"))]
-    [u8; 32],
-    #[cfg_attr(feature = "schemars", schemars(skip))]
-    PhantomData<T>
-);
+pub struct Hash<T: Tag>([u8; 32], PhantomData<T>);
+
+#[cfg(feature = "schemars")]
+impl<T: Tag> schemars::JsonSchema for Hash<T> {
+    fn schema_name() -> String { "Hash".to_owned() }
+
+    fn json_schema(gen: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        let mut schema: schemars::schema::SchemaObject = <String>::json_schema(gen).into();
+        schema.string = Some(Box::new(schemars::schema::StringValidation {
+            max_length: Some(32 * 2),
+            min_length: Some(32 * 2),
+            pattern: Some("[0-9a-fA-F]+".to_owned()),
+        }));
+        schema.into()
+    }
+}
+
+impl<T: Tag> Hash<T> {
+    fn internal_new(arr: [u8; 32]) -> Self { Hash(arr, Default::default()) }
+
+    fn internal_engine() -> HashEngine { T::engine() }
+}
 
 impl<T: Tag> Copy for Hash<T> {}
 impl<T: Tag> Clone for Hash<T> {
-    fn clone(&self) -> Self {
-        Hash(self.0, self.1)
-    }
+    fn clone(&self) -> Self { *self }
 }
 impl<T: Tag> PartialEq for Hash<T> {
-    fn eq(&self, other: &Hash<T>) -> bool {
-        self.0 == other.0
-    }
+    fn eq(&self, other: &Hash<T>) -> bool { self.0 == other.0 }
 }
 impl<T: Tag> Eq for Hash<T> {}
 impl<T: Tag> Default for Hash<T> {
-    fn default() -> Self {
-        Hash([0; 32], PhantomData)
-    }
+    fn default() -> Self { Hash([0; 32], PhantomData) }
 }
 impl<T: Tag> PartialOrd for Hash<T> {
     fn partial_cmp(&self, other: &Hash<T>) -> Option<cmp::Ordering> {
@@ -63,235 +63,174 @@ impl<T: Tag> PartialOrd for Hash<T> {
     }
 }
 impl<T: Tag> Ord for Hash<T> {
-    fn cmp(&self, other: &Hash<T>) -> cmp::Ordering {
-        cmp::Ord::cmp(&self.0, &other.0)
-    }
+    fn cmp(&self, other: &Hash<T>) -> cmp::Ordering { cmp::Ord::cmp(&self.0, &other.0) }
 }
 impl<T: Tag> core::hash::Hash for Hash<T> {
-    fn hash<H: core::hash::Hasher>(&self, h: &mut H) {
-        self.0.hash(h)
-    }
+    fn hash<H: core::hash::Hasher>(&self, h: &mut H) { self.0.hash(h) }
 }
 
-impl<T: Tag> str::FromStr for Hash<T> {
-    type Err = hex::Error;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        hex::FromHex::from_hex(s)
-    }
-}
+crate::internal_macros::hash_trait_impls!(256, true, T: Tag);
 
-hex_fmt_impl!(Debug, Hash, T:Tag);
-hex_fmt_impl!(Display, Hash, T:Tag);
-hex_fmt_impl!(LowerHex, Hash, T:Tag);
-borrow_slice_impl!(Hash, T:Tag);
+fn from_engine<T: Tag>(e: sha256::HashEngine) -> Hash<T> {
+    use crate::Hash as _;
 
-impl<I: SliceIndex<[u8]>, T: Tag> Index<I> for Hash<T> {
-    type Output = I::Output;
-
-    #[inline]
-    fn index(&self, index: I) -> &Self::Output {
-        &self.0[index]
-    }
-}
-
-impl<T: Tag> crate::Hash for Hash<T> {
-    type Engine = sha256::HashEngine;
-    type Inner = [u8; 32];
-
-    fn engine() -> sha256::HashEngine {
-        T::engine()
-    }
-
-    fn from_engine(e: sha256::HashEngine) -> Hash<T> {
-        Hash::from_inner(sha256::Hash::from_engine(e).into_inner())
-    }
-
-    const LEN: usize = 32;
-
-    fn from_slice(sl: &[u8]) -> Result<Hash<T>, Error> {
-        if sl.len() != 32 {
-            Err(Error::InvalidLength(Self::LEN, sl.len()))
-        } else {
-            let mut ret = [0; 32];
-            ret.copy_from_slice(sl);
-            Ok(Hash::from_inner(ret))
-        }
-    }
-
-    // NOTE! If this is changed, please make sure the serde serialization is still correct.
-    const DISPLAY_BACKWARD: bool = true;
-
-    fn into_inner(self) -> Self::Inner {
-        self.0
-    }
-
-    fn as_inner(&self) -> &Self::Inner {
-        &self.0
-    }
-
-    fn from_inner(inner: Self::Inner) -> Self {
-        Hash(inner, PhantomData)
-    }
-
-    fn all_zeros() -> Self {
-        Hash([0x00; 32], PhantomData)
-    }
+    Hash::from_byte_array(sha256::Hash::from_engine(e).to_byte_array())
 }
 
 /// Macro used to define a newtype tagged hash.
-/// It creates two public types:
-/// - a sha256t::Tag struct,
-/// - a sha256t::Hash type alias.
+///
+/// This macro creates two types:
+///
+/// * a tag struct
+/// * a hash wrapper
+///
+/// The syntax is:
+///
+/// ```
+/// # use bitcoin_hashes::sha256t_hash_newtype;
+/// sha256t_hash_newtype! {
+///     /// Optional documentation details here.
+///     /// Summary is always generated.
+///     pub struct FooTag = hash_str("foo");
+///
+///     /// A foo hash.
+///     // Direction works just like in case of hash_newtype! macro.
+///     #[hash_newtype(forward)]
+///     pub struct FooHash(_);
+/// }
+/// ```
+///
+/// The structs must be defined in this order - tag first, then hash type. `hash_str` marker
+/// says the midstate should be generated by hashing the supplied string in a way described in
+/// BIP-341. Alternatively, you can supply `hash_bytes` to hash raw bytes. If you have the midstate
+/// already pre-computed and prefer **compiler** performance to readability you may use
+/// `raw(MIDSTATE_BYTES, HASHED_BYTES_LENGTH)` instead.
+///
+/// Both visibility modifiers and attributes are optional and passed to inner structs (excluding
+/// `#[hash_newtype(...)]`). The attributes suffer same compiler performance limitations as in
+/// [`hash_newtype`] macro.
+///
+/// The macro accepts multiple inputs so you can define multiple hash newtypes in one macro call.
+/// Just make sure to enter the structs in order `Tag0`, `Hash0`, `Tag1`, `Hash1`...
+///
+/// [`hash_newtype`]: crate::hash_newtype
 #[macro_export]
 macro_rules! sha256t_hash_newtype {
-    ($newtype:ident, $tag:ident, $midstate:ident, $midstate_len:expr, $docs:meta, $reverse: expr) => {
-        sha256t_hash_newtype!($newtype, $tag, $midstate, $midstate_len, $docs, $reverse, stringify!($newtype));
-    };
-
-    ($newtype:ident, $tag:ident, $midstate:ident, $midstate_len:expr, $docs:meta, $reverse: expr, $sname:expr) => {
-        #[doc = "The tag used for ["]
-        #[doc = $sname]
-        #[doc = "]"]
-        #[derive(Copy, Clone, PartialEq, Eq, Default, PartialOrd, Ord, Hash)]
-        pub struct $tag;
+    ($($(#[$($tag_attr:tt)*])* $tag_vis:vis struct $tag:ident = $constructor:tt($($tag_value:tt)+); $(#[$($hash_attr:tt)*])* $hash_vis:vis struct $hash_name:ident($(#[$($field_attr:tt)*])* _);)+) => {
+        $(
+        $crate::sha256t_hash_newtype_tag!($tag_vis, $tag, stringify!($hash_name), $(#[$($tag_attr)*])*);
 
         impl $crate::sha256t::Tag for $tag {
+            #[inline]
             fn engine() -> $crate::sha256::HashEngine {
-                let midstate = $crate::sha256::Midstate::from_inner($midstate);
-                $crate::sha256::HashEngine::from_midstate(midstate, $midstate_len)
+                const MIDSTATE: ($crate::sha256::Midstate, usize) = $crate::sha256t_hash_newtype_tag_constructor!($constructor, $($tag_value)+);
+                #[allow(unused)]
+                const _LENGTH_CHECK: () = [(); 1][MIDSTATE.1 % 64];
+                $crate::sha256::HashEngine::from_midstate(MIDSTATE.0, MIDSTATE.1)
             }
         }
 
-        $crate::hash_newtype!($newtype, $crate::sha256t::Hash<$tag>, 32, $docs, $reverse);
+        $crate::hash_newtype! {
+            $(#[$($hash_attr)*])*
+            $hash_vis struct $hash_name($(#[$($field_attr)*])* $crate::sha256t::Hash<$tag>);
+        }
+        )+
+    }
+}
+
+// Workaround macros being unavailable in attributes.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! sha256t_hash_newtype_tag {
+    ($vis:vis, $tag:ident, $name:expr, $(#[$($attr:meta)*])*) => {
+        #[doc = "The tag used for [`"]
+        #[doc = $name]
+        #[doc = "`]\n\n"]
+        $(#[$($attr)*])*
+        #[derive(Copy, Clone, PartialEq, Eq, Default, PartialOrd, Ord, Hash)]
+        $vis struct $tag;
     };
 }
 
-#[cfg(feature = "serde")]
-impl<T: Tag> serde::Serialize for Hash<T> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        if s.is_human_readable() {
-            s.collect_str(self)
-        } else {
-            s.serialize_bytes(&self[..])
-        }
-    }
-}
-
-#[cfg(feature = "serde")]
-struct HexVisitor<T: Tag>(PhantomData<T>);
-
-#[cfg(feature = "serde")]
-impl<T: Tag> Default for HexVisitor<T> {
-    fn default() -> Self { HexVisitor(PhantomData) }
-}
-
-#[cfg(feature = "serde")]
-impl<'de, T: Tag> serde::de::Visitor<'de> for HexVisitor<T> {
-    type Value = Hash<T>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("an ASCII hex string")
-    }
-
-    fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        use core::str::FromStr;
-        if let Ok(hex) = str::from_utf8(v) {
-            Hash::<T>::from_str(hex).map_err(E::custom)
-        } else {
-            return Err(E::invalid_value(::serde::de::Unexpected::Bytes(v), &self));
-        }
-    }
-
-    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        use core::str::FromStr;
-        Hash::<T>::from_str(v).map_err(E::custom)
-    }
-}
-
-#[cfg(feature = "serde")]
-struct BytesVisitor<T: Tag>(PhantomData<T>);
-
-#[cfg(feature = "serde")]
-impl<T: Tag> Default for BytesVisitor<T> {
-    fn default() -> Self { BytesVisitor(PhantomData) }
-}
-
-#[cfg(feature = "serde")]
-impl<'de, T: Tag> serde::de::Visitor<'de> for BytesVisitor<T> {
-    type Value = Hash<T>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("a bytestring")
-    }
-
-    fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        Hash::<T>::from_slice(v).map_err(|_| {
-            // from_slice only errors on incorrect length
-            E::invalid_length(v.len(), &"32")
-        })
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de, T: Tag> serde::Deserialize<'de> for Hash<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Hash<T>, D::Error> {
-        if d.is_human_readable() {
-            d.deserialize_str(HexVisitor::<T>::default())
-        } else {
-            d.deserialize_bytes(BytesVisitor::<T>::default())
-        }
-    }
+#[doc(hidden)]
+#[macro_export]
+macro_rules! sha256t_hash_newtype_tag_constructor {
+    (hash_str, $value:expr) => {
+        ($crate::sha256::Midstate::hash_tag($value.as_bytes()), 64)
+    };
+    (hash_bytes, $value:expr) => {
+        ($crate::sha256::Midstate::hash_tag($value), 64)
+    };
+    (raw, $bytes:expr, $len:expr) => {
+        ($crate::sha256::Midstate::from_byte_array($bytes), $len)
+    };
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{sha256, sha256t};
-    #[cfg(any(feature = "std", feature = "alloc"))]
-    use crate::hex::ToHex;
-    #[cfg(any(feature = "std", feature = "alloc"))]
+    #[cfg(feature = "schemars")]
+    use alloc::{borrow::ToOwned, boxed::Box, string::String};
+
+    #[cfg(feature = "alloc")]
     use crate::Hash;
+    #[cfg(feature = "alloc")]
+    use crate::{sha256, sha256t};
 
     const TEST_MIDSTATE: [u8; 32] = [
-       156, 224, 228, 230, 124, 17, 108, 57, 56, 179, 202, 242, 195, 15, 80, 137, 211, 243,
-       147, 108, 71, 99, 110, 96, 125, 179, 62, 234, 221, 198, 240, 201,
+        156, 224, 228, 230, 124, 17, 108, 57, 56, 179, 202, 242, 195, 15, 80, 137, 211, 243, 147,
+        108, 71, 99, 110, 96, 125, 179, 62, 234, 221, 198, 240, 201,
     ];
 
+    #[cfg(feature = "alloc")]
     #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
-    #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
     pub struct TestHashTag;
 
+    #[cfg(feature = "alloc")]
     impl sha256t::Tag for TestHashTag {
         fn engine() -> sha256::HashEngine {
             // The TapRoot TapLeaf midstate.
-            let midstate = sha256::Midstate::from_inner(TEST_MIDSTATE);
+            let midstate = sha256::Midstate::from_byte_array(TEST_MIDSTATE);
             sha256::HashEngine::from_midstate(midstate, 64)
         }
     }
 
+    #[cfg(feature = "schemars")]
+    impl schemars::JsonSchema for TestHashTag {
+        fn schema_name() -> String { "Hash".to_owned() }
+
+        fn json_schema(gen: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+            let mut schema: schemars::schema::SchemaObject = <String>::json_schema(gen).into();
+            schema.string = Some(Box::new(schemars::schema::StringValidation {
+                max_length: Some(64 * 2),
+                min_length: Some(64 * 2),
+                pattern: Some("[0-9a-fA-F]+".to_owned()),
+            }));
+            schema.into()
+        }
+    }
+
     /// A hash tagged with `$name`.
-    #[cfg(any(feature = "std", feature = "alloc"))]
+    #[cfg(feature = "alloc")]
     pub type TestHash = sha256t::Hash<TestHashTag>;
 
-    sha256t_hash_newtype!(NewTypeHash, NewTypeTag, TEST_MIDSTATE, 64, doc="test hash", true);
+    sha256t_hash_newtype! {
+        /// Test detailed explanation.
+        struct NewTypeTag = raw(TEST_MIDSTATE, 64);
+
+        /// A test hash.
+        #[hash_newtype(backward)]
+        struct NewTypeHash(_);
+    }
 
     #[test]
-    #[cfg(any(feature = "std", feature = "alloc"))]
+    #[cfg(feature = "alloc")]
     fn test_sha256t() {
         assert_eq!(
-            TestHash::hash(&[0]).to_hex(),
+            TestHash::hash(&[0]).to_string(),
             "29589d5122ec666ab5b4695070b6debc63881a4f85d88d93ddc90078038213ed"
         );
         assert_eq!(
-            NewTypeHash::hash(&[0]).to_hex(),
+            NewTypeHash::hash(&[0]).to_string(),
             "29589d5122ec666ab5b4695070b6debc63881a4f85d88d93ddc90078038213ed"
         );
     }

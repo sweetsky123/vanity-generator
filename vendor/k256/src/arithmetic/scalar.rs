@@ -1,45 +1,50 @@
 //! Scalar field arithmetic.
 
-#[cfg_attr(not(target_pointer_width = "64"), path = "scalar/wide32.rs")]
-#[cfg_attr(target_pointer_width = "64", path = "scalar/wide64.rs")]
-mod wide;
-
-pub(crate) use self::wide::WideScalar;
-
-use crate::{FieldBytes, Secp256k1, WideBytes, ORDER, ORDER_HEX};
-use core::{
-    iter::{Product, Sum},
-    ops::{Add, AddAssign, Mul, MulAssign, Neg, Shr, ShrAssign, Sub, SubAssign},
-};
+use crate::{FieldBytes, NonZeroScalar, ORDER, ORDER_HEX, Secp256k1, WideBytes};
+use core::iter::{Product, Sum};
 use elliptic_curve::{
-    bigint::{prelude::*, Limb, Word, U256, U512},
-    ff::{self, Field, PrimeField},
-    ops::{Invert, Reduce, ReduceNonZero},
-    rand_core::{CryptoRngCore, RngCore},
+    Curve, Error, Generate, ScalarValue,
+    bigint::{ArrayEncoding, Limb, U256, U512, Word, cpubits, modular::Retrieve},
+    ctutils,
+    ff::{self, Field, FromUniformBytes, PrimeField},
+    ops::{
+        Add, AddAssign, Invert, Mul, MulAssign, Neg, Reduce, ReduceNonZero, Shr, ShrAssign, Sub,
+        SubAssign,
+    },
+    rand_core::{CryptoRng, TryCryptoRng, TryRng},
     scalar::{FromUintUnchecked, IsHigh},
     subtle::{
         Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeGreater, ConstantTimeLess,
         CtOption,
     },
     zeroize::DefaultIsZeroes,
-    Curve, ScalarPrimitive,
 };
+use primeorder::{FieldExt, PrimeFieldExt};
 
-#[cfg(feature = "bits")]
-use {crate::ScalarBits, elliptic_curve::group::ff::PrimeFieldBits};
+cpubits! {
+    32 => {
+        #[path = "scalar/wide32.rs"]
+        mod wide;
+    }
+    64 => {
+         #[path = "scalar/wide64.rs"]
+        mod wide;
+    }
+}
+pub(crate) use self::wide::WideScalar;
 
 #[cfg(feature = "serde")]
-use serdect::serde::{de, ser, Deserialize, Serialize};
+use serdect::serde::{Deserialize, Serialize, de, ser};
 
 #[cfg(test)]
 use num_bigint::{BigUint, ToBigUint};
 
 /// Constant representing the modulus
 /// n = FFFFFFFF FFFFFFFF FFFFFFFF FFFFFFFE BAAEDCE6 AF48A03B BFD25E8C D0364141
-const MODULUS: [Word; U256::LIMBS] = ORDER.to_words();
+const MODULUS: [Word; U256::LIMBS] = ORDER.as_ref().to_words();
 
 /// Constant representing the modulus / 2
-const FRAC_MODULUS_2: U256 = ORDER.shr_vartime(1);
+const FRAC_MODULUS_2: U256 = ORDER.as_ref().shr_vartime(1);
 
 /// Scalars are elements in the finite field modulo n.
 ///
@@ -60,8 +65,6 @@ const FRAC_MODULUS_2: U256 = ORDER.shr_vartime(1);
 ///   represents elements of prime fields and provides:
 ///   - `from_repr`/`to_repr` for converting field elements from/to big integers.
 ///   - `multiplicative_generator` and `root_of_unity` constants.
-/// - [`PrimeFieldBits`](https://docs.rs/ff/latest/ff/trait.PrimeFieldBits.html) -
-///   operations over field elements represented as bits (requires `bits` feature)
 ///
 /// Please see the documentation for the relevant traits for more information.
 ///
@@ -83,36 +86,43 @@ impl Scalar {
     pub const ONE: Self = Self(U256::ONE);
 
     /// Checks if the scalar is zero.
+    #[must_use]
     pub fn is_zero(&self) -> Choice {
-        self.0.is_zero()
+        self.0.is_zero().into()
     }
 
     /// Returns the SEC1 encoding of this scalar.
+    #[must_use]
     pub fn to_bytes(&self) -> FieldBytes {
         self.0.to_be_byte_array()
     }
 
     /// Negates the scalar.
+    #[must_use]
     pub const fn negate(&self) -> Self {
-        Self(self.0.neg_mod(&ORDER))
+        Self(self.0.neg_mod(ORDER.as_nz_ref()))
     }
 
     /// Returns self + rhs mod n.
+    #[must_use]
     pub const fn add(&self, rhs: &Self) -> Self {
-        Self(self.0.add_mod(&rhs.0, &ORDER))
+        Self(self.0.add_mod(&rhs.0, ORDER.as_nz_ref()))
     }
 
     /// Returns self - rhs mod n.
+    #[must_use]
     pub const fn sub(&self, rhs: &Self) -> Self {
-        Self(self.0.sub_mod(&rhs.0, &ORDER))
+        Self(self.0.sub_mod(&rhs.0, ORDER.as_nz_ref()))
     }
 
     /// Modulo multiplies two scalars.
+    #[must_use]
     pub fn mul(&self, rhs: &Scalar) -> Scalar {
         WideScalar::mul_wide(self, rhs).reduce()
     }
 
     /// Modulo squares the scalar.
+    #[must_use]
     pub fn square(&self) -> Self {
         self.mul(self)
     }
@@ -120,88 +130,51 @@ impl Scalar {
     /// Right shifts the scalar.
     ///
     /// Note: not constant-time with respect to the `shift` parameter.
-    pub fn shr_vartime(&self, shift: usize) -> Scalar {
-        Self(self.0.shr_vartime(shift))
+    #[must_use]
+    pub fn shr_vartime(&self, shift: u32) -> Scalar {
+        Self(self.0.unbounded_shr_vartime(shift))
     }
 
-    /// Inverts the scalar.
+    /// Returns the multiplicative inverse of self, if self is non-zero.
     pub fn invert(&self) -> CtOption<Self> {
-        // Using an addition chain from
-        // https://briansmith.org/ecc-inversion-addition-chains-01#secp256k1_scalar_inversion
-        let x_1 = *self;
-        let x_10 = self.pow2k(1);
-        let x_11 = x_10.mul(&x_1);
-        let x_101 = x_10.mul(&x_11);
-        let x_111 = x_10.mul(&x_101);
-        let x_1001 = x_10.mul(&x_111);
-        let x_1011 = x_10.mul(&x_1001);
-        let x_1101 = x_10.mul(&x_1011);
+        let inv = self.retrieve().invert_odd_mod(&ORDER);
 
-        let x6 = x_1101.pow2k(2).mul(&x_1011);
-        let x8 = x6.pow2k(2).mul(&x_11);
-        let x14 = x8.pow2k(6).mul(&x6);
-        let x28 = x14.pow2k(14).mul(&x14);
-        let x56 = x28.pow2k(28).mul(&x28);
+        CtOption::from(inv).map(Self::from_uint_unchecked)
+    }
 
-        #[rustfmt::skip]
-            let res = x56
-            .pow2k(56).mul(&x56)
-            .pow2k(14).mul(&x14)
-            .pow2k(3).mul(&x_101)
-            .pow2k(4).mul(&x_111)
-            .pow2k(4).mul(&x_101)
-            .pow2k(5).mul(&x_1011)
-            .pow2k(4).mul(&x_1011)
-            .pow2k(4).mul(&x_111)
-            .pow2k(5).mul(&x_111)
-            .pow2k(6).mul(&x_1101)
-            .pow2k(4).mul(&x_101)
-            .pow2k(3).mul(&x_111)
-            .pow2k(5).mul(&x_1001)
-            .pow2k(6).mul(&x_101)
-            .pow2k(10).mul(&x_111)
-            .pow2k(4).mul(&x_111)
-            .pow2k(9).mul(&x8)
-            .pow2k(5).mul(&x_1001)
-            .pow2k(6).mul(&x_1011)
-            .pow2k(4).mul(&x_1101)
-            .pow2k(5).mul(&x_11)
-            .pow2k(6).mul(&x_1101)
-            .pow2k(10).mul(&x_1101)
-            .pow2k(4).mul(&x_1001)
-            .pow2k(6).mul(&x_1)
-            .pow2k(8).mul(&x6);
+    /// Returns the multiplicative inverse of self in variable-time, if self is non-zero.
+    pub fn invert_vartime(&self) -> CtOption<Self> {
+        let inv = self.retrieve().invert_odd_mod_vartime(&ORDER);
 
-        CtOption::new(res, !self.is_zero())
+        CtOption::from(inv).map(Self::from_uint_unchecked)
     }
 
     /// Returns the scalar modulus as a `BigUint` object.
     #[cfg(test)]
+    #[must_use]
+    #[allow(clippy::missing_panics_doc, reason = "test")]
     pub fn modulus_as_biguint() -> BigUint {
         Self::ONE.negate().to_biguint().unwrap() + 1.to_biguint().unwrap()
     }
 
     /// Returns a (nearly) uniformly-random scalar, generated in constant time.
-    pub fn generate_biased(rng: &mut impl CryptoRngCore) -> Self {
+    pub fn generate_biased_from_rng<R: CryptoRng + ?Sized>(rng: &mut R) -> Self {
+        let Ok(scalar) = Self::try_generate_biased_from_rng(rng);
+        scalar
+    }
+
+    /// Returns a (nearly) uniformly-random scalar, generated in constant time.
+    ///
+    /// # Errors
+    /// Propagates `R::Error` on RNG failure.
+    pub fn try_generate_biased_from_rng<R: TryCryptoRng + ?Sized>(
+        rng: &mut R,
+    ) -> Result<Self, R::Error> {
         // We reduce a random 512-bit value into a 256-bit field, which results in a
         // negligible bias from the uniform distribution, but the process is constant-time.
         let mut buf = [0u8; 64];
-        rng.fill_bytes(&mut buf);
-        WideScalar::from_bytes(&buf).reduce()
-    }
-
-    /// Returns a uniformly-random scalar, generated using rejection sampling.
-    // TODO(tarcieri): make this a `CryptoRng` when `ff` allows it
-    pub fn generate_vartime(rng: &mut impl RngCore) -> Self {
-        let mut bytes = FieldBytes::default();
-
-        // TODO: pre-generate several scalars to bring the probability of non-constant-timeness down?
-        loop {
-            rng.fill_bytes(&mut bytes);
-            if let Some(scalar) = Scalar::from_repr(bytes).into() {
-                return scalar;
-            }
-        }
+        rng.try_fill_bytes(&mut buf)?;
+        Ok(WideScalar::from_bytes(&buf).reduce())
     }
 
     /// Attempts to parse the given byte array as a scalar.
@@ -209,22 +182,21 @@ impl Scalar {
     pub(crate) const fn from_bytes_unchecked(bytes: &[u8; 32]) -> Self {
         Self(U256::from_be_slice(bytes))
     }
+}
 
-    /// Raises the scalar to the power `2^k`.
-    fn pow2k(&self, k: usize) -> Self {
-        let mut x = *self;
-        for _j in 0..k {
-            x = x.square();
-        }
-        x
+impl AsRef<Scalar> for Scalar {
+    fn as_ref(&self) -> &Scalar {
+        self
     }
 }
+
+impl DefaultIsZeroes for Scalar {}
 
 impl Field for Scalar {
     const ZERO: Self = Self::ZERO;
     const ONE: Self = Self::ONE;
 
-    fn random(mut rng: impl RngCore) -> Self {
+    fn try_random<R: TryRng + ?Sized>(rng: &mut R) -> Result<Self, R::Error> {
         // Uses rejection sampling as the default random generation method,
         // which produces a uniformly random distribution of scalars.
         //
@@ -234,15 +206,21 @@ impl Field for Scalar {
         //
         // With an unbiased RNG, the probability of failing to complete after 4
         // iterations is vanishingly small.
-        Self::generate_vartime(&mut rng)
+        let mut bytes = FieldBytes::default();
+
+        // TODO: pre-generate several scalars to bring the probability of non-constant-timeness down?
+        loop {
+            rng.try_fill_bytes(&mut bytes)?;
+            if let Some(scalar) = Scalar::from_repr(bytes).into() {
+                return Ok(scalar);
+            }
+        }
     }
 
-    #[must_use]
     fn square(&self) -> Self {
         Scalar::square(self)
     }
 
-    #[must_use]
     fn double(&self) -> Self {
         self.add(self)
     }
@@ -278,7 +256,7 @@ impl Field for Scalar {
                 let squared = Self::conditional_select(&tmp, &z, tmp_is_one).square();
                 tmp = Self::conditional_select(&squared, &tmp, tmp_is_one);
                 let new_z = Self::conditional_select(&z, &squared, tmp_is_one);
-                j_less_than_v &= !j.ct_eq(&v);
+                j_less_than_v &= !ConstantTimeEq::ct_eq(&j, &v);
                 k = u32::conditional_select(&j, &k, tmp_is_one);
                 z = Self::conditional_select(&z, &new_z, j_less_than_v);
             }
@@ -298,9 +276,9 @@ impl Field for Scalar {
     }
 }
 
-impl AsRef<Scalar> for Scalar {
-    fn as_ref(&self) -> &Scalar {
-        self
+impl Generate for Scalar {
+    fn try_generate_from_rng<R: TryCryptoRng + ?Sized>(rng: &mut R) -> Result<Self, R::Error> {
+        Self::try_random(rng)
     }
 }
 
@@ -331,7 +309,10 @@ impl PrimeField for Scalar {
     /// [0, p).
     fn from_repr(bytes: FieldBytes) -> CtOption<Self> {
         let inner = U256::from_be_byte_array(bytes);
-        CtOption::new(Self(inner), inner.ct_lt(&Secp256k1::ORDER))
+        CtOption::new(
+            Self(inner),
+            ConstantTimeLess::ct_lt(&inner, &Secp256k1::ORDER),
+        )
     }
 
     fn to_repr(&self) -> FieldBytes {
@@ -339,28 +320,12 @@ impl PrimeField for Scalar {
     }
 
     fn is_odd(&self) -> Choice {
-        self.0.is_odd()
+        self.0.is_odd().into()
     }
 }
 
-#[cfg(feature = "bits")]
-impl PrimeFieldBits for Scalar {
-    #[cfg(target_pointer_width = "32")]
-    type ReprBits = [u32; 8];
-
-    #[cfg(target_pointer_width = "64")]
-    type ReprBits = [u64; 4];
-
-    fn to_le_bits(&self) -> ScalarBits {
-        self.into()
-    }
-
-    fn char_le_bits() -> ScalarBits {
-        ORDER.to_words().into()
-    }
-}
-
-impl DefaultIsZeroes for Scalar {}
+impl FieldExt for Scalar {}
+impl PrimeFieldExt for Scalar {}
 
 impl From<u32> for Scalar {
     fn from(k: u32) -> Self {
@@ -380,27 +345,54 @@ impl From<u128> for Scalar {
     }
 }
 
-impl From<ScalarPrimitive<Secp256k1>> for Scalar {
-    fn from(scalar: ScalarPrimitive<Secp256k1>) -> Scalar {
+impl FromUniformBytes<64> for Scalar {
+    fn from_uniform_bytes(bytes: &[u8; 64]) -> Self {
+        WideScalar::from_bytes(bytes).reduce()
+    }
+}
+
+impl From<NonZeroScalar> for Scalar {
+    fn from(scalar: NonZeroScalar) -> Self {
+        *scalar.as_ref()
+    }
+}
+
+impl From<&NonZeroScalar> for Scalar {
+    fn from(scalar: &NonZeroScalar) -> Self {
+        *scalar.as_ref()
+    }
+}
+
+impl From<ScalarValue<Secp256k1>> for Scalar {
+    fn from(scalar: ScalarValue<Secp256k1>) -> Scalar {
         Scalar(*scalar.as_uint())
     }
 }
 
-impl From<&ScalarPrimitive<Secp256k1>> for Scalar {
-    fn from(scalar: &ScalarPrimitive<Secp256k1>) -> Scalar {
+impl From<&ScalarValue<Secp256k1>> for Scalar {
+    fn from(scalar: &ScalarValue<Secp256k1>) -> Scalar {
         Scalar(*scalar.as_uint())
     }
 }
 
-impl From<Scalar> for ScalarPrimitive<Secp256k1> {
-    fn from(scalar: Scalar) -> ScalarPrimitive<Secp256k1> {
-        ScalarPrimitive::from(&scalar)
+impl From<Scalar> for ScalarValue<Secp256k1> {
+    fn from(scalar: Scalar) -> ScalarValue<Secp256k1> {
+        ScalarValue::from(&scalar)
     }
 }
 
-impl From<&Scalar> for ScalarPrimitive<Secp256k1> {
-    fn from(scalar: &Scalar) -> ScalarPrimitive<Secp256k1> {
-        ScalarPrimitive::new(scalar.0).unwrap()
+impl From<&Scalar> for ScalarValue<Secp256k1> {
+    fn from(scalar: &Scalar) -> ScalarValue<Secp256k1> {
+        ScalarValue::new(scalar.0).unwrap()
+    }
+}
+
+/// The constant-time alternative is available at [`NonZeroScalar::new()`].
+impl TryFrom<Scalar> for NonZeroScalar {
+    type Error = Error;
+
+    fn try_from(scalar: Scalar) -> Result<Self, Error> {
+        NonZeroScalar::new(scalar).into_option().ok_or(Error)
     }
 }
 
@@ -416,71 +408,17 @@ impl Invert for Scalar {
     type Output = CtOption<Self>;
 
     fn invert(&self) -> CtOption<Self> {
-        self.invert()
+        Scalar::invert(self)
     }
 
-    /// Fast variable-time inversion using Stein's algorithm.
-    ///
-    /// Returns none if the scalar is zero.
-    ///
-    /// <https://link.springer.com/article/10.1007/s13389-016-0135-4>
-    ///
-    /// ⚠️ WARNING!
-    ///
-    /// This method should not be used with (unblinded) secret scalars, as its
-    /// variable-time operation can potentially leak secrets through
-    /// sidechannels.
-    #[allow(non_snake_case)]
     fn invert_vartime(&self) -> CtOption<Self> {
-        let mut u = *self;
-        let mut v = Self::from_uint_unchecked(Secp256k1::ORDER);
-        let mut A = Self::ONE;
-        let mut C = Self::ZERO;
-
-        while !bool::from(u.is_zero()) {
-            // u-loop
-            while bool::from(u.is_even()) {
-                u >>= 1;
-
-                let was_odd: bool = A.is_odd().into();
-                A >>= 1;
-
-                if was_odd {
-                    A += Self::from_uint_unchecked(FRAC_MODULUS_2);
-                    A += Self::ONE;
-                }
-            }
-
-            // v-loop
-            while bool::from(v.is_even()) {
-                v >>= 1;
-
-                let was_odd: bool = C.is_odd().into();
-                C >>= 1;
-
-                if was_odd {
-                    C += Self::from_uint_unchecked(FRAC_MODULUS_2);
-                    C += Self::ONE;
-                }
-            }
-
-            // sub-step
-            if u >= v {
-                u -= &v;
-                A -= &C;
-            } else {
-                v -= &u;
-                C -= &A;
-            }
-        }
-
-        CtOption::new(C, !self.is_zero())
+        Scalar::invert_vartime(self)
     }
 }
 
 impl IsHigh for Scalar {
     fn is_high(&self) -> Choice {
-        self.0.ct_gt(&FRAC_MODULUS_2)
+        ConstantTimeGreater::ct_gt(&self.0, &FRAC_MODULUS_2)
     }
 }
 
@@ -488,7 +426,8 @@ impl Shr<usize> for Scalar {
     type Output = Self;
 
     fn shr(self, rhs: usize) -> Self::Output {
-        self.shr_vartime(rhs)
+        #[allow(clippy::cast_possible_truncation)]
+        self.shr_vartime(rhs as u32)
     }
 }
 
@@ -496,7 +435,8 @@ impl Shr<usize> for &Scalar {
     type Output = Scalar;
 
     fn shr(self, rhs: usize) -> Self::Output {
-        self.shr_vartime(rhs)
+        #[allow(clippy::cast_possible_truncation)]
+        self.shr_vartime(rhs as u32)
     }
 }
 
@@ -514,13 +454,25 @@ impl ConditionallySelectable for Scalar {
 
 impl ConstantTimeEq for Scalar {
     fn ct_eq(&self, other: &Self) -> Choice {
-        self.0.ct_eq(&(other.0))
+        ConstantTimeEq::ct_eq(&self.0, &other.0)
+    }
+}
+
+impl ctutils::CtEq for Scalar {
+    fn ct_eq(&self, other: &Self) -> ctutils::Choice {
+        ConstantTimeEq::ct_eq(self, other).into()
+    }
+}
+
+impl ctutils::CtSelect for Scalar {
+    fn ct_select(&self, other: &Self, choice: ctutils::Choice) -> Self {
+        ConditionallySelectable::conditional_select(self, other, choice.into())
     }
 }
 
 impl PartialEq for Scalar {
     fn eq(&self, other: &Self) -> bool {
-        self.ct_eq(other).into()
+        ConstantTimeEq::ct_eq(self, other).into()
     }
 }
 
@@ -647,6 +599,10 @@ impl Mul<&Scalar> for Scalar {
     }
 }
 
+elliptic_curve::scalar_mul_impls!(Secp256k1, Scalar);
+
+wnaf::impl_wnaf_size_for_scalar!(Scalar);
+
 impl MulAssign<Scalar> for Scalar {
     fn mul_assign(&mut self, rhs: Scalar) {
         *self = Scalar::mul(self, &rhs);
@@ -660,60 +616,72 @@ impl MulAssign<&Scalar> for Scalar {
 }
 
 impl Reduce<U256> for Scalar {
-    type Bytes = FieldBytes;
-
-    fn reduce(w: U256) -> Self {
-        let (r, underflow) = w.sbb(&ORDER, Limb::ZERO);
+    fn reduce(w: &U256) -> Self {
+        let (r, underflow) = w.borrowing_sub(&ORDER, Limb::ZERO);
         let underflow = Choice::from((underflow.0 >> (Limb::BITS - 1)) as u8);
-        Self(U256::conditional_select(&w, &r, !underflow))
+        Self(U256::conditional_select(w, &r, !underflow))
     }
+}
 
+impl Reduce<FieldBytes> for Scalar {
     #[inline]
-    fn reduce_bytes(bytes: &FieldBytes) -> Self {
-        Self::reduce(U256::from_be_byte_array(*bytes))
+    fn reduce(bytes: &FieldBytes) -> Self {
+        Self::reduce(&U256::from_be_byte_array(*bytes))
     }
 }
 
 impl Reduce<U512> for Scalar {
-    type Bytes = WideBytes;
-
-    fn reduce(w: U512) -> Self {
-        WideScalar(w).reduce()
+    fn reduce(w: &U512) -> Self {
+        WideScalar(*w).reduce()
     }
+}
 
-    fn reduce_bytes(bytes: &WideBytes) -> Self {
-        Self::reduce(U512::from_be_byte_array(*bytes))
+impl Reduce<WideBytes> for Scalar {
+    fn reduce(bytes: &WideBytes) -> Self {
+        Self::reduce(&U512::from_be_byte_array(*bytes))
     }
 }
 
 impl ReduceNonZero<U256> for Scalar {
-    fn reduce_nonzero(w: U256) -> Self {
-        const ORDER_MINUS_ONE: U256 = ORDER.wrapping_sub(&U256::ONE);
-        let (r, underflow) = w.sbb(&ORDER_MINUS_ONE, Limb::ZERO);
+    fn reduce_nonzero(w: &U256) -> Self {
+        const ORDER_MINUS_ONE: U256 = ORDER.as_ref().wrapping_sub(&U256::ONE);
+        let (r, underflow) = w.borrowing_sub(&ORDER_MINUS_ONE, Limb::ZERO);
         let underflow = Choice::from((underflow.0 >> (Limb::BITS - 1)) as u8);
-        Self(U256::conditional_select(&w, &r, !underflow).wrapping_add(&U256::ONE))
+        Self(U256::conditional_select(w, &r, !underflow).wrapping_add(&U256::ONE))
     }
+}
 
+impl ReduceNonZero<FieldBytes> for Scalar {
     #[inline]
-    fn reduce_nonzero_bytes(bytes: &FieldBytes) -> Self {
-        Self::reduce_nonzero(U256::from_be_byte_array(*bytes))
+    fn reduce_nonzero(bytes: &FieldBytes) -> Self {
+        Self::reduce_nonzero(&U256::from_be_byte_array(*bytes))
     }
 }
 
 impl ReduceNonZero<U512> for Scalar {
-    fn reduce_nonzero(w: U512) -> Self {
-        WideScalar(w).reduce_nonzero()
+    fn reduce_nonzero(w: &U512) -> Self {
+        WideScalar(*w).reduce_nonzero()
     }
+}
 
+impl ReduceNonZero<WideBytes> for Scalar {
     #[inline]
-    fn reduce_nonzero_bytes(bytes: &WideBytes) -> Self {
-        Self::reduce_nonzero(U512::from_be_byte_array(*bytes))
+    fn reduce_nonzero(bytes: &WideBytes) -> Self {
+        Self::reduce_nonzero(&U512::from_be_byte_array(*bytes))
+    }
+}
+
+impl Retrieve for Scalar {
+    type Output = U256;
+
+    fn retrieve(&self) -> U256 {
+        self.0
     }
 }
 
 impl Sum for Scalar {
     fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
-        iter.reduce(core::ops::Add::add).unwrap_or(Self::ZERO)
+        iter.reduce(Add::add).unwrap_or(Self::ZERO)
     }
 }
 
@@ -725,20 +693,13 @@ impl<'a> Sum<&'a Scalar> for Scalar {
 
 impl Product for Scalar {
     fn product<I: Iterator<Item = Self>>(iter: I) -> Self {
-        iter.reduce(core::ops::Mul::mul).unwrap_or(Self::ONE)
+        iter.reduce(Mul::mul).unwrap_or(Self::ONE)
     }
 }
 
 impl<'a> Product<&'a Scalar> for Scalar {
     fn product<I: Iterator<Item = &'a Scalar>>(iter: I) -> Self {
         iter.copied().product()
-    }
-}
-
-#[cfg(feature = "bits")]
-impl From<&Scalar> for ScalarBits {
-    fn from(scalar: &Scalar) -> ScalarBits {
-        scalar.0.to_words().into()
     }
 }
 
@@ -772,7 +733,7 @@ impl Serialize for Scalar {
     where
         S: ser::Serializer,
     {
-        ScalarPrimitive::from(self).serialize(serializer)
+        ScalarValue::from(self).serialize(serializer)
     }
 }
 
@@ -782,7 +743,7 @@ impl<'de> Deserialize<'de> for Scalar {
     where
         D: de::Deserializer<'de>,
     {
-        Ok(ScalarPrimitive::deserialize(deserializer)?.into())
+        Ok(ScalarValue::deserialize(deserializer)?.into())
     }
 }
 
@@ -790,24 +751,22 @@ impl<'de> Deserialize<'de> for Scalar {
 mod tests {
     use super::Scalar;
     use crate::{
+        FieldBytes, NonZeroScalar, ORDER, WideBytes,
         arithmetic::dev::{biguint_to_bytes, bytes_to_biguint},
-        FieldBytes, NonZeroScalar, WideBytes, ORDER,
     };
     use elliptic_curve::{
+        array::Array,
         bigint::{ArrayEncoding, U256, U512},
         ff::{Field, PrimeField},
-        generic_array::GenericArray,
-        ops::{Invert, Reduce},
+        ops::Reduce,
         scalar::IsHigh,
     };
     use num_bigint::{BigUint, ToBigUint};
     use num_traits::Zero;
     use proptest::prelude::*;
-    use rand_core::OsRng;
 
-    #[cfg(feature = "alloc")]
-    use alloc::vec::Vec;
-    use elliptic_curve::ops::BatchInvert;
+    #[cfg(feature = "getrandom")]
+    use elliptic_curve::{Generate, common::getrandom::SysRng};
 
     impl From<&BigUint> for Scalar {
         fn from(x: &BigUint) -> Self {
@@ -846,15 +805,15 @@ mod tests {
     fn root_of_unity_constant() {
         // ROOT_OF_UNITY^{2^s} mod m == 1
         assert_eq!(
-            Scalar::ROOT_OF_UNITY.pow_vartime(&[1u64 << Scalar::S, 0, 0, 0]),
+            Scalar::ROOT_OF_UNITY.pow_vartime([1u64 << Scalar::S, 0, 0, 0]),
             Scalar::ONE
         );
 
         // MULTIPLICATIVE_GENERATOR^{t} mod m == ROOT_OF_UNITY
         assert_eq!(
-            Scalar::MULTIPLICATIVE_GENERATOR.pow_vartime(&T),
+            Scalar::MULTIPLICATIVE_GENERATOR.pow_vartime(T),
             Scalar::ROOT_OF_UNITY
-        )
+        );
     }
 
     #[test]
@@ -868,7 +827,7 @@ mod tests {
     #[test]
     fn delta_constant() {
         // DELTA^{t} mod m == 1
-        assert_eq!(Scalar::DELTA.pow_vartime(&T), Scalar::ONE);
+        assert_eq!(Scalar::DELTA.pow_vartime(T), Scalar::ONE);
     }
 
     #[test]
@@ -956,30 +915,6 @@ mod tests {
     }
 
     #[test]
-    fn batch_invert_array() {
-        let k: Scalar = Scalar::random(&mut OsRng);
-        let l: Scalar = Scalar::random(&mut OsRng);
-
-        let expected = [k.invert().unwrap(), l.invert().unwrap()];
-        assert_eq!(
-            <Scalar as BatchInvert<_>>::batch_invert(&[k, l]).unwrap(),
-            expected
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "alloc")]
-    fn batch_invert() {
-        let k: Scalar = Scalar::random(&mut OsRng);
-        let l: Scalar = Scalar::random(&mut OsRng);
-
-        let expected = vec![k.invert().unwrap(), l.invert().unwrap()];
-        let scalars = vec![k, l];
-        let res: Vec<_> = <Scalar as BatchInvert<_>>::batch_invert(scalars.as_slice()).unwrap();
-        assert_eq!(res, expected);
-    }
-
-    #[test]
     fn negate() {
         let zero_neg = -Scalar::ZERO;
         assert_eq!(zero_neg, Scalar::ZERO);
@@ -1009,7 +944,7 @@ mod tests {
 
         let a = Scalar::from(&t - &one);
         let b = Scalar::from(&t);
-        let res = &a + &b;
+        let res = a + b;
 
         let m = Scalar::modulus_as_biguint();
         let res_ref = Scalar::from((&t + &t - &one) % &m);
@@ -1017,28 +952,29 @@ mod tests {
         assert_eq!(res, res_ref);
     }
 
+    #[cfg(feature = "getrandom")]
+    #[allow(clippy::op_ref)]
     #[test]
-    fn generate_biased() {
-        use elliptic_curve::rand_core::OsRng;
-        let a = Scalar::generate_biased(&mut OsRng);
+    fn try_generate_biased_from_rng() {
+        let a = Scalar::try_generate_biased_from_rng(&mut SysRng).unwrap();
         // just to make sure `a` is not optimized out by the compiler
         assert_eq!((a - &a).is_zero().unwrap_u8(), 1);
     }
 
+    #[cfg(feature = "getrandom")]
     #[test]
-    fn generate_vartime() {
-        use elliptic_curve::rand_core::OsRng;
-        let a = Scalar::generate_vartime(&mut OsRng);
+    fn try_generate_from_rng() {
+        let a = Scalar::try_generate_from_rng(&mut SysRng).unwrap();
         // just to make sure `a` is not optimized out by the compiler
-        assert_eq!((a - &a).is_zero().unwrap_u8(), 1);
+        assert_eq!((a - a).is_zero().unwrap_u8(), 1);
     }
 
     #[test]
     fn from_bytes_reduced() {
         let m = Scalar::modulus_as_biguint();
 
-        fn reduce<T: Reduce<U256, Bytes = FieldBytes>>(arr: &[u8]) -> T {
-            T::reduce_bytes(GenericArray::from_slice(arr))
+        fn reduce<T: Reduce<FieldBytes>>(arr: &[u8]) -> T {
+            T::reduce(&Array::try_from(arr).unwrap())
         }
 
         // Regular reduction
@@ -1080,10 +1016,10 @@ mod tests {
     fn from_wide_bytes_reduced() {
         let m = Scalar::modulus_as_biguint();
 
-        fn reduce<T: Reduce<U512, Bytes = WideBytes>>(slice: &[u8]) -> T {
+        fn reduce<T: Reduce<WideBytes>>(slice: &[u8]) -> T {
             let mut bytes = WideBytes::default();
             bytes[(64 - slice.len())..].copy_from_slice(slice);
-            T::reduce_bytes(&bytes)
+            T::reduce(&bytes)
         }
 
         // Regular reduction
@@ -1123,7 +1059,7 @@ mod tests {
 
     prop_compose! {
         fn scalar()(bytes in any::<[u8; 32]>()) -> Scalar {
-            <Scalar as Reduce<U256>>::reduce_bytes(&bytes.into())
+            <Scalar as Reduce<FieldBytes>>::reduce(&bytes.into())
         }
     }
 
@@ -1226,7 +1162,7 @@ mod tests {
             let mut bytes = [0u8; 64];
             bytes[0..32].clone_from_slice(&bytes_hi);
             bytes[32..64].clone_from_slice(&bytes_lo);
-            let s = <Scalar as Reduce<U512>>::reduce(U512::from_be_slice(&bytes));
+            let s = <Scalar as Reduce<U512>>::reduce(&U512::from_be_slice(&bytes));
             let s_bu = s.to_biguint().unwrap();
             assert!(s_bu < m);
         }

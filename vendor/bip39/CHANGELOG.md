@@ -1,6 +1,42 @@
 CHANGELOG
 =========
 
+# v3.0.0 - Sep. 17, 2026
+- Add `WordCount` for mnemonic generation (#98)
+- Use the operating system RNG for mnemonic generation and require rand v0.7 or newer (#105)
+- Add complete multilingual prefix lookup and deprecate the incomplete slice-based API (#104)
+- Preserve ambiguous mnemonic languages through entropy recovery and serde round trips (#108)
+
+# v2.2.2 - Dec. 4, 2025
+- Fix `docs.rs` builds (#101)
+
+# v2.2.1 - Dec. 3, 2025
+- Bump `bitcoin_hashes` dependency to v0.14.0 (#76)
+- Redact `Debug` output of `Mnemonic` (#93)
+- Disable default features for optional `zeroize` dependency (#94)
+
+# v2.2.0
+
+- Unpin unicode-normalization version
+
+# v2.1.0
+
+- Add support for Portuguese as per addition to BIP.
+- Add constant Language::ALL and deprecate Language::all()
+- Add Mnemonic::words and deprecate Mnemonic::word_iter
+- Add Mnemonic::word_indices
+- Use `rand_core` if `rand` feature is not set
+- Add `alloc` feature to gate `unicode-normalization`
+
+# v2.0.0
+
+- Set Rust edition to 2018
+- Make `rand` and `rand_core` dependencies more flexible
+  - Increase maximum version in constraint
+  - Make `rand_core` optional too
+  - Expose both crates
+- Bump MSRV to 1.41.1
+
 # v1.2.0
 
 - Add `Mnemonic::parse_in_normalized_without_checksum_check`

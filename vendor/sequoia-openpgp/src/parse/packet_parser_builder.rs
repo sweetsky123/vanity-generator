@@ -1,6 +1,3 @@
-use std::io;
-use std::path::Path;
-
 use buffered_reader::BufferedReader;
 
 use crate::Result;
@@ -19,12 +16,13 @@ use crate::packet;
 ///
 /// When parsing OpenPGP data streams, the [`PacketParser`] will by
 /// default automatically detect and remove any ASCII armor encoding
-/// (see [Section 6 of RFC 4880]).  This automatism can be disabled
+/// (see [Section 6 of RFC 9580]).  This automatism can be disabled
 /// and fine-tuned using [`PacketParserBuilder::dearmor`].
 ///
-///   [Section 6 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-6
+///   [Section 6 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-6
 ///   [`PacketParserBuilder::dearmor`]: PacketParserBuilder::dearmor()
 #[derive(PartialEq)]
+#[non_exhaustive]
 pub enum Dearmor {
     /// Unconditionally treat the input as if it were an OpenPGP
     /// message encoded using ASCII armor.
@@ -109,30 +107,9 @@ impl<'a> Parse<'a, PacketParserBuilder<'a>> for PacketParserBuilder<'a> {
     {
         PacketParserBuilder::from_cookie_reader(reader.into_boxed())
     }
-
-    /// Creates a `PacketParserBuilder` for an OpenPGP message stored
-    /// in a `std::io::Read` object.
-    fn from_reader<R: io::Read + 'a + Send + Sync>(reader: R) -> Result<Self> {
-        PacketParserBuilder::from_cookie_reader(
-            Box::new(buffered_reader::Generic::with_cookie(
-                reader, None, Cookie::default())))
-    }
-
-    /// Creates a `PacketParserBuilder` for an OpenPGP message stored
-    /// in the file named `path`.
-    fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
-        PacketParserBuilder::from_cookie_reader(
-            Box::new(buffered_reader::File::with_cookie(path, Cookie::default())?))
-    }
-
-    /// Creates a `PacketParserBuilder` for an OpenPGP message stored
-    /// in the specified buffer.
-    fn from_bytes<D: AsRef<[u8]> + ?Sized>(data: &'a D) -> Result<PacketParserBuilder<'a>> {
-        PacketParserBuilder::from_cookie_reader(
-            Box::new(buffered_reader::Memory::with_cookie(
-                data.as_ref(), Cookie::default())))
-    }
 }
+
+impl<'a> crate::seal::Sealed for PacketParserBuilder<'a> {}
 
 impl<'a> PacketParserBuilder<'a> {
     // Creates a `PacketParserBuilder` for an OpenPGP message stored
@@ -216,7 +193,7 @@ impl<'a> PacketParserBuilder<'a> {
     ///
     /// // Parse a signed message.
     /// let message_data: &[u8] = // ...
-    /// #    include_bytes!("../../tests/data/messages/signed-1.gpg");
+    /// #    include_bytes!("../../tests/data/messages/signed-1.pgp");
     /// let mut ppr = PacketParserBuilder::from_bytes(message_data)?
     ///     .max_packet_size(256)    // Only parse 256 bytes of headers.
     ///     .buffer_unread_content() // Used below.
@@ -410,9 +387,21 @@ impl<'a> PacketParserBuilder<'a> {
     /// Controls transparent transformation of messages using the
     /// cleartext signature framework into signed messages.
     ///
-    /// XXX: This could be controlled by `Dearmor`, but we cannot add
-    /// values to that now.
-    pub(crate) fn csf_transformation(mut self, enable: bool) -> Self {
+    /// This enables the transformation.  If the parser does not
+    /// encounter a cleartext message, it continues parsing as usual.
+    /// Use [`PacketParser::processing_csf_message`] to check if the
+    /// message is actually a cleartext message,
+    ///
+    /// Note: the cleartext signature framework has to buffer the
+    /// whole message; it [cannot stream the message].  This means
+    /// that a large cleartext signed message can result in an
+    /// out-of-memory condition.  It is up to the caller to limit the
+    /// size of the limit.
+    ///
+    /// [cannot stream the message]: https://www.rfc-editor.org/rfc/rfc9580.html#section-7.3-3
+    // XXX: This should be controlled by `Dearmor`, but we cannot add
+    // values to that now.
+    pub fn process_csf_message(mut self, enable: bool) -> Self {
         self.csf_transformation = enable;
         self
     }
@@ -508,7 +497,7 @@ mod tests {
     #[test]
     fn armor() {
         // Not ASCII armor encoded data.
-        let msg = crate::tests::message("sig.gpg");
+        let msg = crate::tests::message("sig.pgp");
 
         // Make sure we can read the first packet.
         let ppr = PacketParserBuilder::from_bytes(msg).unwrap()

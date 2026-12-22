@@ -15,11 +15,13 @@ mod italian;
 mod japanese;
 #[cfg(feature = "korean")]
 mod korean;
+#[cfg(feature = "portuguese")]
+mod portuguese;
 #[cfg(feature = "spanish")]
 mod spanish;
 
 /// The maximum number of languages enabled.
-pub(crate) const MAX_NB_LANGUAGES: usize = 9;
+pub(crate) const MAX_NB_LANGUAGES: usize = 10;
 
 /// Language to be used for the mnemonic phrase.
 ///
@@ -50,6 +52,9 @@ pub enum Language {
 	#[cfg(feature = "korean")]
 	/// The Korean language.
 	Korean,
+	#[cfg(feature = "portuguese")]
+	/// The Portuguese language.
+	Portuguese,
 	#[cfg(feature = "spanish")]
 	/// The Spanish language.
 	Spanish,
@@ -64,26 +69,33 @@ impl Default for Language {
 impl Language {
 	/// The list of supported languages.
 	/// Language support is managed by compile features.
+	pub const ALL: &'static [Language] = &[
+		Language::English,
+		#[cfg(feature = "chinese-simplified")]
+		Language::SimplifiedChinese,
+		#[cfg(feature = "chinese-traditional")]
+		Language::TraditionalChinese,
+		#[cfg(feature = "czech")]
+		Language::Czech,
+		#[cfg(feature = "french")]
+		Language::French,
+		#[cfg(feature = "italian")]
+		Language::Italian,
+		#[cfg(feature = "japanese")]
+		Language::Japanese,
+		#[cfg(feature = "korean")]
+		Language::Korean,
+		#[cfg(feature = "portuguese")]
+		Language::Portuguese,
+		#[cfg(feature = "spanish")]
+		Language::Spanish,
+	];
+
+	/// The list of supported languages.
+	/// Language support is managed by compile features.
+	#[deprecated(since = "2.1.0", note = "use constant Language::ALL instead")]
 	pub fn all() -> &'static [Language] {
-		&[
-			Language::English,
-			#[cfg(feature = "chinese-simplified")]
-			Language::SimplifiedChinese,
-			#[cfg(feature = "chinese-traditional")]
-			Language::TraditionalChinese,
-			#[cfg(feature = "czech")]
-			Language::Czech,
-			#[cfg(feature = "french")]
-			Language::French,
-			#[cfg(feature = "italian")]
-			Language::Italian,
-			#[cfg(feature = "japanese")]
-			Language::Japanese,
-			#[cfg(feature = "korean")]
-			Language::Korean,
-			#[cfg(feature = "spanish")]
-			Language::Spanish,
-		]
+		Language::ALL
 	}
 
 	/// The word list for this language.
@@ -105,6 +117,8 @@ impl Language {
 			Language::Japanese => &japanese::WORDS,
 			#[cfg(feature = "korean")]
 			Language::Korean => &korean::WORDS,
+			#[cfg(feature = "portuguese")]
+			Language::Portuguese => &portuguese::WORDS,
 			#[cfg(feature = "spanish")]
 			Language::Spanish => &spanish::WORDS,
 		}
@@ -130,12 +144,17 @@ impl Language {
 			Language::Japanese => true,
 			#[cfg(feature = "korean")]
 			Language::Korean => true,
+			#[cfg(feature = "portuguese")]
+			Language::Portuguese => true,
 			#[cfg(feature = "spanish")]
 			Language::Spanish => true,
 		}
 	}
 
-	/// Get words from the word list that start with the given prefix.
+	/// Get the first contiguous run of words that start with the given prefix.
+	///
+	/// This can omit matches in word lists that are not sorted by Rust string ordering.
+	#[deprecated(note = "use Language::words_by_prefix_iter for complete results")]
 	pub fn words_by_prefix(self, prefix: &str) -> &[&'static str] {
 		// The words in the word list are ordered lexicographically. This means
 		// that we cannot use `binary_search` to find words more efficiently,
@@ -150,10 +169,42 @@ impl Language {
 		&self.word_list()[first..first + count]
 	}
 
+	/// Iterate over every word that starts with the given prefix.
+	///
+	/// Results retain their order in the official BIP-39 word list.
+	pub fn words_by_prefix_iter<'a>(
+		self,
+		prefix: &'a str,
+	) -> impl Iterator<Item = &'static str> + Clone + 'a {
+		self.word_list().iter().copied().filter(move |word| word.starts_with(prefix))
+	}
+
 	/// Get the index of the word in the word list.
 	#[inline]
 	pub fn find_word(self, word: &str) -> Option<u16> {
-		self.word_list().iter().position(|w| *w == word).map(|i| i as u16)
+		match self {
+			// English, Portuguese, Italian, and Korean wordlists are already lexicographically
+			// sorted, so they are candidates for optimization via binary_search
+			Self::English => self.word_list().binary_search(&word).map(|x| x as _).ok(),
+			#[cfg(feature = "portuguese")]
+			Self::Portuguese => self.word_list().binary_search(&word).map(|x| x as _).ok(),
+			#[cfg(feature = "italian")]
+			Self::Italian => self.word_list().binary_search(&word).map(|x| x as _).ok(),
+			#[cfg(feature = "korean")]
+			Self::Korean => self.word_list().binary_search(&word).map(|x| x as _).ok(),
+
+			// All other languages' wordlists are not lexicographically sorted, so we have to
+			// resort to linear search
+			#[cfg(any(
+				feature = "chinese-simplified",
+				feature = "chinese-traditional",
+				feature = "czech",
+				feature = "french",
+				feature = "japanese",
+				feature = "spanish",
+			))]
+			_ => self.word_list().iter().position(|w| *w == word).map(|i| i as u16),
+		}
 	}
 }
 
@@ -175,6 +226,7 @@ mod tests {
 		feature = "italian",
 		feature = "japanese",
 		feature = "korean",
+		feature = "portuguese",
 		feature = "spanish"
 	))]
 	#[test]
@@ -190,6 +242,7 @@ mod tests {
 		//! d392c49fdb700a24cd1fceb237c1f65dcc128f6b34a8aacb58b59384b5c648c2  italian.txt
 		//! 2eed0aef492291e061633d7ad8117f1a2b03eb80a29d0e4e3117ac2528d05ffd  japanese.txt
 		//! 9e95f86c167de88f450f0aaf89e87f6624a57f973c67b516e338e8e8b8897f60  korean.txt
+		//! 2685e9c194c82ae67e10ba59d9ea5345a23dc093e92276fc5361f6667d79cd3f  portuguese.txt
 		//! 46846a5a0139d1e3cb77293e521c2865f7bcdb82c44e8d0a06a2cd0ecba48c0b  spanish.txt
 
 		use bitcoin_hashes::{sha256, Hash, HashEngine};
@@ -212,6 +265,10 @@ mod tests {
 				Language::Japanese,
 			),
 			("9e95f86c167de88f450f0aaf89e87f6624a57f973c67b516e338e8e8b8897f60", Language::Korean),
+			(
+				"2685e9c194c82ae67e10ba59d9ea5345a23dc093e92276fc5361f6667d79cd3f",
+				Language::Portuguese,
+			),
 			("46846a5a0139d1e3cb77293e521c2865f7bcdb82c44e8d0a06a2cd0ecba48c0b", Language::Spanish),
 		];
 		assert_eq!(MAX_NB_LANGUAGES, checksums.len());
@@ -235,17 +292,45 @@ mod tests {
 	}
 
 	#[test]
-	fn words_by_prefix() {
+	fn words_by_prefix_iter() {
 		let lang = Language::English;
 
-		let res = lang.words_by_prefix("woo");
-		assert_eq!(res, ["wood", "wool"]);
+		let res: Vec<_> = lang.words_by_prefix_iter("woo").collect();
+		assert_eq!(res.as_slice(), &["wood", "wool"]);
 
-		let res = lang.words_by_prefix("");
+		let res: Vec<_> = lang.words_by_prefix_iter("").collect();
 		assert_eq!(res.len(), 2048);
 
-		let res = lang.words_by_prefix("woof");
+		let res: Vec<_> = lang.words_by_prefix_iter("woof").collect();
 		assert!(res.is_empty());
+	}
+
+	#[cfg(feature = "czech")]
+	#[test]
+	fn words_by_prefix_czech_finds_separated_matches() {
+		let words: Vec<_> = Language::Czech.words_by_prefix_iter("sva").collect();
+		assert_eq!(words.as_slice(), &["svah", "svalstvo", "svatba", "svazek"]);
+	}
+
+	#[cfg(feature = "french")]
+	#[test]
+	fn words_by_prefix_french_finds_separated_matches() {
+		let words: Vec<_> = Language::French.words_by_prefix_iter("bel").collect();
+		assert_eq!(words.as_slice(), &["belette", "belote"]);
+	}
+
+	#[cfg(feature = "japanese")]
+	#[test]
+	fn words_by_prefix_japanese_finds_separated_matches() {
+		let words: Vec<_> = Language::Japanese.words_by_prefix_iter("あつ").collect();
+		assert_eq!(words.as_slice(), &["あつい", "あつかう", "あつまり", "あつめる"]);
+	}
+
+	#[cfg(feature = "spanish")]
+	#[test]
+	fn words_by_prefix_spanish_finds_separated_matches() {
+		let words: Vec<_> = Language::Spanish.words_by_prefix_iter("agu").collect();
+		assert_eq!(words.as_slice(), &["agua", "agudo", "aguja"]);
 	}
 
 	#[cfg(all(
@@ -256,6 +341,7 @@ mod tests {
 		feature = "italian",
 		feature = "japanese",
 		feature = "korean",
+		feature = "portuguese",
 		feature = "spanish"
 	))]
 	#[test]
@@ -266,7 +352,7 @@ mod tests {
 		// Afterwards, we make sure that no word maps to multiple languages
 		// if either of those is guaranteed to have unique words.
 		let mut words: HashMap<&str, Vec<Language>> = HashMap::new();
-		for lang in Language::all().iter() {
+		for lang in Language::ALL.iter() {
 			for word in lang.word_list().iter() {
 				words.entry(word).or_insert(Vec::new()).push(*lang);
 			}
@@ -283,5 +369,118 @@ mod tests {
 			}
 		}
 		assert!(ok);
+	}
+
+	#[test]
+	fn test_ordered_lists() {
+		let languages = [
+			Language::English,
+			#[cfg(feature = "portuguese")]
+			Language::Portuguese,
+			#[cfg(feature = "italian")]
+			Language::Italian,
+			#[cfg(feature = "korean")]
+			Language::Korean,
+		];
+
+		for lang in languages.iter() {
+			let mut list = lang.word_list().to_vec();
+			list.sort();
+			assert_eq!(&list[..], &lang.word_list()[..]);
+		}
+	}
+
+	/// Test the full round trip from index -> word-string -> index for all langauges
+	mod round_trip {
+		use super::*;
+
+		#[test]
+		fn english() {
+			for i in 0..0x800 {
+				let word_str = Language::English.word_list()[i];
+				assert_eq!(Language::English.find_word(word_str), Some(i as _));
+			}
+		}
+
+		#[cfg(feature = "chinese-simplified")]
+		#[test]
+		fn simplified_chinese() {
+			for i in 0..0x800 {
+				let word_str = Language::SimplifiedChinese.word_list()[i];
+				assert_eq!(Language::SimplifiedChinese.find_word(word_str), Some(i as _));
+			}
+		}
+
+		#[cfg(feature = "chinese-traditional")]
+		#[test]
+		fn traditional_chinese() {
+			for i in 0..0x800 {
+				let word_str = Language::TraditionalChinese.word_list()[i];
+				assert_eq!(Language::TraditionalChinese.find_word(word_str), Some(i as _));
+			}
+		}
+
+		#[cfg(feature = "czech")]
+		#[test]
+		fn czech() {
+			for i in 0..0x800 {
+				let word_str = Language::Czech.word_list()[i];
+				assert_eq!(Language::Czech.find_word(word_str), Some(i as _));
+			}
+		}
+
+		#[cfg(feature = "french")]
+		#[test]
+		fn french() {
+			for i in 0..0x800 {
+				let word_str = Language::French.word_list()[i];
+				assert_eq!(Language::French.find_word(word_str), Some(i as _));
+			}
+		}
+
+		#[cfg(feature = "italian")]
+		#[test]
+		fn italian() {
+			for i in 0..0x800 {
+				let word_str = Language::Italian.word_list()[i];
+				assert_eq!(Language::Italian.find_word(word_str), Some(i as _));
+			}
+		}
+
+		#[cfg(feature = "japanese")]
+		#[test]
+		fn japanese() {
+			for i in 0..0x800 {
+				let word_str = Language::Japanese.word_list()[i];
+				assert_eq!(Language::Japanese.find_word(word_str), Some(i as _));
+			}
+		}
+
+		#[cfg(feature = "korean")]
+		#[test]
+		fn korean() {
+			for i in 0..0x800 {
+				let word_str = Language::Korean.word_list()[i];
+				assert_eq!(Language::Korean.find_word(word_str), Some(i as _));
+			}
+		}
+
+		#[cfg(feature = "portuguese")]
+		#[test]
+		fn portuguese() {
+			for i in 0..0x800 {
+				let word_str = Language::Portuguese.word_list()[i];
+				assert_eq!(Language::Portuguese.find_word(word_str), Some(i as _));
+			}
+		}
+
+		#[cfg(feature = "spanish")]
+		#[test]
+		fn spanish() {
+			for i in 0..0x800 {
+				let word_str = Language::Spanish.word_list()[i];
+				assert_eq!(Language::Spanish.find_word(word_str), Some(i as _));
+			}
+		}
 	}
 }

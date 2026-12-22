@@ -7,11 +7,9 @@ use crate::types::Bitfield;
 
 /// Describes preferences regarding key servers.
 ///
-/// Key server preferences are specified in [Section 5.2.3.17 of RFC 4880] and
-/// [Section 5.2.3.18 of RFC 4880bis].
+/// Key server preferences are specified in [Section 5.2.3.25 of RFC 9580].
 ///
-/// [Section 5.2.3.17 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-5.2.3.17
-/// [Section 5.2.3.18 of RFC 4880bis]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-09#section-5.2.3.18
+/// [Section 5.2.3.25 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.25
 ///
 /// The keyserver preferences are set by the user's OpenPGP
 /// implementation to communicate them to any peers.
@@ -39,7 +37,7 @@ use crate::types::Bitfield;
 /// let p = &StandardPolicy::new();
 ///
 /// let (cert, _) =
-///     CertBuilder::general_purpose(None, Some("alice@example.org"))
+///     CertBuilder::general_purpose(Some("alice@example.org"))
 ///     .generate()?;
 ///
 /// match cert.with_policy(p, None)?.primary_userid()?.key_server_preferences() {
@@ -110,7 +108,7 @@ impl KeyServerPreferences {
 
     /// Compares two key server preference sets for semantic equality.
     ///
-    /// `KeyServerPreferences`' implementation of `PartialEq` compares
+    /// `KeyServerPreferences` implementation of `PartialEq` compares
     /// two key server preference sets for serialized equality.  That
     /// is, the `PartialEq` implementation considers two key server
     /// preference sets to *not* be equal if they have different

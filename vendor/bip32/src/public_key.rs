@@ -1,17 +1,14 @@
 //! Trait for deriving child keys on a given type.
 
 use crate::{
-    ChainCode, ChildNumber, Error, HmacSha512, KeyFingerprint, PrivateKeyBytes, Result, KEY_SIZE,
+    ChainCode, ChildNumber, Error, HmacSha512, KEY_SIZE, KeyFingerprint, PrivateKeyBytes, Result,
 };
-use hmac::Mac;
+use hmac::{KeyInit, Mac};
 use ripemd::Ripemd160;
 use sha2::{Digest, Sha256};
 
 #[cfg(feature = "secp256k1")]
-use {
-    crate::XPub,
-    k256::elliptic_curve::{group::prime::PrimeCurveAffine, sec1::ToEncodedPoint},
-};
+use {crate::XPub, k256::elliptic_curve::sec1::ToSec1Point};
 
 /// Bytes which represent a public key.
 ///
@@ -83,7 +80,7 @@ impl PublicKey for k256::PublicKey {
     }
 
     fn to_bytes(&self) -> PublicKeyBytes {
-        self.to_encoded_point(true)
+        self.to_sec1_point(true)
             .as_bytes()
             .try_into()
             .expect("malformed public key")
@@ -94,7 +91,7 @@ impl PublicKey for k256::PublicKey {
             Option::<k256::NonZeroScalar>::from(k256::NonZeroScalar::from_repr(other.into()))
                 .ok_or(Error::Crypto)?;
 
-        let child_point = self.to_projective() + (k256::AffinePoint::generator() * *child_scalar);
+        let child_point = self.to_projective() + (k256::AffinePoint::GENERATOR * *child_scalar);
         Self::from_affine(child_point.into()).map_err(|_| Error::Crypto)
     }
 }
@@ -144,16 +141,13 @@ impl PublicKey for secp256k1_ffi::PublicKey {
     }
 
     fn derive_child(&self, bytes: PrivateKeyBytes) -> Result<Self> {
-        use secp256k1_ffi::{Secp256k1, VerifyOnly};
-
-        let engine = Secp256k1::<VerifyOnly>::verification_only();
         let scalar = secp256k1_ffi::Scalar::from_be_bytes(bytes)?;
-        Ok(self.add_exp_tweak(&engine, &scalar)?)
+        Ok(self.add_exp_tweak(&scalar)?)
     }
 }
 
 /// `secp256k1-ffi` smoke tests
-#[cfg(all(test, feature = "bip39", feature = "secp256k1-ffi"))]
+#[cfg(all(test, feature = "alloc", feature = "secp256k1-ffi"))]
 mod tests {
     use hex_literal::hex;
 

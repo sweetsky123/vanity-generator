@@ -7,7 +7,7 @@ pub use crate::util::{inner_u32, inner_u64};
 // This linking is vendored from the wasi crate:
 // https://docs.rs/wasi/0.11.0+wasi-snapshot-preview1/src/wasi/lib_generated.rs.html#2344-2350
 #[link(wasm_import_module = "wasi_snapshot_preview1")]
-extern "C" {
+unsafe extern "C" {
     fn random_get(arg0: i32, arg1: i32) -> i32;
 }
 
@@ -26,7 +26,7 @@ pub fn fill_inner(dest: &mut [MaybeUninit<u8>]) -> Result<(), Error> {
     match ret {
         0 => Ok(()),
         // WASI functions should return positive error codes which are smaller than `MAX_ERROR_CODE`
-        code if code <= MAX_ERROR_CODE => Err(Error::from_neg_error_code(-code)),
+        code @ 1..=MAX_ERROR_CODE => Err(Error::from_neg_error_code(-code)),
         _ => Err(Error::UNEXPECTED),
     }
 }

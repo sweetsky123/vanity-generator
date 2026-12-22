@@ -7,15 +7,13 @@ use crate::packet::{key, Key};
 use crate::types::Curve;
 use crate::{Error, Result};
 
-use crate::crypto::ecdh::{encrypt_wrap, decrypt_unwrap2};
+use crate::crypto::ecdh::{encrypt_wrap, decrypt_unwrap};
 
 use win_crypto_ng as cng;
 use cng::asymmetric::{Ecdh, AsymmetricKey, Export};
 use cng::asymmetric::{Public, Private, AsymmetricAlgorithm, AsymmetricAlgorithmId};
-use cng::asymmetric::ecc::{NamedCurve, NistP256, NistP384, NistP521, Curve25519};
+use cng::asymmetric::ecc::{NamedCurve, NistP256, NistP384, NistP521};
 use cng::key_blob::{EccKeyPublicPayload, EccKeyPrivatePayload};
-
-const CURVE25519_SIZE: usize = 32;
 
 /// Wraps a session key using Elliptic Curve Diffie-Hellman.
 #[allow(non_snake_case)]
@@ -109,11 +107,11 @@ where
                 _ => unreachable!(),
             };
 
-            encrypt_wrap(recipient, session_key, VB, &S)
+            encrypt_wrap(recipient.role_as_subordinate(), session_key, VB, &S)
         }
 
-        // Not implemented in Nettle
-        Curve::BrainpoolP256 | Curve::BrainpoolP512 =>
+        // Not implemented in CNG.
+        Curve::BrainpoolP256 | Curve::BrainpoolP384 | Curve::BrainpoolP512 =>
             Err(Error::UnsupportedEllipticCurve(curve.clone()).into()),
 
         // N/A
@@ -224,6 +222,6 @@ where
         }
     };
 
-    decrypt_unwrap2(recipient.role_as_unspecified(), &S, ciphertext,
-                    plaintext_len)
+    decrypt_unwrap(recipient.role_as_unspecified(), &S, ciphertext,
+                   plaintext_len)
 }

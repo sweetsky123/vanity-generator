@@ -2,13 +2,13 @@
 //!
 //! OpenPGP defines a binary representation suitable for storing and
 //! communicating OpenPGP data structures (see [Section 3 ff. of RFC
-//! 4880]).  Parsing is the process of interpreting the binary
+//! 9580]).  Parsing is the process of interpreting the binary
 //! representation.
 //!
-//!   [Section 3 ff. of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3
+//!   [Section 3 ff. of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3
 //!
 //! An OpenPGP stream represents a sequence of packets.  Some of the
-//! packets contain other packets.  These so called containers include
+//! packets contain other packets.  These so-called containers include
 //! encrypted data packets (the SED and [SEIP] packets), and
 //! [compressed data] packets.  This structure results in a tree,
 //! which is laid out in depth-first order.
@@ -118,11 +118,11 @@
 //! # ASCII armored data
 //!
 //! The [`PacketParser`] will by default automatically detect and
-//! remove any ASCII armor encoding (see [Section 6 of RFC 4880]).
+//! remove any ASCII armor encoding (see [Section 6 of RFC 9580]).
 //! This automatism can be disabled and fine-tuned using
 //! [`PacketParserBuilder::dearmor`].
 //!
-//!   [Section 6 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-6
+//!   [Section 6 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-6
 //!   [`PacketParserBuilder::dearmor`]: PacketParserBuilder::dearmor()
 //!
 //! # Security Considerations
@@ -145,7 +145,7 @@
 //!    verified.  On the other hand, buffering an unbounded amount of
 //!    data is problematic and can lead to out-of-memory situations
 //!    resulting in denial of service.  The streaming message
-//!    processing interfaces address this problem by buffering an
+//!    processing interfaces address this problem by buffering a
 //!    configurable amount of data before releasing any data to the
 //!    caller, and only revert to streaming unverified data if the
 //!    message exceeds the buffer.  See [`DEFAULT_BUFFER_SIZE`] for
@@ -158,20 +158,24 @@
 //!    as well as parts of the [`Signature`] are not covered by the
 //!    signatures.
 //!
-//!  - Ciphertext integrity is provided by the [`SEIP`] packet's
-//!    [`MDC`] mechanism, but the integrity can only be checked after
-//!    decrypting the whole container.  Proper authenticated
-//!    encryption is provided by the [`AED`] container, but as of this
-//!    writing it is not standardized.
+//!  - Ciphertext integrity is provided by the [version 2 SEIP]
+//!    packet's use of authenticated encryption.
+//!
+//!  - In messages compatible with [RFC 4880], ciphertext integrity is
+//!    provided by the [`version 1 SEIP`] packet's [`MDC`] mechanism,
+//!    but the integrity can only be checked after decrypting the whole
+//!    container.
 //!
 //!   [`DEFAULT_BUFFER_SIZE`]: stream::DEFAULT_BUFFER_SIZE
 //!   [`PKESK`]: crate::packet::PKESK
 //!   [`SKESK`]: crate::packet::PKESK
 //!   [`Literal`]: crate::packet::Literal
 //!   [`Signature`]: crate::packet::Signature
+//!   [`version 2 SEIP`]: crate::packet::seip::SEIP2
+//!   [RFC 4880]: https://datatracker.ietf.org/doc/html/rfc4880
+//!   [`version 1 SEIP`]: crate::packet::seip::SEIP1
 //!   [`SEIP`]: crate::packet::SEIP
 //!   [`MDC`]: crate::packet::MDC
-//!   [`AED`]: crate::packet::AED
 
 use std::io;
 use std::io::prelude::*;
@@ -213,6 +217,7 @@ use crate::{
     },
     packet::signature::Signature3,
     packet::signature::Signature4,
+    packet::signature::Signature6,
     packet::prelude::*,
     Packet,
     Fingerprint,
@@ -233,7 +238,7 @@ use crate::types::{
     Timestamp,
 };
 use crate::crypto::{self, mpi::{PublicKey, MPI, ProtectedMPI}};
-use crate::crypto::symmetric::{Decryptor, BufferedReaderDecryptor};
+use crate::crypto::symmetric::{Decryptor, InternalDecryptor};
 use crate::message;
 use crate::message::MessageValidator;
 
@@ -271,7 +276,7 @@ pub mod stream;
 
 // Whether to trace execution by default (on stderr).
 const TRACE : bool = false;
-
+
 // How much junk the packet parser is willing to skip when recovering.
 // This is an internal implementation detail and hence not exported.
 pub(crate) const RECOVERY_THRESHOLD: usize = 32 * 1024;
@@ -280,43 +285,60 @@ pub(crate) const RECOVERY_THRESHOLD: usize = 32 * 1024;
 ///
 /// This is a uniform interface to parse packets, messages, keys, and
 /// related data structures.
-pub trait Parse<'a, T> {
+///
+/// # Sealed trait
+///
+/// This trait is [sealed] and cannot be implemented for types outside this crate.
+/// Therefore it can be extended in a non-breaking way.
+/// If you want to implement the trait inside the crate
+/// you also need to implement the `seal::Sealed` marker trait.
+///
+/// [sealed]: https://rust-lang.github.io/api-guidelines/future-proofing.html#sealed-traits-protect-against-downstream-implementations-c-sealed
+pub trait Parse<'a, T>: crate::seal::Sealed {
     /// Reads from the given buffered reader.
+    ///
+    /// Implementations of this function should be short.  Ideally,
+    /// they should hand of the reader to a private function erasing
+    /// the readers type by invoking [`BufferedReader::into_boxed`].
     fn from_buffered_reader<R>(reader: R) -> Result<T>
     where
-        R: BufferedReader<Cookie> + 'a,
-    {
-        // XXXv2: Make this function the mandatory one instead of
-        // Parse::from_reader.
-
-        // Currently, we express the default implementation over
-        // Self::from_reader, which is no worse than using from_reader
-        // directly.
-        Self::from_reader(reader)
-    }
+        R: BufferedReader<Cookie> + 'a;
 
     /// Reads from the given reader.
-    fn from_reader<R: 'a + Read + Send + Sync>(reader: R) -> Result<T>;
+    ///
+    /// The default implementation just uses
+    /// [`Parse::from_buffered_reader`], but implementations can
+    /// provide their own specialized version.
+    fn from_reader<R: 'a + Read + Send + Sync>(reader: R) -> Result<T> {
+        Self::from_buffered_reader(
+            buffered_reader::Generic::with_cookie(reader,
+                                                  None,
+                                                  Default::default())
+                .into_boxed())
+    }
 
     /// Reads from the given file.
     ///
-    /// The default implementation just uses [`from_reader(..)`], but
-    /// implementations can provide their own specialized version.
-    ///
-    /// [`from_reader(..)`]: Parse::from_reader
+    /// The default implementation just uses
+    /// [`Parse::from_buffered_reader`], but implementations can
+    /// provide their own specialized version.
     fn from_file<P: AsRef<Path>>(path: P) -> Result<T>
     {
-        Self::from_reader(::std::fs::File::open(path)?)
+        Self::from_buffered_reader(
+            buffered_reader::File::with_cookie(path.as_ref(),
+                                               Default::default())?
+                .into_boxed())
     }
 
     /// Reads from the given slice.
     ///
-    /// The default implementation just uses [`from_reader(..)`], but
-    /// implementations can provide their own specialized version.
-    ///
-    /// [`from_reader(..)`]: Parse::from_reader
+    /// The default implementation just uses
+    /// [`Parse::from_buffered_reader`], but implementations can
+    /// provide their own specialized version.
     fn from_bytes<D: AsRef<[u8]> + ?Sized + Send + Sync>(data: &'a D) -> Result<T> {
-        Self::from_reader(io::Cursor::new(data))
+        Self::from_buffered_reader(
+            buffered_reader::Memory::with_cookie(data.as_ref(), Default::default())
+                .into_boxed())
     }
 }
 
@@ -326,9 +348,14 @@ pub trait Parse<'a, T> {
 // it can be overridden.
 macro_rules! impl_parse_with_buffered_reader {
     ($typ: ident) => {
+        impl_parse_with_buffered_reader!($typ, $typ);
+    };
+
+    ($typ_in: ident, $typ_out: ident) => {
         impl_parse_with_buffered_reader!(
-            $typ,
-            |br: Box<dyn BufferedReader<Cookie>>| -> Result<$typ> {
+            $typ_in,
+            $typ_out,
+            |br: Box<dyn BufferedReader<Cookie>>| -> Result<$typ_out> {
                 let parser = PacketHeaderParser::new_naked(br);
 
                 let mut pp = Self::parse(parser)?;
@@ -336,13 +363,13 @@ macro_rules! impl_parse_with_buffered_reader {
 
                 match pp.next()? {
                     #[allow(deprecated)]
-                    (Packet::$typ(o), PacketParserResult::EOF(_))
+                    (Packet::$typ_out(o), PacketParserResult::EOF(_))
                         => Ok(o),
                     (Packet::Unknown(u), PacketParserResult::EOF(_)) =>
                         Err(u.into_error()),
                     (p, PacketParserResult::EOF(_)) =>
                         Err(Error::InvalidOperation(
-                            format!("Not a {} packet: {:?}", stringify!($typ),
+                            format!("Not a {} packet: {:?}", stringify!($typ_out),
                                     p)).into()),
                     (_, PacketParserResult::Some(_)) =>
                         Err(Error::InvalidOperation(
@@ -351,37 +378,29 @@ macro_rules! impl_parse_with_buffered_reader {
             });
     };
 
+    ($typ: ident, $from_buffered_reader: expr) => {
+        impl_parse_with_buffered_reader!($typ, $typ, $from_buffered_reader);
+    };
+
     // from_buffered_reader should be a closure that takes a
     // BufferedReader and returns a Result<Self>.
-    ($typ: ident, $from_buffered_reader: expr) => {
-        impl<'a> Parse<'a, $typ> for $typ {
-            fn from_buffered_reader<R>(reader: R) -> Result<Self>
+    ($typ_in: ident, $typ_out: ident, $from_buffered_reader: expr) => {
+        impl<'a> Parse<'a, $typ_out> for $typ_in {
+            fn from_buffered_reader<R>(reader: R) -> Result<$typ_out>
             where
                 R: BufferedReader<Cookie> + 'a,
             {
                 Ok($from_buffered_reader(reader.into_boxed())?)
             }
-
-            fn from_reader<R: 'a + Read + Send + Sync>(reader: R) -> Result<Self> {
-                let br = buffered_reader::Generic::with_cookie(
-                    reader, None, Cookie::default());
-                Self::from_buffered_reader(br)
-            }
-
-            fn from_bytes<D: AsRef<[u8]> + ?Sized + Send + Sync>(data: &'a D) -> Result<Self> {
-                let br = buffered_reader::Memory::with_cookie(
-                    data.as_ref(), Default::default());
-                Self::from_buffered_reader(br)
-            }
         }
     }
 }
-
+
 /// The default amount of acceptable nesting.
 ///
 /// The default is `16`.
 ///
-/// Typically, we expect a message to looking like:
+/// Typically, we expect a message to look like:
 ///
 /// ```text
 /// [ encryption container: [ compression container: [ signature: [ literal data ]]]]
@@ -610,6 +629,10 @@ impl<'a> PacketHeaderParser<'a> {
         Ok(r)
     }
 
+    fn parse_u8_len(&mut self, name: &'static str) -> Result<usize> {
+        self.parse_u8(name).map(Into::into)
+    }
+
     fn parse_be_u16(&mut self, name: &'static str) -> Result<u16> {
         let r = self.reader.read_be_u16()?;
         self.field(name, 2);
@@ -640,6 +663,13 @@ impl<'a> PacketHeaderParser<'a> {
         Ok(r)
     }
 
+    fn parse_bytes_into(&mut self, name: &'static str, buf: &mut [u8])
+                   -> Result<()> {
+        self.reader.read_exact(buf)?;
+        self.field(name, buf.len());
+        Ok(())
+    }
+
     fn parse_bytes_eof(&mut self, name: &'static str) -> Result<Vec<u8>> {
         let r = self.reader.steal_eof()?;
         self.field(name, r.len());
@@ -649,12 +679,69 @@ impl<'a> PacketHeaderParser<'a> {
     fn recursion_depth(&self) -> isize {
         self.path.len() as isize - 1
     }
+
+    /// Marks the start of a variable-sized field `name` of length
+    /// `len`.
+    ///
+    /// After parsing the variable-sized field, hand the returned
+    /// object to [`PacketHeaderParser::variable_sized_field_end`].
+    fn variable_sized_field_start<L>(&self, name: &'static str, len: L)
+                                     -> VariableSizedField
+    where
+        L: Into<u32>,
+    {
+        VariableSizedField {
+            name,
+            start: self.reader.total_out().try_into()
+                .expect("offsets in packet headers cannot exceed u32"),
+            length: len.into(),
+        }
+    }
+
+    /// Returns the remaining bytes in a variable-sized field.
+    fn variable_sized_field_remaining(&self, f: &VariableSizedField) -> usize {
+        let current: u32 = self.reader.total_out().try_into()
+            .expect("offsets in packet headers cannot exceed u32");
+        f.length.saturating_sub(current - f.start) as usize
+    }
+
+    /// Marks the start of a variable-sized field and checks whether
+    /// the correct amount of data has been consumed.
+    fn variable_sized_field_end(&self, f: VariableSizedField) -> Result<()>
+    {
+        let l = u32::try_from(self.reader.total_out())
+            .expect("offsets in packet headers cannot exceed u32")
+            - f.start;
+
+        use std::cmp::Ordering;
+        match l.cmp(&f.length) {
+            Ordering::Less => Err(Error::MalformedPacket(format!(
+                "{}: length {} but only consumed {} bytes",
+                f.name, f.length, l)).into()),
+            Ordering::Equal => Ok(()),
+            Ordering::Greater => Err(Error::MalformedPacket(format!(
+                "{}: length {} but consumed {} bytes",
+                f.name, f.length, l)).into()),
+        }
+    }
 }
 
+/// Represents a variable-sized field in a packet header.
+#[must_use]
+struct VariableSizedField {
+    /// Name of the field.
+    name: &'static str,
+
+    /// The amount of bytes consumed in self.reader at the start of
+    /// the field.
+    start: u32,
+
+    /// The expected length of the variable-sized field.
+    length: u32,
+}
 
 /// What the hash in the Cookie is for.
 #[derive(Copy, Clone, PartialEq, Debug)]
-#[allow(clippy::upper_case_acronyms)]
 pub(crate) enum HashesFor {
     Nothing,
     MDC,
@@ -662,7 +749,7 @@ pub(crate) enum HashesFor {
     CleartextSignature,
 }
 
-/// Controls whether or not a hashed reader hashes data.
+/// Controls whether a hashed reader hashes data.
 #[derive(Copy, Clone, PartialEq, Debug)]
 enum Hashing {
     /// Hashing is enabled.
@@ -783,12 +870,25 @@ pub(crate) struct SignatureGroup {
     ops_count: usize,
 
     /// The hash contexts.
-    pub(crate) hashes: Vec<HashingMode<Box<dyn crypto::hash::Digest>>>,
+    ///
+    /// We store a salt and the hash context as tuples.
+    ///
+    /// In v6, the hash is salted.  We store the salt here so that we
+    /// can find the right hash context again when we encounter the
+    /// signature packet.
+    ///
+    /// In v4, the hash is not salted.  Hence, salt is the zero-length
+    /// vector.  The fact that the hash is not salted allows for an
+    /// optimization: to verify two signatures using the same hash
+    /// algorithm, the hash must be computed just once.  We implement
+    /// this optimization for v4 signatures.
+    pub(crate) hashes: Vec<HashingMode<crypto::hash::Context>>,
 }
 
 impl fmt::Debug for SignatureGroup {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let algos = self.hashes.iter().map(|mode| mode.map(|ctx| ctx.algo()))
+        let algos = self.hashes.iter()
+            .map(|mode| mode.map(|ctx| ctx.algo()))
             .collect::<Vec<_>>();
 
         f.debug_struct("Cookie")
@@ -1013,7 +1113,7 @@ struct PacketParserSettings {
     // the next packet is retrieved.
     buffer_unread_content: bool,
 
-    // Whether or not to create a map.
+    // Whether to create a map.
     map: bool,
 
     // Whether to implicitly start hashing upon parsing OnePassSig
@@ -1033,12 +1133,17 @@ impl Default for PacketParserSettings {
         }
     }
 }
-
+
 impl S2K {
     /// Reads an S2K from `php`.
     fn parse_v4(php: &mut PacketHeaderParser<'_>)
                                            -> Result<Self> {
         Self::parse_common(php, None)
+    }
+
+    /// Reads an S2K from `php` with explicit S2K length.
+    fn parse_v6(php: &mut PacketHeaderParser, s2k_len: u8) -> Result<Self> {
+        Self::parse_common(php, Some(s2k_len))
     }
 
     /// Reads an S2K from `php` with optional explicit S2K length.
@@ -1085,6 +1190,18 @@ impl S2K {
                     salt: Self::read_salt(php)?,
                     hash_bytes: S2K::decode_count(php.parse_u8("s2k_count")?),
                 }
+            },
+            4 => S2K::Argon2 {
+                salt: {
+                    let mut b = [0u8; 16];
+                    let b_len = b.len();
+                    b.copy_from_slice(
+                        &php.parse_bytes("argon2_salt", b_len)?);
+                    b
+                },
+                t: php.parse_u8("argon2_t")?,
+                p: php.parse_u8("argon2_p")?,
+                m: php.parse_u8("argon2_m")?,
             },
             100..=110 => S2K::Private {
                 tag: s2k,
@@ -1148,9 +1265,9 @@ impl_parse_with_buffered_reader!(
 
 impl BodyLength {
     /// Decodes a new format body length as described in [Section
-    /// 4.2.2 of RFC 4880].
+    /// 4.2.1 of RFC 9580].
     ///
-    ///   [Section 4.2.2 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-4.2.2
+    ///   [Section 4.2.1 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-4.2.1
     pub(crate) fn parse_new_format<T: BufferedReader<C>, C: fmt::Debug + Send + Sync> (bio: &mut T)
         -> io::Result<BodyLength>
     {
@@ -1171,9 +1288,9 @@ impl BodyLength {
     }
 
     /// Decodes an old format body length as described in [Section
-    /// 4.2.1 of RFC 4880].
+    /// 4.2.2 of RFC 9580].
     ///
-    ///   [Section 4.2.1 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-4.2.1
+    ///   [Section 4.2.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-4.2.2
     pub(crate) fn parse_old_format<T: BufferedReader<C>, C: fmt::Debug + Send + Sync>
         (bio: &mut T, length_type: PacketLengthType)
          -> Result<BodyLength>
@@ -1290,10 +1407,44 @@ pub(crate) fn to_unknown_packet<R: Read + Send + Sync>(reader: R) -> Result<Unkn
     }
 }
 
+/// A parser for embedded signatures.
+///
+/// An embedded signature is parsed just like a normal signature, but
+/// has the restriction that it cannot contain an embedded signature.
+/// If it does, then it fails and returns `Error::MalformedPacket`.
+///
+/// This type is internal to this module.
+struct EmbeddedSignature;
+
+impl crate::seal::Sealed for EmbeddedSignature {}
+
+impl EmbeddedSignature {
+    // Parses a signature packet.
+    fn parse(php: PacketHeaderParser)
+        -> Result<PacketParser>
+    {
+        Signature::parse_internal(php, true)
+    }
+}
+
+impl_parse_with_buffered_reader!(EmbeddedSignature, Signature);
+
 impl Signature {
     // Parses a signature packet.
-    fn parse(mut php: PacketHeaderParser)
-             -> Result<PacketParser>
+    fn parse(php: PacketHeaderParser)
+        -> Result<PacketParser>
+    {
+        Signature::parse_internal(php, false)
+    }
+
+    // Parses a signature packet.
+    //
+    // If `from_embedded_signature` is `true`, then any embedded
+    // signature subpackets will make the signature invalid, as nested
+    // embedded signatures are not allowed.
+    fn parse_internal(mut php: PacketHeaderParser,
+                      from_embedded_signature: bool)
+        -> Result<PacketParser>
     {
         let indent = php.recursion_depth();
         tracer!(TRACE, "Signature::parse", indent);
@@ -1304,7 +1455,8 @@ impl Signature {
 
         match version {
             3 => Signature3::parse(php),
-            4 => Signature4::parse(php),
+            4 => Signature4::parse(php, from_embedded_signature),
+            6 => Signature6::parse(php, from_embedded_signature),
             _ => {
                 t!("Ignoring version {} packet.", version);
                 php.fail("unknown version")
@@ -1313,17 +1465,17 @@ impl Signature {
     }
 
     /// Returns whether the data appears to be a signature (no promises).
-    fn plausible<C, T>(bio: &mut buffered_reader::Dup<T, C>, header: &Header)
+    fn plausible(bio: &mut dyn BufferedReader<Cookie>, header: &Header)
         -> Result<()>
-        where T: BufferedReader<C>, C: fmt::Debug + Send + Sync
     {
+        // XXX: Support other versions.
         Signature4::plausible(bio, header)
     }
 
     /// When parsing an inline-signed message, attaches the digest to
     /// the signature.
     fn parse_finish(indent: isize, mut pp: PacketParser,
-                    typ: SignatureType, hash_algo: HashAlgorithm)
+                    hash_algo: HashAlgorithm)
         -> Result<PacketParser>
     {
         tracer!(TRACE, "Signature::parse_finish", indent);
@@ -1342,7 +1494,7 @@ impl Signature {
             return Ok(pp);
         }
 
-        let need_hash = HashingMode::for_signature(hash_algo, typ);
+        let need_hash = HashingMode::for_signature(hash_algo, sig);
         t!("Need a {:?}", need_hash);
         if TRACE {
             pp.reader.dump(&mut std::io::stderr())?;
@@ -1355,7 +1507,7 @@ impl Signature {
             let recursion_depth = pp.recursion_depth();
 
             // We know that the top reader is not a HashedReader (it's
-            // a buffered_reader::Dup).  So, start with it's child.
+            // a buffered_reader::Dup).  So, start with its child.
             let mut r = (&mut pp.reader).get_mut();
             while let Some(tmp) = r {
                 {
@@ -1388,10 +1540,15 @@ impl Signature {
                     if cookie.hashes_for == HashesFor::Signature
                         || cookie.hashes_for == HashesFor::CleartextSignature
                     {
+                        t!("Have: {:?}",
+                           cookie.sig_group().hashes.iter()
+                           .map(|h| h.map(|h| h.algo()))
+                           .collect::<Vec<_>>());
                         if let Some(hash) =
                             cookie.sig_group().hashes.iter().find_map(
                                 |mode|
-                                if mode.map(|ctx| ctx.algo()) == need_hash {
+                                if mode.map(|ctx| ctx.algo()) == need_hash
+                                {
                                     Some(mode.as_ref())
                                 } else {
                                     None
@@ -1415,7 +1572,7 @@ impl Signature {
 
         if let Some((level, mut hash)) = computed_digest {
             if let Packet::Signature(ref mut sig) = pp.packet {
-                sig.hash(&mut hash);
+                sig.hash(&mut hash)?;
 
                 let mut digest = vec![0u8; hash.digest_size()];
                 let _ = hash.digest(&mut digest);
@@ -1431,10 +1588,70 @@ impl Signature {
     }
 }
 
+impl Signature6 {
+    // Parses a signature packet.
+    //
+    // If `from_embedded_signature` is `true`, then any embedded
+    // signature subpackets will make the signature invalid, as nested
+    // embedded signatures are not allowed.
+    fn parse(mut php: PacketHeaderParser,
+             from_embedded_signature: bool)
+        -> Result<PacketParser>
+    {
+        let indent = php.recursion_depth();
+        tracer!(TRACE, "Signature6::parse", indent);
+
+        make_php_try!(php);
+
+        let typ = php_try!(php.parse_u8("type"));
+        let pk_algo: PublicKeyAlgorithm = php_try!(php.parse_u8("pk_algo")).into();
+        let hash_algo: HashAlgorithm =
+            php_try!(php.parse_u8("hash_algo")).into();
+        let hashed_area_len = php_try!(php.parse_be_u32("hashed_area_len"));
+        let hashed_area
+            = php_try!(SubpacketArea::parse(&mut php,
+                                            hashed_area_len as usize,
+                                            hash_algo,
+                                            from_embedded_signature));
+        let unhashed_area_len = php_try!(php.parse_be_u32("unhashed_area_len"));
+        let unhashed_area
+            = php_try!(SubpacketArea::parse(&mut php,
+                                            unhashed_area_len as usize,
+                                            hash_algo,
+                                            from_embedded_signature));
+        let digest_prefix1 = php_try!(php.parse_u8("digest_prefix1"));
+        let digest_prefix2 = php_try!(php.parse_u8("digest_prefix2"));
+        if ! pk_algo.for_signing() {
+            return php.fail("not a signature algorithm");
+        }
+        let salt_len = php_try!(php.parse_u8("salt_len")) as usize;
+        let salt = php_try!(php.parse_bytes("salt", salt_len));
+        let mpis = php_try!(
+            crypto::mpi::Signature::_parse(pk_algo, &mut php));
+
+        let typ = typ.into();
+        let sig = php_try!(Signature6::new(
+            typ, pk_algo, hash_algo,
+            hashed_area,
+            unhashed_area,
+            [digest_prefix1, digest_prefix2],
+            salt,
+            mpis));
+        let pp = php.ok(sig.into())?;
+
+        Signature::parse_finish(indent, pp, hash_algo)
+    }
+}
+
 impl Signature4 {
     // Parses a signature packet.
-    fn parse(mut php: PacketHeaderParser)
-             -> Result<PacketParser>
+    //
+    // If `from_embedded_signature` is `true`, then any embedded
+    // signature subpackets will make the signature invalid, as nested
+    // embedded signatures are not allowed.
+    fn parse(mut php: PacketHeaderParser,
+             from_embedded_signature: bool)
+        -> Result<PacketParser>
     {
         let indent = php.recursion_depth();
         tracer!(TRACE, "Signature4::parse", indent);
@@ -1449,12 +1666,14 @@ impl Signature4 {
         let hashed_area
             = php_try!(SubpacketArea::parse(&mut php,
                                             hashed_area_len as usize,
-                                            hash_algo));
+                                            hash_algo,
+                                            from_embedded_signature));
         let unhashed_area_len = php_try!(php.parse_be_u16("unhashed_area_len"));
         let unhashed_area
             = php_try!(SubpacketArea::parse(&mut php,
                                             unhashed_area_len as usize,
-                                            hash_algo));
+                                            hash_algo,
+                                            from_embedded_signature));
         let digest_prefix1 = php_try!(php.parse_u8("digest_prefix1"));
         let digest_prefix2 = php_try!(php.parse_u8("digest_prefix2"));
         if ! pk_algo.for_signing() {
@@ -1471,13 +1690,12 @@ impl Signature4 {
             [digest_prefix1, digest_prefix2],
             mpis).into()))?;
 
-        Signature::parse_finish(indent, pp, typ, hash_algo)
+        Signature::parse_finish(indent, pp, hash_algo)
     }
 
     /// Returns whether the data appears to be a signature (no promises).
-    fn plausible<C, T>(bio: &mut buffered_reader::Dup<T, C>, header: &Header)
+    fn plausible(bio: &mut dyn BufferedReader<Cookie>, header: &Header)
         -> Result<()>
-        where T: BufferedReader<C>, C: fmt::Debug + Send + Sync
     {
         // The absolute minimum size for the header is 11 bytes (this
         // doesn't include the signature MPIs).
@@ -1559,7 +1777,7 @@ impl Signature3 {
             [digest_prefix1, digest_prefix2],
             mpis).into()))?;
 
-        Signature::parse_finish(indent, pp, typ, hash_algo)
+        Signature::parse_finish(indent, pp, hash_algo)
     }
 }
 
@@ -1568,7 +1786,7 @@ impl_parse_with_buffered_reader!(Signature);
 #[test]
 fn signature_parser_test () {
     use crate::serialize::MarshalInto;
-    let data = crate::tests::message("sig.gpg");
+    let data = crate::tests::message("sig.pgp");
 
     {
         let pp = PacketParser::from_bytes(data).unwrap().unwrap();
@@ -1592,7 +1810,8 @@ impl SubpacketArea {
     // Parses a subpacket area.
     fn parse(php: &mut PacketHeaderParser,
              mut limit: usize,
-             hash_algo: HashAlgorithm)
+             hash_algo: HashAlgorithm,
+             from_embedded_signature: bool)
              -> Result<Self>
     {
         let indent = php.recursion_depth();
@@ -1600,7 +1819,8 @@ impl SubpacketArea {
 
         let mut packets = Vec::new();
         while limit > 0 {
-            let r = Subpacket::parse(php, limit, hash_algo);
+            let r = Subpacket::parse(
+                php, limit, hash_algo, from_embedded_signature);
             t!("Subpacket::parse(_, {}, {:?}) => {:?}",
                limit, hash_algo, r);
             let p = r?;
@@ -1617,7 +1837,8 @@ impl Subpacket {
     // Parses a raw subpacket.
     fn parse(php: &mut PacketHeaderParser,
              limit: usize,
-             hash_algo: HashAlgorithm)
+             hash_algo: HashAlgorithm,
+             from_embedded_signature: bool)
              -> Result<Self>
     {
         let length = SubpacketLength::parse(&mut php.reader)?;
@@ -1683,7 +1904,7 @@ impl Subpacket {
                         .iter().map(|o| (*o).into()).collect()),
             SubpacketTag::RevocationKey => {
                 // 1 octet of class, 1 octet of pk algorithm, 20 bytes
-                // for a v4 fingerprint and 32 bytes for a v5
+                // for a v4 fingerprint and 32 bytes for a v6
                 // fingerprint.
                 if len < 22 {
                     return Err(Error::MalformedPacket(
@@ -1692,14 +1913,22 @@ impl Subpacket {
                 }
                 let class = php.parse_u8("class")?;
                 let pk_algo = php.parse_u8("pk algo")?.into();
-                let fp = Fingerprint::from_bytes(
-                    &php.parse_bytes("fingerprint", len - 2)?);
+                let fp = Fingerprint::from_bytes_intern(
+                    None,
+                    &php.parse_bytes("fingerprint", len - 2)?)?;
                 SubpacketValue::RevocationKey(
                     RevocationKey::from_bits(pk_algo, fp, class)?)
             },
-            SubpacketTag::Issuer =>
+            SubpacketTag::Issuer => {
+                if len != 8 {
+                    return Err(Error::MalformedPacket(
+                        format!("Malformed issuer subpacket: \
+                                 expect 8 bytes (got {})", len))
+                               .into());
+                }
                 SubpacketValue::Issuer(
-                    KeyID::from_bytes(&php.parse_bytes("issuer", len)?)),
+                    KeyID::from_bytes(&php.parse_bytes("issuer", len)?))
+            }
             SubpacketTag::NotationData => {
                 let flags = php.parse_bytes("flags", 4)?;
                 let name_len = php.parse_be_u16("name len")? as usize;
@@ -1774,10 +2003,17 @@ impl Subpacket {
                     digest: php.parse_bytes("digest", len - 2)?,
                 }
             },
-            SubpacketTag::EmbeddedSignature =>
-                SubpacketValue::EmbeddedSignature(
-                    Signature::from_bytes(
-                        &php.parse_bytes("embedded sig", len)?)?),
+            SubpacketTag::EmbeddedSignature => {
+                if from_embedded_signature {
+                    return Err(Error::MalformedPacket(
+                        "Nested embedded signatures are not allowed".into())
+                               .into());
+                } else {
+                    SubpacketValue::EmbeddedSignature(
+                        EmbeddedSignature::from_bytes(
+                            &php.parse_bytes("embedded sig", len)?)?)
+                }
+            }
             SubpacketTag::IssuerFingerprint => {
                 if len == 0 {
                     return Err(Error::MalformedPacket(
@@ -1786,7 +2022,7 @@ impl Subpacket {
                 let version = php.parse_u8("version")?;
                 if let Some(expect_len) = match version {
                     4 => Some(1 + 20),
-                    5 => Some(1 + 32),
+                    6 => Some(1 + 32),
                     _ => None,
                 } {
                     if len != expect_len {
@@ -1798,12 +2034,8 @@ impl Subpacket {
                 }
                 let bytes = php.parse_bytes("issuer fp", len - 1)?;
                 SubpacketValue::IssuerFingerprint(
-                    Fingerprint::from_bytes(&bytes))
+                    Fingerprint::from_bytes(version, &bytes)?)
             },
-            SubpacketTag::PreferredAEADAlgorithms =>
-                SubpacketValue::PreferredAEADAlgorithms(
-                    php.parse_bytes("pref aead algos", len)?
-                        .iter().map(|o| (*o).into()).collect()),
             SubpacketTag::IntendedRecipient => {
                 if len == 0 {
                     return Err(Error::MalformedPacket(
@@ -1812,7 +2044,7 @@ impl Subpacket {
                 let version = php.parse_u8("version")?;
                 if let Some(expect_len) = match version {
                     4 => Some(1 + 20),
-                    5 => Some(1 + 32),
+                    6 => Some(1 + 32),
                     _ => None,
                 } {
                     if len != expect_len {
@@ -1824,20 +2056,20 @@ impl Subpacket {
                 }
                 let bytes = php.parse_bytes("intended rcpt", len - 1)?;
                 SubpacketValue::IntendedRecipient(
-                    Fingerprint::from_bytes(&bytes))
+                    Fingerprint::from_bytes(version, &bytes)?)
             },
-            SubpacketTag::AttestedCertifications => {
+            SubpacketTag::ApprovedCertifications => {
                 // If we don't know the hash algorithm, put all digest
                 // into one bucket.  That way, at least it will
                 // roundtrip.  It will never verify, because we don't
                 // know the hash.
                 let digest_size =
-                    hash_algo.context().map(|c| c.digest_size())
+                    hash_algo.context().map(|c| c.for_digest().digest_size())
                     .unwrap_or(len);
 
                 if digest_size == 0 {
                     // Empty body with unknown hash algorithm.
-                    SubpacketValue::AttestedCertifications(
+                    SubpacketValue::ApprovedCertifications(
                         Vec::with_capacity(0))
                 } else {
                     if len % digest_size != 0 {
@@ -1846,12 +2078,28 @@ impl Subpacket {
                                 .into()).into());
                     }
                     let bytes = php.parse_bytes("attested crts", len)?;
-                    SubpacketValue::AttestedCertifications(
+                    SubpacketValue::ApprovedCertifications(
                         bytes.chunks(digest_size).map(Into::into).collect())
                 }
             },
+
+            SubpacketTag::PreferredAEADCiphersuites => {
+                if len % 2 != 0 {
+                    return Err(Error::BadSignature(
+                        "Wrong number of bytes in preferred AEAD \
+                         Ciphersuites subpacket"
+                            .into()).into());
+                }
+
+                SubpacketValue::PreferredAEADCiphersuites(
+                    php.parse_bytes("pref aead ciphersuites", len)?
+                        .chunks(2).map(|o| (o[0].into(),
+                                            o[1].into())).collect())
+            },
+
             SubpacketTag::Reserved(_)
                 | SubpacketTag::PlaceholderForBackwardCompatibility
+                | SubpacketTag::PreferredAEADAlgorithms
                 | SubpacketTag::Private(_)
                 | SubpacketTag::Unknown(_) =>
                 SubpacketValue::Unknown {
@@ -1939,6 +2187,7 @@ impl OnePassSig {
         let version = php_try!(php.parse_u8("version"));
         match version {
             3 => OnePassSig3::parse(php),
+            6 => OnePassSig6::parse(php),
             _ => {
                 t!("Ignoring version {} packet", version);
 
@@ -1952,7 +2201,6 @@ impl OnePassSig {
 impl_parse_with_buffered_reader!(OnePassSig);
 
 impl OnePassSig3 {
-    #[allow(clippy::blocks_in_if_conditions)]
     fn parse(mut php: PacketHeaderParser) -> Result<PacketParser> {
         let indent = php.recursion_depth();
         tracer!(TRACE, "OnePassSig3", indent);
@@ -1973,7 +2221,7 @@ impl OnePassSig3 {
         sig.set_pk_algo(pk_algo.into());
         sig.set_issuer(KeyID::from_bytes(&issuer));
         sig.set_last_raw(last);
-        let need_hash = HashingMode::for_signature(hash_algo, typ);
+        let need_hash = HashingMode::for_salt_and_type(hash_algo, &[], typ);
 
         let recursion_depth = php.recursion_depth();
 
@@ -2016,8 +2264,10 @@ impl OnePassSig3 {
                                     })
                                 {
                                     if let Ok(ctx) = hash_algo.context() {
+                                        let ctx = ctx.for_signature(4);
                                         cookie.sig_group_mut().hashes.push(
-                                            HashingMode::for_signature(Box::new(ctx), typ)
+                                            HashingMode::for_salt_and_type(
+                                                ctx, &[], typ)
                                         );
                                     }
                                 }
@@ -2053,7 +2303,7 @@ impl OnePassSig3 {
         // it explicitly.
         let mut algos = Vec::new();
         if pp.state.settings.automatic_hashing && hash_algo.is_supported() {
-            algos.push(need_hash);
+            algos.push(HashingMode::for_salt_and_type(hash_algo, &[], typ));
         }
 
         // We can't push the HashedReader on the BufferedReader stack:
@@ -2134,7 +2384,7 @@ impl PacketParser<'_> {
     ///         pp.start_hashing()?;
     ///     }
     ///     if let Packet::Signature(sig) = &mut pp.packet {
-    ///         good |= sig.verify(signer).is_ok();
+    ///         good |= sig.verify_document(signer).is_ok();
     ///     }
     ///     // Start parsing the next packet, recursing.
     ///     ppr = pp.recurse()?.1;
@@ -2148,9 +2398,17 @@ impl PacketParser<'_> {
                 "Must only be invoked on one-pass-signature packets".into())
             )?;
 
+        let sig_version = match ops.version() {
+            3 => 4,
+            n => return Err(Error::InvalidOperation(
+                format!("don't know how to hash for v{} one pass sig",
+                        n)).into()),
+        };
+
         let hash_algo = ops.hash_algo();
         let typ = ops.typ();
-        let need_hash = HashingMode::for_signature(hash_algo, typ);
+        let salt = ops.salt().unwrap_or(&[]);
+        let need_hash = HashingMode::for_salt_and_type(hash_algo, salt, typ);
         let recursion_depth = self.recursion_depth();
         let want_hashes_for = if Cookie::processing_csf_message(&self.reader) {
             HashesFor::CleartextSignature
@@ -2179,9 +2437,13 @@ impl PacketParser<'_> {
                                     mode.map(|ctx| ctx.algo()) == need_hash
                                 })
                             {
+                                let mut ctx = hash_algo.context()?
+                                    .for_signature(sig_version);
+
+                                ctx.update(&salt);
                                 cookie.sig_group_mut().hashes.push(
-                                    HashingMode::for_signature(
-                                        Box::new(hash_algo.context()?), typ));
+                                    HashingMode::for_salt_and_type(
+                                        ctx, salt, typ));
                             }
                             break;
                         }
@@ -2197,12 +2459,12 @@ impl PacketParser<'_> {
 }
 
 #[test]
-fn one_pass_sig_parser_test () {
+fn one_pass_sig3_parser_test () {
     use crate::SignatureType;
     use crate::PublicKeyAlgorithm;
 
     // This test assumes that the first packet is a OnePassSig packet.
-    let data = crate::tests::message("signed-1.gpg");
+    let data = crate::tests::message("signed-1.pgp");
     let mut pp = PacketParser::from_bytes(data).unwrap().unwrap();
     let p = pp.finish().unwrap();
     // eprintln!("packet: {:?}", p);
@@ -2222,12 +2484,172 @@ fn one_pass_sig_parser_test () {
 impl_parse_with_buffered_reader!(
     OnePassSig3,
     |reader| -> Result<Self> {
-        OnePassSig::from_reader(reader).map(|p| match p {
-            OnePassSig::V3(p) => p,
-            // XXX: Once we have a second variant.
-            //
-            // p => Err(Error::InvalidOperation(
-            //     format!("Not a OnePassSig::V3 packet: {:?}", p)).into()),
+        OnePassSig::from_buffered_reader(reader).and_then(|p| match p {
+            OnePassSig::V3(p) => Ok(p),
+            p => Err(Error::InvalidOperation(
+                format!("Not a OnePassSig::V3 packet: {:?}", p)).into()),
+        })
+    });
+
+impl OnePassSig6 {
+    #[allow(clippy::blocks_in_conditions)]
+    fn parse(mut php: PacketHeaderParser) -> Result<PacketParser> {
+        let indent = php.recursion_depth();
+        tracer!(TRACE, "OnePassSig6", indent);
+
+        make_php_try!(php);
+
+        let typ = php_try!(php.parse_u8("type"));
+        let hash_algo = php_try!(php.parse_u8("hash_algo"));
+        let pk_algo = php_try!(php.parse_u8("pk_algo"));
+        let salt_len = php_try!(php.parse_u8("salt_len"));
+        let salt = php_try!(php.parse_bytes("salt", salt_len.into()));
+        let mut issuer = [0u8; 32];
+        issuer.copy_from_slice(&php_try!(php.parse_bytes("issuer", 32)));
+        let last = php_try!(php.parse_u8("last"));
+
+        let hash_algo = hash_algo.into();
+        let typ = typ.into();
+        let mut sig =
+            OnePassSig6::new(typ, Fingerprint::from_bytes(6, &issuer)?);
+        sig.set_salt(salt.clone());
+        sig.set_hash_algo(hash_algo);
+        sig.set_pk_algo(pk_algo.into());
+        sig.set_last_raw(last);
+        let need_hash = HashingMode::for_salt_and_type(hash_algo, &salt, typ);
+
+        let recursion_depth = php.recursion_depth();
+
+        // Check if we are processing a cleartext signed message.
+        let want_hashes_for = if Cookie::processing_csf_message(&php.reader) {
+            HashesFor::CleartextSignature
+        } else {
+            HashesFor::Signature
+        };
+
+        // Walk up the reader chain to see if there is already a
+        // hashed reader on level recursion_depth - 1.
+        let done = {
+            let mut done = false;
+            let mut reader : Option<&mut dyn BufferedReader<Cookie>>
+                = Some(&mut php.reader);
+            while let Some(r) = reader {
+                {
+                    let cookie = r.cookie_mut();
+                    if let Some(br_level) = cookie.level {
+                        if br_level < recursion_depth - 1 {
+                            break;
+                        }
+                        if br_level == recursion_depth - 1
+                            && cookie.hashes_for == want_hashes_for {
+                                // We found a suitable hashed reader.
+                                if cookie.saw_last {
+                                    cookie.sig_group_push();
+                                    cookie.saw_last = false;
+                                    cookie.hash_stash =
+                                        Some(php.header_bytes.clone());
+                                }
+
+                                // Make sure that it uses the required
+                                // hash algorithm.
+                                if php.state.settings.automatic_hashing
+                                    && ! cookie.sig_group().hashes.iter()
+                                    .any(|mode| {
+                                        mode.map(|ctx| ctx.algo()) == need_hash
+                                    })
+                                {
+                                    if let Ok(ctx) = hash_algo.context() {
+                                        let mut ctx = ctx.for_signature(6);
+                                        ctx.update(&salt);
+                                        cookie.sig_group_mut().hashes.push(
+                                            HashingMode::for_salt_and_type(
+                                                ctx, &salt, typ)
+                                        );
+                                    }
+                                }
+
+                                // Account for this OPS packet.
+                                cookie.sig_group_mut().ops_count += 1;
+
+                                // Keep track of the last flag.
+                                cookie.saw_last = last > 0;
+
+                                // We're done.
+                                done = true;
+                                break;
+                            }
+                    } else {
+                        break;
+                    }
+                }
+                reader = r.get_mut();
+            }
+            done
+        };
+        // Commit here after potentially pushing a signature group.
+        let mut pp = php.ok(Packet::OnePassSig(sig.into()))?;
+        if done {
+            return Ok(pp);
+        }
+
+        // We create an empty hashed reader even if we don't support
+        // the hash algorithm so that we have something to match
+        // against when we get to the Signature packet.
+        let mut algos = Vec::new();
+        if pp.state.settings.automatic_hashing && hash_algo.is_supported() {
+            algos.push(HashingMode::for_salt_and_type(hash_algo, &salt, typ));
+        }
+
+        // We can't push the HashedReader on the BufferedReader stack:
+        // when we finish processing this OnePassSig packet, it will
+        // be popped.  Instead, we need to insert it at the next
+        // higher level.  Unfortunately, this isn't possible.  But,
+        // since we're done reading the current packet, we can pop the
+        // readers associated with it, and then push the HashedReader.
+        // This is a bit of a layering violation, but I (Neal) can't
+        // think of a more elegant solution.
+
+        assert!(pp.reader.cookie_ref().level <= Some(recursion_depth));
+        let (fake_eof, reader)
+            = buffered_reader_stack_pop(Box::new(pp.take_reader()),
+                                        recursion_depth)?;
+        // We only pop the buffered readers for the OPS, and we
+        // (currently) never use a fake eof for OPS packets.
+        assert!(! fake_eof);
+
+        let mut reader = HashedReader::new(
+            reader, want_hashes_for, algos)?;
+        reader.cookie_mut().level = Some(recursion_depth - 1);
+        // Account for this OPS packet.
+        reader.cookie_mut().sig_group_mut().ops_count += 1;
+        // Keep track of the last flag.
+        reader.cookie_mut().saw_last = last > 0;
+
+        t!("Pushed a hashed reader, level {:?}", reader.cookie_mut().level);
+
+        // We add an empty limitor on top of the hashed reader,
+        // because when we are done processing a packet,
+        // PacketParser::finish discards any unread data from the top
+        // reader.  Since the top reader is the HashedReader, this
+        // discards any following packets.  To prevent this, we push a
+        // Limitor on the reader stack.
+        let mut reader = buffered_reader::Limitor::with_cookie(
+            reader, 0, Cookie::default());
+        reader.cookie_mut().level = Some(recursion_depth);
+
+        pp.reader = Box::new(reader);
+
+        Ok(pp)
+    }
+}
+
+impl_parse_with_buffered_reader!(
+    OnePassSig6,
+    |reader| -> Result<Self> {
+        OnePassSig::from_buffered_reader(reader).and_then(|p| match p {
+            OnePassSig::V6(p) => Ok(p),
+            p => Err(Error::InvalidOperation(
+                format!("Not a OnePassSig::V6 packet: {:?}", p)).into()),
         })
     });
 
@@ -2240,15 +2662,15 @@ fn one_pass_sig_test () {
 
     let tests = [
             Test {
-                filename: "signed-1.gpg",
+                filename: "signed-1.pgp",
                 digest_prefix: vec![ [ 0x83, 0xF5 ] ],
             },
             Test {
-                filename: "signed-2-partial-body.gpg",
+                filename: "signed-2-partial-body.pgp",
                 digest_prefix: vec![ [ 0x2F, 0xBE ] ],
             },
             Test {
-                filename: "signed-3-partial-body-multiple-sigs.gpg",
+                filename: "signed-3-partial-body-multiple-sigs.pgp",
                 digest_prefix: vec![ [ 0x29, 0x64 ], [ 0xff, 0x7d ] ],
             },
     ];
@@ -2257,7 +2679,7 @@ fn one_pass_sig_test () {
         eprintln!("Trying {}...", test.filename);
         let mut ppr = PacketParserBuilder::from_bytes(
             crate::tests::message(test.filename))
-            .expect(&format!("Reading {}", test.filename)[..])
+            .unwrap_or_else(|_| panic!("Error reading {}", test.filename))
             .build().unwrap();
 
         let mut one_pass_sigs = 0;
@@ -2316,16 +2738,44 @@ impl Key<key::UnspecifiedParts, key::UnspecifiedRole>
 
         match version {
             4 => Key4::parse(php),
+            6 => Key6::parse(php),
             _ => php.fail("unknown version"),
         }
     }
 
     /// Returns whether the data appears to be a key (no promises).
-    fn plausible<C, T>(bio: &mut buffered_reader::Dup<T, C>, header: &Header)
+    fn plausible(bio: &mut dyn BufferedReader<Cookie>, header: &Header)
         -> Result<()>
-        where T: BufferedReader<C>, C: fmt::Debug + Send + Sync
     {
-        Key4::plausible(bio, header)
+        // The packet's header is 6 bytes.
+        if let BodyLength::Full(len) = header.length() {
+            if *len < 6 {
+                // Much too short.
+                return Err(Error::MalformedPacket(
+                    format!("Packet too short ({} bytes)", len)).into());
+            }
+        } else {
+            return Err(
+                Error::MalformedPacket(
+                    format!("Unexpected body length encoding: {:?}",
+                            header.length())).into());
+        }
+
+        // Make sure we have a minimum header.
+        let data = bio.data(6)?;
+        if data.len() < 6 {
+            return Err(
+                Error::MalformedPacket("Short read".into()).into());
+        }
+
+        // Assume unknown == bad.
+        let version = data[0];
+        match version {
+            4 => Key4::plausible(bio, header),
+            6 => Key6::plausible(bio, header),
+            n => Err(Error::MalformedPacket(
+                format!("Unknown version {}", n)).into()),
+        }
     }
 }
 
@@ -2360,6 +2810,35 @@ impl Key4<key::UnspecifiedParts, key::UnspecifiedRole>
                             Some(mpi::SecretKeyChecksum::Sum16)));
                     sec.into()
                 }
+
+                // AEAD encrypted secrets.
+                253 => {
+                    let sym_algo: SymmetricAlgorithm =
+                        php_try!(php.parse_u8("sym_algo")).into();
+
+                    let aead_algo: AEADAlgorithm =
+                        php_try!(php.parse_u8("aead_algo")).into();
+
+                    let s2k = php_try!(S2K::parse_v4(&mut php));
+
+                    let aead_iv = php_try!(php.parse_bytes(
+                        "aead_iv",
+                        // If we don't know the AEAD mode, we won't
+                        // know the nonce size, and all the IV will
+                        // end up in the ciphertext.  This is an
+                        // inherent limitation of the v4 packet
+                        // format.
+                        aead_algo.nonce_size().unwrap_or(0)))
+                        .into();
+
+                    let cipher =
+                        php_try!(php.parse_bytes_eof("encrypted_mpis"))
+                        .into_boxed_slice();
+
+                    crate::packet::key::Encrypted::new_aead(
+                        s2k, sym_algo, aead_algo, aead_iv, cipher).into()
+                },
+
                 // Encrypted, whether we support the S2K method or not.
                 _ => {
                     let sk: SymmetricAlgorithm = match s2k_usage {
@@ -2386,7 +2865,7 @@ impl Key4<key::UnspecifiedParts, key::UnspecifiedRole>
                             _ => Some(mpi::SecretKeyChecksum::Sum16),
                         },
                         if s2k_supported {
-                            Ok(cipher)
+                            Ok((0, cipher))
                         } else {
                             Err(cipher)
                         },
@@ -2418,7 +2897,7 @@ impl Key4<key::UnspecifiedParts, key::UnspecifiedRole>
             -> Result<Key4<key::PublicParts, R>>
             where R: key::KeyRole
         {
-            Key4::make(creation_time, pk_algo, mpis, None)
+            Key4::make(creation_time.into(), pk_algo, mpis, None)
         }
         fn s<R>(creation_time: u32,
                 pk_algo: PublicKeyAlgorithm,
@@ -2427,7 +2906,7 @@ impl Key4<key::UnspecifiedParts, key::UnspecifiedRole>
             -> Result<Key4<key::SecretParts, R>>
             where R: key::KeyRole
         {
-            Key4::make(creation_time, pk_algo, mpis, Some(secret))
+            Key4::make(creation_time.into(), pk_algo, mpis, Some(secret))
         }
 
         let tag = php.header.ctb().tag();
@@ -2458,25 +2937,13 @@ impl Key4<key::UnspecifiedParts, key::UnspecifiedRole>
         php.ok(p)
     }
 
-    /// Returns whether the data appears to be a key (no promises).
-    fn plausible<C, T>(bio: &mut buffered_reader::Dup<T, C>, header: &Header)
-        -> Result<()>
-        where T: BufferedReader<C>, C: fmt::Debug + Send + Sync
+    /// Returns whether the data appears to be a version 4 key (no
+    /// promises).
+    fn plausible<C>(bio: &mut dyn BufferedReader<C>, _: &Header)
+                    -> Result<()>
+    where
+        C: fmt::Debug + Send + Sync,
     {
-        // The packet's header is 6 bytes.
-        if let BodyLength::Full(len) = header.length() {
-            if *len < 6 {
-                // Much too short.
-                return Err(Error::MalformedPacket(
-                    format!("Packet too short ({} bytes)", len)).into());
-            }
-        } else {
-            return Err(
-                Error::MalformedPacket(
-                    format!("Unexpected body length encoding: {:?}",
-                            header.length())).into());
-        }
-
         // Make sure we have a minimum header.
         let data = bio.data(6)?;
         if data.len() < 6 {
@@ -2489,6 +2956,233 @@ impl Key4<key::UnspecifiedParts, key::UnspecifiedRole>
         let pk_algo : PublicKeyAlgorithm = data[5].into();
 
         if version == 4 && !matches!(pk_algo, PublicKeyAlgorithm::Unknown(_)) {
+            Ok(())
+        } else {
+            Err(Error::MalformedPacket("Invalid or unsupported data".into())
+                .into())
+        }
+    }
+}
+
+// Key6::parse doesn't actually use the Key6 type parameters.  So, we
+// can just set them to anything.  This avoids the caller having to
+// set them to something.
+impl Key6<key::UnspecifiedParts, key::UnspecifiedRole>
+{
+    /// Parses the body of a public key, public subkey, secret key or
+    /// secret subkey packet.
+    fn parse(mut php: PacketHeaderParser) -> Result<PacketParser> {
+        tracer!(TRACE, "Key6::parse", php.recursion_depth());
+        make_php_try!(php);
+        let tag = php.header.ctb().tag();
+        assert!(tag == Tag::Reserved
+                || tag == Tag::PublicKey
+                || tag == Tag::PublicSubkey
+                || tag == Tag::SecretKey
+                || tag == Tag::SecretSubkey);
+
+        let creation_time = php_try!(php.parse_be_u32("creation_time"));
+        let pk_algo: PublicKeyAlgorithm = php_try!(php.parse_u8("pk_algo")).into();
+
+        let public_len = php_try!(php.parse_be_u32("public_len"));
+        let public_mpis =
+            php.variable_sized_field_start("public_mpis", public_len);
+        let mpis = php_try!(PublicKey::_parse(pk_algo, &mut php));
+        php_try!(php.variable_sized_field_end(public_mpis));
+
+        let secret = if let Ok(s2k_usage) = php.parse_u8("s2k_usage") {
+            use crypto::mpi;
+            let sec = match s2k_usage {
+                // Unencrypted secrets.
+                0 => {
+                    let sec = php_try!(
+                        mpi::SecretKeyMaterial::_parse(
+                            pk_algo, &mut php, None));
+                    sec.into()
+                },
+
+                // Encrypted & MD5 for key derivation: unsupported.
+                //
+                // XXX: Technically, we could/should parse them, then
+                // fail later.  But, this limitation has been with us
+                // since the beginning, and no-one complained.
+                1..=252 => {
+                    return php.fail("unsupported secret key encryption");
+                },
+
+                // AEAD encrypted secrets.
+                253 => {
+                    let parameters_len =
+                        php_try!(php.parse_u8("parameters_len"));
+                    let parameters =
+                        php.variable_sized_field_start("parameters",
+                                                       parameters_len);
+                    let sym_algo: SymmetricAlgorithm =
+                        php_try!(php.parse_u8("sym_algo")).into();
+
+                    let aead_algo: AEADAlgorithm =
+                        php_try!(php.parse_u8("aead_algo")).into();
+
+                    let s2k_len = php_try!(php.parse_u8("s2k_len"));
+                    let s2k_params =
+                        php.variable_sized_field_start("s2k_params", s2k_len);
+                    let s2k = php_try!(S2K::parse_v6(&mut php, s2k_len as _));
+                    php_try!(php.variable_sized_field_end(s2k_params));
+
+                    let aead_iv = php_try!(php.parse_bytes(
+                        "aead_iv",
+                        php.variable_sized_field_remaining(&parameters)))
+                        .into();
+                    php_try!(php.variable_sized_field_end(parameters));
+
+                    let cipher =
+                        php_try!(php.parse_bytes_eof("encrypted_mpis"))
+                        .into_boxed_slice();
+
+                    crate::packet::key::Encrypted::new_aead(
+                        s2k, sym_algo, aead_algo, aead_iv, cipher).into()
+                },
+
+                // Encrypted secrets.
+                254 | 255 => {
+                    let parameters_len =
+                        php_try!(php.parse_u8("parameters_len"));
+                    let parameters =
+                        php.variable_sized_field_start("parameters",
+                                                       parameters_len);
+                    let sym_algo: SymmetricAlgorithm =
+                        php_try!(php.parse_u8("sym_algo")).into();
+
+                    let s2k_len = php_try!(php.parse_u8("s2k_len"));
+                    let s2k_params =
+                        php.variable_sized_field_start("s2k_params", s2k_len);
+                    let s2k = php_try!(S2K::parse_v6(&mut php, s2k_len as _));
+                    php_try!(php.variable_sized_field_end(s2k_params));
+
+                    // The "IV" is part of the sized parameter field.
+                    let cfb_iv = php_try!(php.parse_bytes(
+                        "cfb_iv",
+                        php.variable_sized_field_remaining(&parameters)));
+                    php_try!(php.variable_sized_field_end(parameters));
+
+                    let cipher =
+                        php_try!(php.parse_bytes_eof("encrypted_mpis"));
+
+                    // But we store "IV" and ciphertext as one.
+                    let cfb_iv_len = cfb_iv.len();
+                    let mut combined_ciphertext = cfb_iv;
+                    combined_ciphertext.extend_from_slice(&cipher);
+
+                    crate::packet::key::Encrypted::new_raw(
+                        s2k, sym_algo,
+                        if s2k_usage == 254 {
+                            Some(mpi::SecretKeyChecksum::SHA1)
+                        } else {
+                            Some(mpi::SecretKeyChecksum::Sum16)
+                        },
+                        Ok((cfb_iv_len, combined_ciphertext.into())))
+                        .into()
+                },
+            };
+
+            Some(sec)
+        } else {
+            None
+        };
+
+        let have_secret = secret.is_some();
+        if have_secret {
+            if tag == Tag::PublicKey || tag == Tag::PublicSubkey {
+                return php.error(Error::MalformedPacket(
+                    format!("Unexpected secret key found in {:?} packet", tag)
+                ).into());
+            }
+        } else if tag == Tag::SecretKey || tag == Tag::SecretSubkey {
+            return php.error(Error::MalformedPacket(
+                format!("Expected secret key in {:?} packet", tag)
+            ).into());
+        }
+
+        fn k<R>(creation_time: u32,
+                pk_algo: PublicKeyAlgorithm,
+                mpis: PublicKey)
+            -> Result<Key6<key::PublicParts, R>>
+            where R: key::KeyRole
+        {
+            Key6::make(creation_time.into(), pk_algo, mpis, None)
+        }
+        fn s<R>(creation_time: u32,
+                pk_algo: PublicKeyAlgorithm,
+                mpis: PublicKey,
+                secret: SecretKeyMaterial)
+            -> Result<Key6<key::SecretParts, R>>
+            where R: key::KeyRole
+        {
+            Key6::make(creation_time.into(), pk_algo, mpis, Some(secret))
+        }
+
+        let tag = php.header.ctb().tag();
+
+        let p : Packet = match tag {
+            // For the benefit of Key::from_bytes.
+            Tag::Reserved => if have_secret {
+                Packet::SecretKey(
+                    php_try!(s(creation_time, pk_algo, mpis, secret.unwrap()))
+                        .into())
+            } else {
+                Packet::PublicKey(
+                    php_try!(k(creation_time, pk_algo, mpis)).into())
+            },
+            Tag::PublicKey => Packet::PublicKey(
+                php_try!(k(creation_time, pk_algo, mpis)).into()),
+            Tag::PublicSubkey => Packet::PublicSubkey(
+                php_try!(k(creation_time, pk_algo, mpis)).into()),
+            Tag::SecretKey => Packet::SecretKey(
+                php_try!(s(creation_time, pk_algo, mpis, secret.unwrap()))
+                    .into()),
+            Tag::SecretSubkey => Packet::SecretSubkey(
+                php_try!(s(creation_time, pk_algo, mpis, secret.unwrap()))
+                    .into()),
+            _ => unreachable!(),
+        };
+
+        php.ok(p)
+    }
+
+    /// Returns whether the data appears to be a version 6 key (no
+    /// promises).
+    fn plausible<C>(bio: &mut dyn BufferedReader<C>, header: &Header)
+                    -> Result<()>
+    where
+        C: fmt::Debug + Send + Sync,
+    {
+        // Make sure we have a minimum header.
+        const MIN: usize = 10;
+        let data = bio.data(MIN)?;
+        if data.len() < MIN {
+            return Err(
+                Error::MalformedPacket("Short read".into()).into());
+        }
+
+        // Assume unknown == bad.
+        let version = data[0];
+        let creation_time =
+            u32::from_be_bytes(data[1..5].try_into().unwrap());
+        let pk_algo: PublicKeyAlgorithm = data[5].into();
+        let public_len =
+            u32::from_be_bytes(data[6..10].try_into().unwrap());
+
+        /// The unix time at which RFC9580 was published, 2024-07-31.
+        const RFC9580_PUBLICATION_TIME: u32 = 1722376800;
+
+        if version == 6
+            && !matches!(pk_algo, PublicKeyAlgorithm::Unknown(_))
+            && creation_time >= RFC9580_PUBLICATION_TIME
+            && match header.length() {
+                BodyLength::Full(len) => public_len < *len,
+                _ => false,
+            }
+        {
             Ok(())
         } else {
             Err(Error::MalformedPacket("Invalid or unsupported data".into())
@@ -2577,10 +3271,8 @@ impl Marker {
     }
 
     /// Returns whether the data is a marker packet.
-    fn plausible<C, T>(bio: &mut buffered_reader::Dup<T, C>, header: &Header)
+    fn plausible(bio: &mut dyn BufferedReader<Cookie>, header: &Header)
                     -> Result<()>
-        where T: BufferedReader<C>, C: fmt::Debug + Send + Sync
-
     {
         if let BodyLength::Full(len) = header.length() {
             let len = *len;
@@ -2661,7 +3353,7 @@ impl_parse_with_buffered_reader!(Literal);
 fn literal_parser_test () {
     use crate::types::DataFormat;
     {
-        let data = crate::tests::message("literal-mode-b.gpg");
+        let data = crate::tests::message("literal-mode-b.pgp");
         let mut pp = PacketParser::from_bytes(data).unwrap().unwrap();
         assert_eq!(pp.header.length(), &BodyLength::Full(18));
         let content = pp.steal_eof().unwrap();
@@ -2678,13 +3370,15 @@ fn literal_parser_test () {
     }
 
     {
-        let data = crate::tests::message("literal-mode-t-partial-body.gpg");
+        let data = crate::tests::message("literal-mode-t-partial-body.pgp");
         let mut pp = PacketParser::from_bytes(data).unwrap().unwrap();
         assert_eq!(pp.header.length(), &BodyLength::Partial(4096));
         let content = pp.steal_eof().unwrap();
         let p = pp.finish().unwrap();
         if let &Packet::Literal(ref p) = p {
-            assert_eq!(p.format(), DataFormat::Text);
+            #[allow(deprecated)] {
+                assert_eq!(p.format(), DataFormat::Text);
+            }
             assert_eq!(p.filename().unwrap()[..],
                        b"manifesto.txt"[..]);
             assert_eq!(p.date().unwrap(), Timestamp::from(1508000649).into());
@@ -2780,7 +3474,7 @@ fn compressed_data_parser_test () {
             _ => continue,
         }
         let pp = PacketParser::from_bytes(crate::tests::message(
-            &format!("compressed-data-algo-{}.gpg", i))).unwrap().unwrap();
+            &format!("compressed-data-algo-{}.pgp", i))).unwrap().unwrap();
 
         // We expect a compressed packet containing a literal data
         // packet, and that is it.
@@ -2827,7 +3521,7 @@ impl SKESK {
         let version = php_try!(php.parse_u8("version"));
         match version {
             4 => SKESK4::parse(php),
-            5 => SKESK5::parse(php),
+            6 => SKESK6::parse(php),
             _ => php.fail("unknown version"),
         }
     }
@@ -2863,59 +3557,50 @@ impl SKESK4 {
     }
 }
 
-impl SKESK5 {
+impl SKESK6 {
     /// Parses the body of an SK-ESK packet.
     fn parse(mut php: PacketHeaderParser)
              -> Result<PacketParser>
     {
-        tracer!(TRACE, "SKESK5::parse", php.recursion_depth());
+        tracer!(TRACE, "SKESK6::parse", php.recursion_depth());
         make_php_try!(php);
+
+        // Octet count of the following 5 fields.
+        let parameter_len = php_try!(php.parse_u8_len("parameter_len"));
+        if parameter_len < 1 + 1 + 1 + 1 /* S2K */ + 12 /* IV */ {
+            return php.fail("expected at least 16 parameter octets");
+        }
+
         let sym_algo: SymmetricAlgorithm =
             php_try!(php.parse_u8("sym_algo")).into();
         let aead_algo: AEADAlgorithm =
             php_try!(php.parse_u8("aead_algo")).into();
-        let s2k = php_try!(S2K::parse_v4(&mut php));
-        let s2k_supported = s2k.is_supported();
-        let iv_size = php_try!(aead_algo.nonce_size());
-        let digest_size = php_try!(aead_algo.digest_size());
 
-        // The rest of the packet is (potentially) the S2K
-        // parameters, the AEAD IV, the ESK, and the AEAD
-        // digest.  We don't know the size of the S2K
-        // parameters if the S2K method is not supported, and
-        // we don't know the size of the ESK.
-        let mut esk = php_try!(php.reader.steal_eof()
-                               .map_err(anyhow::Error::from));
-        let aead_iv = if s2k_supported && esk.len() >= iv_size {
-            // We know the S2K method, so the parameters have
-            // been parsed into the S2K object.  So, `esk`
-            // starts with iv_size bytes of IV.
-            let mut iv = esk;
-            esk = iv.split_off(iv_size);
-            iv
-        } else {
-            Vec::with_capacity(0) // A dummy value.
-        };
-
-        let l = esk.len();
-        let aead_digest = esk.split_off(l.saturating_sub(digest_size));
-        // Now fix the map.
-        if s2k_supported {
-            php.field("aead_iv", iv_size);
+        // The S2K object's length and the S2K.
+        let s2k_len = php_try!(php.parse_u8_len("s2k_len"));
+        if parameter_len < 1 + 1 + 1 + s2k_len + 12 /* IV */ {
+            return php.fail("S2K overflows parameter count");
         }
-        php.field("esk", esk.len());
-        php.field("aead_digest", aead_digest.len());
 
-        let skesk = php_try!(SKESK5::new_raw(
+        let s2k = php_try!(S2K::parse_v6(&mut php, s2k_len as u8));
+
+        // And the IV.
+        let iv =
+            if let Some(iv_len) = parameter_len.checked_sub(1 + 1 + 1 + s2k_len) {
+                php_try!(php.parse_bytes("iv", iv_len as usize)).into()
+            } else {
+                return php.fail("IV overflows parameter count");
+            };
+
+        // Finally, the ESK including the AEAD tag.
+        let esk = php_try!(php.parse_bytes_eof("esk")).into();
+
+        let skesk = php_try!(SKESK6::new(
             sym_algo,
             aead_algo,
             s2k,
-            if s2k_supported {
-                Ok((aead_iv.into(), esk.into()))
-            } else {
-                Err(esk.into())
-            },
-            aead_digest.into_boxed_slice(),
+            iv,
+            esk,
         ));
 
         php.ok(skesk.into())
@@ -2926,7 +3611,11 @@ impl_parse_with_buffered_reader!(SKESK);
 
 #[test]
 fn skesk_parser_test() {
+    use crate::policy::StandardPolicy as P;
     use crate::crypto::Password;
+
+    let p = &P::new();
+
     struct Test<'a> {
         filename: &'a str,
         s2k: S2K,
@@ -2937,7 +3626,7 @@ fn skesk_parser_test() {
 
     let tests = [
         Test {
-            filename: "s2k/mode-3-encrypted-key-password-bgtyhn.gpg",
+            filename: "s2k/mode-3-encrypted-key-password-bgtyhn.pgp",
             cipher_algo: SymmetricAlgorithm::AES128,
             s2k: S2K::Iterated {
                 hash: HashAlgorithm::SHA1,
@@ -2958,7 +3647,7 @@ fn skesk_parser_test() {
             assert_eq!(skesk.symmetric_algo(), test.cipher_algo);
             assert_eq!(skesk.s2k(), &test.s2k);
 
-            match skesk.decrypt(&test.password) {
+            match skesk.decrypt_with_policy(&test.password, p) {
                 Ok((_sym_algo, key)) => {
                     let key = crate::fmt::to_hex(&key[..], false);
                     assert_eq!(&key[..], test.key_hex);
@@ -2979,16 +3668,50 @@ impl SEIP {
         tracer!(TRACE, "SEIP::parse", php.recursion_depth());
         make_php_try!(php);
         let version = php_try!(php.parse_u8("version"));
-        if version != 1 {
-            return php.fail("unknown version");
+        match version {
+            1 => SEIP1::parse(php),
+            2 => SEIP2::parse(php),
+            _ => php.fail("unknown version"),
         }
+    }
+}
 
+impl_parse_with_buffered_reader!(SEIP);
+
+impl SEIP1 {
+    /// Parses the body of a SEIP1 packet.
+    fn parse(php: PacketHeaderParser) -> Result<PacketParser> {
         php.ok(SEIP1::new().into())
             .map(|pp| pp.set_processed(false))
     }
 }
 
-impl_parse_with_buffered_reader!(SEIP);
+impl SEIP2 {
+    /// Parses the body of a SEIP2 packet.
+    fn parse(mut php: PacketHeaderParser) -> Result<PacketParser> {
+        tracer!(TRACE, "SEIP2::parse", php.recursion_depth());
+        make_php_try!(php);
+        let cipher: SymmetricAlgorithm =
+            php_try!(php.parse_u8("sym_algo")).into();
+        let aead: AEADAlgorithm =
+            php_try!(php.parse_u8("aead_algo")).into();
+        let chunk_size = php_try!(php.parse_u8("chunk_size"));
+
+        // An implementation MUST accept chunk size octets with values
+        // from 0 to 16. An implementation MUST NOT create data with a
+        // chunk size octet value larger than 16 (4 MiB chunks).
+        if chunk_size > 16 {
+            return php.fail("unsupported chunk size");
+        }
+        let chunk_size: u64 = 1 << (chunk_size + 6);
+        let salt_v = php_try!(php.parse_bytes("salt", 32));
+        let mut salt = [0u8; 32];
+        salt.copy_from_slice(&salt_v);
+
+        let seip2 = php_try!(Self::new(cipher, aead, chunk_size, salt));
+        php.ok(seip2.into()).map(|pp| pp.set_processed(false))
+    }
+}
 
 impl MDC {
     /// Parses the body of an MDC packet.
@@ -2997,7 +3720,7 @@ impl MDC {
         make_php_try!(php);
 
         // Find the HashedReader pushed by the containing SEIP packet.
-        // In a well-formed message, this will be the outer most
+        // In a well-formed message, this will be the outermost
         // HashedReader on the BufferedReader stack: we pushed it
         // there when we started decrypting the SEIP packet, and an
         // MDC packet is the last packet in a SEIP container.
@@ -3016,8 +3739,8 @@ impl MDC {
                             let h = state.sig_group_mut().hashes
                                 .iter_mut().find_map(
                                     |mode|
-                                    if mode.map(|ctx| ctx.algo()) ==
-                                        HashingMode::Binary(HashAlgorithm::SHA1)
+                                    if matches!(mode.map(|ctx| ctx.algo()),
+                                        HashingMode::Binary(_, HashAlgorithm::SHA1))
                                     {
                                         Some(mode.as_mut())
                                     } else {
@@ -3026,7 +3749,7 @@ impl MDC {
                             let _ = h.digest(&mut computed_digest);
                         }
 
-                        // If the outer most HashedReader is not the
+                        // If the outermost HashedReader is not the
                         // matching HashedReader, then the message is
                         // malformed.
                         break;
@@ -3047,62 +3770,29 @@ impl MDC {
 
 impl_parse_with_buffered_reader!(MDC);
 
-impl AED {
-    /// Parses the body of a AED packet.
+impl Padding {
+    /// Parses the body of a padding packet.
     fn parse(mut php: PacketHeaderParser) -> Result<PacketParser> {
-        tracer!(TRACE, "AED::parse", php.recursion_depth());
+        tracer!(TRACE, "Padding::parse", php.recursion_depth());
         make_php_try!(php);
-        let version = php_try!(php.parse_u8("version"));
-
-        match version {
-            1 => AED1::parse(php),
-            _ => php.fail("unknown version"),
-        }
+        // XXX: I don't think we should capture the body.
+        let value = php_try!(php.parse_bytes_eof("value"));
+        php.ok(Packet::Padding(Padding::from(value)))
     }
 }
 
-impl_parse_with_buffered_reader!(AED);
-
-impl AED1 {
-    /// Parses the body of a AED packet.
-    fn parse(mut php: PacketHeaderParser) -> Result<PacketParser> {
-        tracer!(TRACE, "AED1::parse", php.recursion_depth());
-        make_php_try!(php);
-        let cipher: SymmetricAlgorithm =
-            php_try!(php.parse_u8("sym_algo")).into();
-        let aead: AEADAlgorithm =
-            php_try!(php.parse_u8("aead_algo")).into();
-        let chunk_size = php_try!(php.parse_u8("chunk_size"));
-
-        // DRAFT 4880bis-08, section 5.16: "An implementation MUST
-        // support chunk size octets with values from 0 to 56.  Chunk
-        // size octets with other values are reserved for future
-        // extensions."
-        if chunk_size > 56 {
-            return php.fail("unsupported chunk size");
-        }
-        let chunk_size: u64 = 1 << (chunk_size + 6);
-
-        let iv_size = php_try!(aead.nonce_size());
-        let iv = php_try!(php.parse_bytes("iv", iv_size));
-
-        let aed = php_try!(Self::new(
-            cipher, aead, chunk_size, iv.into_boxed_slice()
-        ));
-        php.ok(aed.into()).map(|pp| pp.set_processed(false))
-    }
-}
+impl_parse_with_buffered_reader!(Padding);
 
 impl MPI {
     /// Parses an OpenPGP MPI.
     ///
-    /// See [Section 3.2 of RFC 4880] for details.
+    /// See [Section 3.2 of RFC 9580] for details.
     ///
-    ///   [Section 3.2 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3.2
+    ///   [Section 3.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.2
     fn parse(name_len: &'static str,
              name: &'static str,
              php: &mut PacketHeaderParser<'_>) -> Result<Self> {
-        Ok(MPI::parse_common(name_len, name, false, false, php)?.into())
+        Ok(MPI::parse_common(name_len, name, false, true, php)?)
     }
 
     /// Parses an OpenPGP MPI.
@@ -3119,7 +3809,8 @@ impl MPI {
         parsing_secrets: bool,
         lenient_parsing: bool,
         php: &mut PacketHeaderParser<'_>)
-                 -> Result<Vec<u8>> {
+        -> Result<MPI>
+    {
         // When we are parsing secrets, we don't want to leak it
         // accidentally by revealing it in error messages, or indeed
         // by the kind of error.
@@ -3151,13 +3842,13 @@ impl MPI {
         if bits == 0 {
             // Now consume the data.
             php.parse_be_u16(name_len).expect("worked before");
-            return Ok(vec![]);
+            return Ok(MPI::zero());
         }
 
         let bytes = (bits + 7) / 8;
         let value = {
             let buf = php.reader.data_hard(2 + bytes)?;
-            Vec::from(&buf[2..2 + bytes])
+            &buf[2..2 + bytes]
         };
 
         let unused_bits = bytes * 8 - bits;
@@ -3187,6 +3878,9 @@ impl MPI {
                 ));
         }
 
+        let mpi = MPI::from_wire(bits, &value)
+            .expect("bits matches value length");
+
         // Now consume the data.  Note: we avoid using parse_bytes
         // here because MPIs may contain secrets, and we don't want to
         // casually leak them into the heap.  Also, we avoid doing a
@@ -3196,7 +3890,7 @@ impl MPI {
         php.field(name_len, 2);
         php.field(name, bytes);
 
-        Ok(value)
+        Ok(mpi)
     }
 }
 
@@ -3210,9 +3904,9 @@ impl_parse_with_buffered_reader!(
 impl ProtectedMPI {
     /// Parses an OpenPGP MPI containing secrets.
     ///
-    /// See [Section 3.2 of RFC 4880] for details.
+    /// See [Section 3.2 of RFC 9580] for details.
     ///
-    ///   [Section 3.2 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-3.2
+    ///   [Section 3.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-3.2
     fn parse(name_len: &'static str,
              name: &'static str,
              php: &mut PacketHeaderParser<'_>) -> Result<Self> {
@@ -3227,6 +3921,7 @@ impl PKESK {
         let version = php_try!(php.parse_u8("version"));
         match version {
             3 => PKESK3::parse(php),
+            6 => PKESK6::parse(php),
             _ => php.fail("unknown version"),
         }
     }
@@ -3239,16 +3934,26 @@ impl PKESK3 {
     fn parse(mut php: PacketHeaderParser) -> Result<PacketParser> {
         tracer!(TRACE, "PKESK3::parse", php.recursion_depth());
         make_php_try!(php);
-        let mut keyid = [0u8; 8];
-        keyid.copy_from_slice(&php_try!(php.parse_bytes("keyid", 8)));
+
+        let keyid = {
+            let mut keyid = [0u8; 8];
+            keyid.copy_from_slice(&php_try!(php.parse_bytes("keyid", 8)));
+
+            let keyid = KeyID::from_bytes(&keyid);
+            if keyid.is_wildcard() {
+                None
+            } else {
+                Some(keyid)
+            }
+        };
+
         let pk_algo: PublicKeyAlgorithm = php_try!(php.parse_u8("pk_algo")).into();
         if ! pk_algo.for_encryption() {
             return php.fail("not an encryption algorithm");
         }
         let mpis = crypto::mpi::Ciphertext::_parse(pk_algo, &mut php)?;
 
-        let pkesk = php_try!(PKESK3::new(KeyID::from_bytes(&keyid),
-                                         pk_algo, mpis));
+        let pkesk = php_try!(PKESK3::new(keyid, pk_algo, mpis));
         php.ok(pkesk.into())
     }
 }
@@ -3256,12 +3961,57 @@ impl PKESK3 {
 impl_parse_with_buffered_reader!(
     PKESK3,
     |reader| -> Result<Self> {
-        PKESK::from_reader(reader).map(|p| match p {
-            PKESK::V3(p) => p,
-            // XXX: Once we have a second variant.
-            //
-            // p => Err(Error::InvalidOperation(
-            //     format!("Not a PKESKv3 packet: {:?}", p)).into()),
+        PKESK::from_buffered_reader(reader).and_then(|p| match p {
+            PKESK::V3(p) => Ok(p),
+            p => Err(Error::InvalidOperation(
+                 format!("Not a PKESKv3 packet: {:?}", p)).into()),
+        })
+    });
+
+impl PKESK6 {
+    /// Parses the body of an PKESKv6 packet.
+    fn parse(mut php: PacketHeaderParser) -> Result<PacketParser> {
+        tracer!(TRACE, "PKESK6::parse", php.recursion_depth());
+        make_php_try!(php);
+        let fp_len = php_try!(php.parse_u8("recipient_len"));
+        let fingerprint = if fp_len == 0 {
+            None
+        } else {
+            // Get the version and sanity check the length.
+            let fp_version = php_try!(php.parse_u8("recipient_version"));
+            if let Some(expected_length) = match fp_version {
+                4 => Some(20),
+                6 => Some(32),
+                _ => None,
+            } {
+                if fp_len - 1 != expected_length {
+                    return php.fail("bad fingerprint length");
+                }
+            }
+            Some(Fingerprint::from_bytes(
+                fp_version,
+                &php_try!(php.parse_bytes("recipient", (fp_len - 1).into())))?)
+        };
+
+        let pk_algo: PublicKeyAlgorithm =
+            php_try!(php.parse_u8("pk_algo")).into();
+        if ! pk_algo.for_encryption() { // XXX
+            return php.fail("not an encryption algorithm");
+        }
+        let mpis = crypto::mpi::Ciphertext::_parse(pk_algo, &mut php)?;
+
+        let pkesk = php_try!(PKESK6::new(fingerprint, pk_algo, mpis));
+        php.ok(pkesk.into())
+    }
+}
+
+impl_parse_with_buffered_reader!(
+    PKESK6,
+    |reader| -> Result<Self> {
+        PKESK::from_buffered_reader(reader).and_then(|p| match p {
+            PKESK::V6(p) => Ok(p),
+            p => Err(Error::InvalidOperation(
+                 format!("Not a PKESKv6 packet: {:?}", p)).into()),
         })
     });
 
@@ -3289,7 +4039,7 @@ impl_parse_with_buffered_reader!(
                     "Excess data after packet".into()).into()),
         }
     });
-
+
 // State that lives for the life of the packet parser, not the life of
 // an individual packet.
 #[derive(Debug)]
@@ -3507,7 +4257,7 @@ impl PacketParserState {
 /// allow the caller to choose the behavior by either calling the
 /// [`PacketParser::recurse`] method or the [`PacketParser::next`]
 /// method, as appropriate.  OpenPGP doesn't impose any restrictions
-/// on the amount of nesting.  So, to prevent a denial of service
+/// on the amount of nesting.  So, to prevent a denial-of-service
 /// attack, the parsers don't recurse more than
 /// [`DEFAULT_MAX_RECURSION_DEPTH`] times, by default.
 ///
@@ -3605,7 +4355,6 @@ impl<'a> std::fmt::Debug for PacketParser<'a> {
 }
 
 /// The return value of PacketParser::parse.
-#[allow(clippy::upper_case_acronyms)]
 enum ParserResult<'a> {
     Success(PacketParser<'a>),
     EOF((Box<dyn BufferedReader<Cookie> + 'a>, PacketParserState, Vec<usize>)),
@@ -3617,7 +4366,7 @@ enum ParserResult<'a> {
 /// Once the [`PacketParser`] reaches the end of the input stream, it
 /// returns a [`PacketParserResult::EOF`] with a `PacketParserEOF`.
 /// This object provides information about the parsed stream, notably
-/// whether or not the packet stream was a well-formed [`Message`],
+/// whether the packet stream was a well-formed [`Message`],
 /// [`Cert`] or keyring.
 ///
 ///   [`Message`]: super::Message
@@ -3635,7 +4384,7 @@ enum ParserResult<'a> {
 /// use openpgp::parse::{Parse, PacketParserResult, PacketParser};
 ///
 /// let openpgp_data: &[u8] = // ...
-/// #    include_bytes!("../tests/data/keys/public-key.gpg");
+/// #    include_bytes!("../tests/data/keys/public-key.pgp");
 /// let mut ppr = PacketParser::from_bytes(openpgp_data)?;
 /// while let PacketParserResult::Some(mut pp) = ppr {
 ///     // Start parsing the next packet, recursing.
@@ -3710,7 +4459,7 @@ impl<'a> PacketParserEOF<'a> {
     /// use openpgp::parse::{Parse, PacketParserResult, PacketParser};
     ///
     /// let openpgp_data: &[u8] = // ...
-    /// #    include_bytes!("../tests/data/keys/public-key.gpg");
+    /// #    include_bytes!("../tests/data/keys/public-key.pgp");
     /// let mut ppr = PacketParser::from_bytes(openpgp_data)?;
     /// while let PacketParserResult::Some(mut pp) = ppr {
     ///     // Start parsing the next packet, recursing.
@@ -3755,7 +4504,7 @@ impl<'a> PacketParserEOF<'a> {
     /// use openpgp::parse::{Parse, PacketParserResult, PacketParser};
     ///
     /// let openpgp_data: &[u8] = // ...
-    /// #    include_bytes!("../tests/data/keys/public-key.gpg");
+    /// #    include_bytes!("../tests/data/keys/public-key.pgp");
     /// let mut ppr = PacketParser::from_bytes(openpgp_data)?;
     /// while let PacketParserResult::Some(mut pp) = ppr {
     ///     // Start parsing the next packet, recursing.
@@ -3799,7 +4548,7 @@ impl<'a> PacketParserEOF<'a> {
     /// use openpgp::parse::{Parse, PacketParserResult, PacketParser};
     ///
     /// let openpgp_data: &[u8] = // ...
-    /// #    include_bytes!("../tests/data/keys/public-key.gpg");
+    /// #    include_bytes!("../tests/data/keys/public-key.pgp");
     /// let mut ppr = PacketParser::from_bytes(openpgp_data)?;
     /// while let PacketParserResult::Some(mut pp) = ppr {
     ///     // Start parsing the next packet, recursing.
@@ -3837,7 +4586,7 @@ impl<'a> PacketParserEOF<'a> {
     /// use openpgp::parse::{Parse, PacketParserResult, PacketParser};
     ///
     /// let openpgp_data: &[u8] = // ...
-    /// #    include_bytes!("../tests/data/keys/public-key.gpg");
+    /// #    include_bytes!("../tests/data/keys/public-key.pgp");
     /// let mut ppr = PacketParser::from_bytes(openpgp_data)?;
     /// while let PacketParserResult::Some(mut pp) = ppr {
     ///     // Start parsing the next packet, recursing.
@@ -3871,7 +4620,7 @@ impl<'a> PacketParserEOF<'a> {
     /// use openpgp::parse::{Parse, PacketParserResult, PacketParser};
     ///
     /// let openpgp_data: &[u8] = // ...
-    /// #    include_bytes!("../tests/data/keys/public-key.gpg");
+    /// #    include_bytes!("../tests/data/keys/public-key.pgp");
     /// let mut ppr = PacketParser::from_bytes(openpgp_data)?;
     /// while let PacketParserResult::Some(mut pp) = ppr {
     ///     // Start parsing the next packet, recursing.
@@ -3964,7 +4713,7 @@ impl<'a> PacketParserResult<'a> {
     /// Produces a new `Result`, containing references into the
     /// original `PacketParserResult`, leaving the original in place.
     pub fn as_ref(&self)
-                  -> StdResult<&PacketParser<'a>, &PacketParserEOF> {
+                  -> StdResult<&PacketParser<'a>, &PacketParserEOF<'a>> {
         match self {
             PacketParserResult::Some(pp) => Ok(pp),
             PacketParserResult::EOF(eof) => Err(eof),
@@ -4019,36 +4768,11 @@ impl<'a> Parse<'a, PacketParserResult<'a>> for PacketParser<'a> {
     where
         R: BufferedReader<Cookie> + 'a,
     {
-        PacketParserBuilder::from_buffered_reader(reader)?.build()
-    }
-
-    /// Starts parsing an OpenPGP message stored in a `std::io::Read` object.
-    ///
-    /// This function returns a `PacketParser` for the first packet in
-    /// the stream.
-    fn from_reader<R: io::Read + 'a + Send + Sync>(reader: R)
-            -> Result<PacketParserResult<'a>> {
-        PacketParserBuilder::from_reader(reader)?.build()
-    }
-
-    /// Starts parsing an OpenPGP message stored in a file named `path`.
-    ///
-    /// This function returns a `PacketParser` for the first packet in
-    /// the stream.
-    fn from_file<P: AsRef<Path>>(path: P)
-            -> Result<PacketParserResult<'a>> {
-        PacketParserBuilder::from_file(path)?.build()
-    }
-
-    /// Starts parsing an OpenPGP message stored in a buffer.
-    ///
-    /// This function returns a `PacketParser` for the first packet in
-    /// the stream.
-    fn from_bytes<D: AsRef<[u8]> + ?Sized + Send + Sync>(data: &'a D)
-            -> Result<PacketParserResult<'a>> {
-        PacketParserBuilder::from_bytes(data)?.build()
+        PacketParserBuilder::from_buffered_reader(reader.into_boxed())?.build()
     }
 }
+
+impl<'a> crate::seal::Sealed for PacketParser<'a> {}
 
 impl <'a> PacketParser<'a> {
     /// Starts parsing an OpenPGP message stored in a `BufferedReader`
@@ -4113,7 +4837,7 @@ impl <'a> PacketParser<'a> {
     ///
     /// // Parse an encrypted message.
     /// let message_data: &[u8] = // ...
-    /// #    include_bytes!("../tests/data/messages/encrypted-aes256-password-123.gpg");
+    /// #    include_bytes!("../tests/data/messages/encrypted-aes256-password-123.pgp");
     /// let mut ppr = PacketParser::from_bytes(message_data)?;
     /// while let PacketParserResult::Some(mut pp) = ppr {
     ///     if let Packet::SEIP(_) = pp.packet {
@@ -4132,15 +4856,6 @@ impl <'a> PacketParser<'a> {
     /// ```
     pub fn processed(&self) -> bool {
         self.processed
-    }
-
-    /// Returns whether the packet's contents are encrypted.
-    ///
-    /// This function has been obsoleted by the negation of
-    /// [`PacketParser::processed`].
-    #[deprecated(since = "1.10.0", note = "Use !processed()")]
-    pub fn encrypted(&self) -> bool {
-        !self.processed()
     }
 
     /// Returns the path of the last packet.
@@ -4169,8 +4884,8 @@ impl <'a> PacketParser<'a> {
     /// let mut ppr = PacketParser::from_bytes(message_data)?;
     /// while let PacketParserResult::Some(mut pp) = ppr {
     ///     match pp.packet {
-    ///         Packet::CompressedData(_) => assert_eq!(pp.last_path(), &[]),
-    ///         Packet::Literal(_) => assert_eq!(pp.last_path(), &[0]),
+    ///         Packet::CompressedData(_) => assert_eq!(pp.last_path(), &[] as &[usize]),
+    ///         Packet::Literal(_) => assert_eq!(pp.last_path(), &[0usize]),
     ///         _ => (),
     ///     }
     ///
@@ -4425,10 +5140,9 @@ impl <'a> PacketParser<'a> {
     ///
     /// Currently, we only try to recover the most interesting
     /// packets.
-    pub(crate) fn plausible_cert<C, T>(bio: &mut buffered_reader::Dup<T, C>,
-                                       header: &Header)
+    pub(crate) fn plausible_cert(bio: &mut dyn BufferedReader<Cookie>,
+                                 header: &Header)
         -> Result<()>
-        where T: BufferedReader<C>, C: fmt::Debug + Send + Sync
     {
         let bad = Err(
             Error::MalformedPacket("Can't make an educated case".into()).into());
@@ -4439,6 +5153,16 @@ impl <'a> PacketParser<'a> {
                 Err(Error::MalformedPacket("Looks like garbage".into()).into()),
 
             Tag::Marker => Marker::plausible(bio, header),
+            Tag::Padding => {
+                // Even though a padding packet may occur here, it has
+                // so little structure, that we're likely better off
+                // trying to find the next packet.
+                //
+                // XXX: We could optimize that though, by using the
+                // potential padding packet's length to see if the
+                // next packet is plausible.
+                bad
+            },
             Tag::Signature => Signature::plausible(bio, header),
 
             Tag::SecretKey => Key::plausible(bio, header),
@@ -4557,7 +5281,7 @@ impl <'a> PacketParser<'a> {
                     }
 
                     if state.first_packet {
-                        // We don't try to recover if we haven't see
+                        // We don't try to recover if we haven't seen
                         // any packets.
                         return Err(orig_error.unwrap());
                     }
@@ -4698,7 +5422,7 @@ impl <'a> PacketParser<'a> {
             Tag::SEIP =>                SEIP::parse(parser),
             Tag::MDC =>                 MDC::parse(parser),
             Tag::PKESK =>               PKESK::parse(parser),
-            Tag::AED =>                 AED::parse(parser),
+            Tag::Padding =>             Padding::parse(parser),
             _ => Unknown::parse(parser,
                                 Error::UnsupportedPacketType(tag).into()),
         }?;
@@ -4923,7 +5647,7 @@ impl <'a> PacketParser<'a> {
 
         match self.packet {
             // Packets that recurse.
-            Packet::CompressedData(_) | Packet::SEIP(_) | Packet::AED(_)
+            Packet::CompressedData(_) | Packet::SEIP(_)
                 if self.processed =>
             {
                 if self.recursion_depth() as u8
@@ -4983,8 +5707,9 @@ impl <'a> PacketParser<'a> {
                 | Packet::Marker(_) | Packet::Trust(_)
                 | Packet::UserID(_) | Packet::UserAttribute(_)
                 | Packet::Literal(_) | Packet::PKESK(_) | Packet::SKESK(_)
-                | Packet::SEIP(_) | Packet::MDC(_) | Packet::AED(_)
-                | Packet::CompressedData(_) => {
+                | Packet::SEIP(_) | Packet::MDC(_)
+                | Packet::CompressedData(_)
+                | Packet::Padding(_) => {
                 // Drop through.
                 t!("A {:?} packet is not a container, not recursing.",
                    self.packet.tag());
@@ -5012,7 +5737,7 @@ impl <'a> PacketParser<'a> {
     ///
     /// // Parse a message.
     /// let message_data: &[u8] = // ...
-    /// #   include_bytes!("../tests/data/messages/literal-mode-t-partial-body.gpg");
+    /// #   include_bytes!("../tests/data/messages/literal-mode-t-partial-body.pgp");
     /// let mut ppr = PacketParser::from_bytes(message_data)?;
     /// while let PacketParserResult::Some(mut pp) = ppr {
     ///     // Process the packet.
@@ -5076,16 +5801,15 @@ impl <'a> PacketParser<'a> {
             }
         }
 
-        use std::ops::DerefMut;
         match &mut self.packet {
             Packet::Literal(p) => set_or_extend(rest, p.container_mut(), false),
             Packet::Unknown(p) => set_or_extend(rest, p.container_mut(), false),
             Packet::CompressedData(p) =>
-                set_or_extend(rest, p.deref_mut(), self.processed),
-            Packet::SEIP(p) =>
-                set_or_extend(rest, p.deref_mut(), self.processed),
-            Packet::AED(p) =>
-                set_or_extend(rest, p.deref_mut(), self.processed),
+                set_or_extend(rest, p.container_mut(), self.processed),
+            Packet::SEIP(SEIP::V1(p)) =>
+                set_or_extend(rest, p.container_mut(), self.processed),
+            Packet::SEIP(SEIP::V2(p)) =>
+                set_or_extend(rest, p.container_mut(), self.processed),
             p => {
                 if !rest.is_empty() {
                     Err(Error::MalformedPacket(
@@ -5157,7 +5881,6 @@ impl <'a> PacketParser<'a> {
                     // this as opaque content to the message validator.
                     let mut path = self.path().to_vec();
                     path.push(0);
-                    #[allow(deprecated)]
                     self.state.message_validator.push_token(
                         message::Token::OpaqueContent, &path);
                 }
@@ -5263,9 +5986,16 @@ impl <'a> PacketParser<'a> {
         self.map.take()
     }
 
-    /// Checks if we are processing a signed message using the
+    /// Checks if we are processing a message encoded using the
     /// Cleartext Signature Framework.
-    pub(crate) fn processing_csf_message(&self) -> bool {
+    ///
+    /// By default, the `PacketParser` does not parse messages encoded
+    /// using the signature framework.  (If it encounters such a
+    /// message, it only returns the `Signature`).  Use
+    /// [`PacketParserBuilder::process_csf_message`] to enable parsing
+    /// messages encoded using the [cleartext signature
+    /// framework](https://www.rfc-editor.org/rfc/rfc9580.html#name-cleartext-signature-framew).
+    pub fn processing_csf_message(&self) -> bool {
         Cookie::processing_csf_message(&self.reader)
     }
 }
@@ -5410,7 +6140,7 @@ fn packet_parser_reader_interface() {
     // A message containing a compressed packet that contains a
     // literal packet.
     let pp = PacketParser::from_bytes(
-        crate::tests::message("compressed-data-algo-1.gpg")).unwrap().unwrap();
+        crate::tests::message("compressed-data-algo-1.pgp")).unwrap().unwrap();
 
     // The message has the form:
     //
@@ -5453,7 +6183,7 @@ fn packet_parser_reader_interface() {
     // is just EOF).
     let (packet, ppr) = pp.recurse().unwrap();
     assert!(ppr.is_eof());
-    // Since we read all of the data, we expect content to be None.
+    // Since we read all the data, we expect content to be None.
     assert_eq!(packet.unprocessed_body().unwrap().len(), 0);
 }
 
@@ -5484,7 +6214,7 @@ impl<'a> PacketParser<'a> {
     ///
     /// // Parse an encrypted message.
     /// let message_data: &[u8] = // ...
-    /// #    include_bytes!("../tests/data/messages/encrypted-aes256-password-123.gpg");
+    /// #    include_bytes!("../tests/data/messages/encrypted-aes256-password-123.pgp");
     /// let mut ppr = PacketParser::from_bytes(message_data)?;
     /// while let PacketParserResult::Some(mut pp) = ppr {
     ///     if let Packet::SEIP(_) = pp.packet {
@@ -5506,9 +6236,9 @@ impl<'a> PacketParser<'a> {
     /// fails.  In combination with certain asymmetric algorithms
     /// (RSA), this may lead to compromise of secret key material or
     /// (partial) recovery of the message's plain text.  See [Section
-    /// 14 of RFC 4880].
+    /// 13 of RFC 9580].
     ///
-    ///   [Section 14 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-14
+    ///   [Section 13 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-13
     ///
     /// DO NOT relay these errors in situations where an attacker can
     /// request decryption of messages in an automated fashion.  The
@@ -5524,8 +6254,18 @@ impl<'a> PacketParser<'a> {
     /// OpenPGP].
     ///
     ///   [Format Oracles on OpenPGP]: https://www.ssi.gouv.fr/uploads/2015/05/format-Oracles-on-OpenPGP.pdf
-    pub fn decrypt(&mut self, algo: SymmetricAlgorithm, key: &SessionKey)
-        -> Result<()>
+    pub fn decrypt<A>(&mut self, algo: A, key: &SessionKey)
+                      -> Result<()>
+    where
+        A: Into<Option<SymmetricAlgorithm>>,
+    {
+        self.decrypt_(algo.into(), key)
+    }
+
+    fn decrypt_(&mut self,
+                algo: Option<SymmetricAlgorithm>,
+                key: &SessionKey)
+                -> Result<()>
     {
         let indent = self.recursion_depth();
         tracer!(TRACE, "PacketParser::decrypt", indent);
@@ -5539,22 +6279,39 @@ impl<'a> PacketParser<'a> {
                 "Packet not encrypted.".to_string()).into());
         }
 
-        if algo.key_size()? != key.len () {
-            return Err(Error::InvalidOperation(
-                format!("Bad key size: {} expected: {}",
-                        key.len(), algo.key_size()?)).into());
-        }
-
         match self.packet.clone() {
-            Packet::SEIP(_) => {
+            Packet::SEIP(SEIP::V1(_)) => {
+                use crate::crypto::symmetric::{
+                    BlockCipherMode,
+                    UnpaddingMode,
+                };
+
+                let algo = if let Some(a) = algo {
+                    a
+                } else {
+                    return Err(Error::InvalidOperation(
+                        "Trying to decrypt a SEIPDv1 packet: \
+                         no symmetric algorithm given".into()).into());
+                };
+
+                if algo.key_size()? != key.len () {
+                    return Err(Error::InvalidOperation(
+                        format!("Bad key size: {} expected: {}",
+                                key.len(), algo.key_size()?)).into());
+                }
+
                 // Get the first blocksize plus two bytes and check
                 // whether we can decrypt them using the provided key.
                 // Don't actually consume them in case we can't.
                 let bl = algo.block_size()?;
 
                 {
-                    let mut dec = Decryptor::new(
-                        algo, key, &self.data_hard(bl + 2)?[..bl + 2])?;
+                    let cur = buffered_reader::Memory::with_cookie(
+                        &self.data_hard(bl + 2)?[..bl + 2],
+                        Default::default());
+                    let mut dec = InternalDecryptor::new(
+                        algo, BlockCipherMode::CFB, UnpaddingMode::None,
+                        key, None, cur)?;
                     let mut header = vec![ 0u8; bl + 2 ];
                     dec.read_exact(&mut header)?;
 
@@ -5571,8 +6328,9 @@ impl<'a> PacketParser<'a> {
                 // This can't fail, because we create a decryptor
                 // above with the same parameters.
                 let reader = self.take_reader();
-                let mut reader = BufferedReaderDecryptor::with_cookie(
-                    algo, key, reader, Cookie::default()).unwrap();
+                let mut reader = Decryptor::with_cookie(
+                    algo, BlockCipherMode::CFB, UnpaddingMode::None,
+                    key, None, reader, Cookie::default())?;
                 reader.cookie_mut().level = Some(self.recursion_depth());
 
                 t!("Pushing Decryptor, level {:?}.", reader.cookie_ref().level);
@@ -5580,7 +6338,7 @@ impl<'a> PacketParser<'a> {
                 // And the hasher.
                 let mut reader = HashedReader::new(
                     reader, HashesFor::MDC,
-                    vec![HashingMode::Binary(HashAlgorithm::SHA1)])?;
+                    vec![HashingMode::Binary(vec![], HashAlgorithm::SHA1)])?;
                 reader.cookie_mut().level = Some(self.recursion_depth());
 
                 t!("Pushing HashedReader, level {:?}.",
@@ -5618,9 +6376,16 @@ impl<'a> PacketParser<'a> {
                 Ok(())
             },
 
-            Packet::AED(AED::V1(aed)) => {
+            Packet::SEIP(SEIP::V2(seip)) => {
                 let chunk_size =
-                    aead::chunk_size_usize(aed.chunk_size())?;
+                    aead::chunk_size_usize(seip.chunk_size())?;
+
+                let schedule = aead::SEIPv2Schedule::new(
+                    key,
+                    seip.symmetric_algo(),
+                    seip.aead(),
+                    chunk_size,
+                    seip.salt())?;
 
                 // Read the first chunk and check whether we can
                 // decrypt it using the provided key.  Don't actually
@@ -5631,39 +6396,29 @@ impl<'a> PacketParser<'a> {
                     // it has a partial block and it needs to verify
                     // the final chunk.
                     let amount = aead::chunk_size_usize(
-                        aed.chunk_digest_size()?
-                        + aed.aead().digest_size()? as u64)?;
+                        seip.chunk_digest_size()?
+                        + seip.aead().digest_size()? as u64)?;
 
                     let data = self.data(amount)?;
-                    let schedule = aead::AEDv1Schedule::new(
-                        aed.symmetric_algo(),
-                        aed.aead(),
-                        chunk_size,
-                        aed.iv())?;
+                    let cur = buffered_reader::Memory::with_cookie(
+                        &data[..cmp::min(data.len(), amount)],
+                        Default::default());
 
-                    let dec = aead::Decryptor::new(
-                        aed.symmetric_algo(), aed.aead(), chunk_size,
-                        schedule, key.clone(),
-                        &data[..cmp::min(data.len(), amount)])?;
+                    let dec = aead::InternalDecryptor::new(
+                        seip.symmetric_algo(), seip.aead(), chunk_size,
+                        schedule.clone(),
+                        cur)?;
                     let mut chunk = Vec::new();
-                    dec.take(aed.chunk_size() as u64).read_to_end(&mut chunk)?;
+                    dec.take(seip.chunk_size() as u64).read_to_end(&mut chunk)?;
                 }
 
                 // Ok, we can decrypt the data.  Push a Decryptor and
                 // a HashedReader on the `BufferedReader` stack.
 
-                // This can't fail, because we create a decryptor
-                // above with the same parameters.
-                let schedule = aead::AEDv1Schedule::new(
-                    aed.symmetric_algo(),
-                    aed.aead(),
-                    chunk_size,
-                    aed.iv())?;
-
                 let reader = self.take_reader();
-                let mut reader = aead::BufferedReaderDecryptor::with_cookie(
-                    aed.symmetric_algo(), aed.aead(), chunk_size,
-                    schedule, key.clone(), reader, Cookie::default()).unwrap();
+                let mut reader = aead::Decryptor::with_cookie(
+                    seip.symmetric_algo(), seip.aead(), chunk_size,
+                    schedule, reader, Cookie::default()).unwrap();
                 reader.cookie_mut().level = Some(self.recursion_depth());
 
                 t!("Pushing aead::Decryptor, level {:?}.",
@@ -5718,7 +6473,7 @@ mod test {
         // And simple length encodings (no indeterminate length
         // encodings).
         DecryptTest {
-            filename: "encrypted-aes256-password-123.gpg",
+            filename: "encrypted-aes256-password-123.pgp",
             algo: SymmetricAlgorithm::AES256,
             aead_algo: None,
             key_hex: "7EF4F08C44F780BEA866961423306166B8912C43352F3D9617F745E4E3939710",
@@ -5731,7 +6486,7 @@ mod test {
             ],
         },
         DecryptTest {
-            filename: "encrypted-aes192-password-123456.gpg",
+            filename: "encrypted-aes192-password-123456.pgp",
             algo: SymmetricAlgorithm::AES192,
             aead_algo: None,
             key_hex: "B2F747F207EFF198A6C826F1D398DE037986218ED468DB61",
@@ -5744,7 +6499,7 @@ mod test {
             ],
         },
         DecryptTest {
-            filename: "encrypted-aes128-password-123456789.gpg",
+            filename: "encrypted-aes128-password-123456789.pgp",
             algo: SymmetricAlgorithm::AES128,
             aead_algo: None,
             key_hex: "AC0553096429260B4A90B1CEC842D6A0",
@@ -5764,10 +6519,10 @@ mod test {
         //         --cipher-algo camellia256 \
         //         --s2k-cipher-algo camellia256 \
         //         --encrypt --symmetric \
-        //         -o encrypted-camellia256-password-123.gpg \
+        //         -o encrypted-camellia256-password-123.pgp \
         //         a-cypherpunks-manifesto.txt
         DecryptTest {
-            filename: "encrypted-camellia256-password-123.gpg",
+            filename: "encrypted-camellia256-password-123.pgp",
             algo: SymmetricAlgorithm::Camellia256,
             aead_algo: None,
             key_hex: "FC9644B500B9D0540880CB44B40F8C89\
@@ -5781,7 +6536,7 @@ mod test {
             ],
         },
         DecryptTest {
-            filename: "encrypted-camellia192-password-123.gpg",
+            filename: "encrypted-camellia192-password-123.pgp",
             algo: SymmetricAlgorithm::Camellia192,
             aead_algo: None,
             key_hex: "EC941DB1C5F4D3605E3F3C10B30888DA3287256E55CC978B",
@@ -5794,7 +6549,7 @@ mod test {
             ],
         },
         DecryptTest {
-            filename: "encrypted-camellia128-password-123.gpg",
+            filename: "encrypted-camellia128-password-123.pgp",
             algo: SymmetricAlgorithm::Camellia128,
             aead_algo: None,
             key_hex: "E1CF87BF2E030CC89CBC0F03EC2B7DF5",
@@ -5808,7 +6563,7 @@ mod test {
         },
 
         DecryptTest {
-            filename: "encrypted-twofish-password-red-fish-blue-fish.gpg",
+            filename: "encrypted-twofish-password-red-fish-blue-fish.pgp",
             algo: SymmetricAlgorithm::Twofish,
             aead_algo: None,
             key_hex: "96AFE1EDFA7C9CB7E8B23484C718015E5159CFA268594180D4DB68B2543393CB",
@@ -5886,32 +6641,6 @@ mod test {
                 (Tag::MDC, &[ 1, 3 ]),
             ],
         },
-
-        // AEAD encrypted messages.
-        DecryptTest {
-            filename: "aed/msg-aes128-eax-chunk-size-64-password-123.pgp",
-            algo: SymmetricAlgorithm::AES128,
-            aead_algo: Some(AEADAlgorithm::EAX),
-            key_hex: "E88151F2B6F6F6F0AE6B56ED247AA61B",
-            plaintext: Data::File("a-cypherpunks-manifesto.txt"),
-            paths: &[
-                (Tag::SKESK, &[ 0 ]),
-                (Tag::AED, &[ 1 ]),
-                (Tag::Literal, &[ 1, 0 ]),
-            ],
-        },
-        DecryptTest {
-            filename: "aed/msg-aes128-eax-chunk-size-4194304-password-123.pgp",
-            algo: SymmetricAlgorithm::AES128,
-            aead_algo: Some(AEADAlgorithm::EAX),
-            key_hex: "918E6BF5C6CE4320D014735AF27BFA76",
-            plaintext: Data::File("a-cypherpunks-manifesto.txt"),
-            paths: &[
-                (Tag::SKESK, &[ 0 ]),
-                (Tag::AED, &[ 1 ]),
-                (Tag::Literal, &[ 1, 0 ]),
-            ],
-        },
     ];
 
     // Consume packets until we get to one in `keep`.
@@ -5980,7 +6709,7 @@ mod test {
                 crate::tests::message(test.filename)).unwrap()
                 .buffer_unread_content()
                 .build()
-                .expect(&format!("Error reading {}", test.filename)[..]);
+                .unwrap_or_else(|_| panic!("Error reading {}", test.filename));
 
             let mut ppr = consume_until(
                 ppr, false, &[ Tag::SEIP, Tag::AED ][..],
@@ -5989,9 +6718,9 @@ mod test {
                 let key = crate::fmt::from_hex(test.key_hex, false)
                     .unwrap().into();
 
-                pp.decrypt(test.algo, &key).unwrap();
+                pp.decrypt(Some(test.algo), &key).unwrap();
             } else {
-                panic!("Expected a SEIP/AED packet.  Got: {:?}", ppr);
+                panic!("Expected a SEIP packet.  Got: {:?}", ppr);
             }
 
             let mut ppr = consume_until(
@@ -6075,7 +6804,7 @@ mod test {
             let mut ppr = PacketParserBuilder::from_bytes(&buf)
                 .unwrap()
                 .build()
-                .expect(&format!("Error reading {}", test.filename)[..]);
+                .unwrap_or_else(|_| panic!("Error reading {}", test.filename));
 
             // Make sure we actually decrypted...
             let mut saw_literal = false;
@@ -6083,10 +6812,10 @@ mod test {
                 pp.possible_message().unwrap();
 
                 match pp.packet {
-                    Packet::SEIP(_) | Packet::AED(_) => {
+                    Packet::SEIP(_) => {
                         let key = crate::fmt::from_hex(test.key_hex, false)
                             .unwrap().into();
-                        pp.decrypt(test.algo, &key).unwrap();
+                        pp.decrypt(Some(test.algo), &key).unwrap();
                     },
                     Packet::Literal(_) => {
                         assert!(! saw_literal);
@@ -6114,7 +6843,7 @@ mod test {
         let marker_after = marker & 2 > 0;
 
         for test in &["testy.pgp",
-                      "lutz.gpg",
+                      "lutz.pgp",
                       "testy-new.pgp",
                       "neal.pgp"]
         {
@@ -6131,7 +6860,7 @@ mod test {
             let mut ppr = PacketParserBuilder::from_bytes(&buf)
                 .unwrap()
                 .build()
-                .expect(&format!("Error reading {:?}", test));
+                .unwrap_or_else(|_| panic!("Error reading {:?}", test));
 
             while let PacketParserResult::Some(pp) = ppr {
                 assert!(pp.possible_keyring().is_ok());
@@ -6154,7 +6883,7 @@ mod test {
         let marker_after = marker & 2 > 0;
 
         for test in &["testy.pgp",
-                      "lutz.gpg",
+                      "lutz.pgp",
                       "testy-new.pgp",
                       "neal.pgp"]
         {
@@ -6170,7 +6899,7 @@ mod test {
             let mut ppr = PacketParserBuilder::from_bytes(&buf)
                 .unwrap()
                 .build()
-                .expect(&format!("Error reading {:?}", test));
+                .unwrap_or_else(|_| panic!("Error reading {:?}", test));
 
             while let PacketParserResult::Some(pp) = ppr {
                 assert!(pp.possible_keyring().is_ok());
@@ -6195,7 +6924,7 @@ mod test {
             let mut ppr = PacketParserBuilder::from_bytes(
                 crate::tests::message(test.filename)).unwrap()
                 .build()
-                .expect(&format!("Error reading {}", test.filename)[..]);
+                .unwrap_or_else(|_| panic!("Error reading {}", test.filename));
 
             let mut saw_literal = false;
             while let PacketParserResult::Some(pp) = ppr {
@@ -6241,7 +6970,7 @@ mod test {
             let mut ppr = PacketParserBuilder::from_bytes(
                 crate::tests::message(test.filename)).unwrap()
                 .build()
-                .expect(&format!("Error reading {}", test.filename)[..]);
+                .unwrap_or_else(|_| panic!("Error reading {}", test.filename));
 
             let mut last_path = vec![];
 
@@ -6260,7 +6989,7 @@ mod test {
                 eprintln!("  {}: {:?}", pp.packet.tag(), pp.path());
 
                 match pp.packet {
-                    Packet::SEIP(_) | Packet::AED(_) => {
+                    Packet::SEIP(_) => {
                         let key = crate::fmt::from_hex(test.key_hex, false)
                             .unwrap().into();
 
@@ -6306,7 +7035,8 @@ mod test {
                 Packet::PublicSubkey(_) => subkeys += 1,
                 Packet::UserID(_) => userids += 1,
                 Packet::UserAttribute(_) => uas += 1,
-                Packet::Unknown(_) => {
+                Packet::Unknown(ref p) => {
+                    dbg!(p);
                     unknown += 1;
                 },
                 _ => (),
@@ -6325,7 +7055,7 @@ mod test {
     #[test]
     fn junk_prefix() {
         // Make sure we can read the first packet.
-        let msg = crate::tests::message("sig.gpg");
+        let msg = crate::tests::message("sig.pgp");
 
         let ppr = PacketParserBuilder::from_bytes(msg).unwrap()
             .dearmor(packet_parser_builder::Dearmor::Disabled)
@@ -6350,8 +7080,8 @@ mod test {
     /// Issue #141.
     #[test]
     fn truncated_packet() {
-        for msg in &[crate::tests::message("literal-mode-b.gpg"),
-                     crate::tests::message("literal-mode-t-partial-body.gpg"),
+        for msg in &[crate::tests::message("literal-mode-b.pgp"),
+                     crate::tests::message("literal-mode-t-partial-body.pgp"),
         ] {
             // Make sure we can read the first packet.
             let ppr = PacketParserBuilder::from_bytes(msg).unwrap()
@@ -6391,7 +7121,7 @@ mod test {
         }
 
         // But if we set the maximum packet size too low, it is parsed
-        // into a unknown packet.
+        // into an unknown packet.
         let ppr = PacketParserBuilder::from_bytes(&buf).unwrap()
             .max_packet_size(5)
             .build().unwrap();
@@ -6426,7 +7156,7 @@ mod test {
         // Decrypt, then call BufferedReader::next().
         eprintln!("Decrypt, then next():\n");
         let mut ppr = PacketParser::from_bytes(
-            crate::tests::message("encrypted-to-testy.gpg"))?;
+            crate::tests::message("encrypted-to-testy.pgp"))?;
         while let PacketParserResult::Some(mut pp) = ppr {
             match &pp.packet {
                 Packet::SEIP(_) => {
@@ -6442,7 +7172,7 @@ mod test {
         // Decrypt, buffer, then call BufferedReader::recurse().
         eprintln!("\nDecrypt, buffer, then recurse():\n");
         let mut ppr = PacketParser::from_bytes(
-            crate::tests::message("encrypted-to-testy.gpg"))?;
+            crate::tests::message("encrypted-to-testy.pgp"))?;
         while let PacketParserResult::Some(mut pp) = ppr {
             match &pp.packet {
                 Packet::SEIP(_) => {
@@ -6478,9 +7208,10 @@ mod test {
             crate::tests::file("edge-cases/malformed-embedded-sig.pgp"))?;
         let packet = &ppr.unwrap().packet;
         if let Packet::Unknown(_) = packet {
-            Ok(())
+            panic!("Can parse malformed MPIs, but failed to parse: {:?}",
+                   packet);
         } else {
-            panic!("expected unknown packet, got: {:?}", packet);
+            Ok(())
         }
     }
 
@@ -6497,13 +7228,13 @@ mod test {
         }
     }
 
-    /// Checks that the content hash is correctly computed whether or
-    /// not the content has been (fully) read.
+    /// Checks that the content hash is correctly computed whether
+    /// the content has been (fully) read.
     #[test]
     fn issue_537() -> Result<()> {
         // Buffer unread content.
         let ppr0 = PacketParserBuilder::from_bytes(
-            crate::tests::message("literal-mode-b.gpg"))?
+            crate::tests::message("literal-mode-b.pgp"))?
             .buffer_unread_content()
             .build()?;
         let pp0 = ppr0.unwrap();
@@ -6511,20 +7242,20 @@ mod test {
 
         // Drop unread content.
         let ppr1 = PacketParser::from_bytes(
-            crate::tests::message("literal-mode-b.gpg"))?;
+            crate::tests::message("literal-mode-b.pgp"))?;
         let pp1 = ppr1.unwrap();
         let (packet1, _) = pp1.recurse()?;
 
         // Read content.
         let ppr2 = PacketParser::from_bytes(
-            crate::tests::message("literal-mode-b.gpg"))?;
+            crate::tests::message("literal-mode-b.pgp"))?;
         let mut pp2 = ppr2.unwrap();
         io::copy(&mut pp2, &mut io::sink())?;
         let (packet2, _) = pp2.recurse()?;
 
         // Partially read content.
         let ppr3 = PacketParser::from_bytes(
-            crate::tests::message("literal-mode-b.gpg"))?;
+            crate::tests::message("literal-mode-b.pgp"))?;
         let mut pp3 = ppr3.unwrap();
         let mut buf = [0];
         let nread = pp3.read(&mut buf)?;
@@ -6565,7 +7296,7 @@ mod test {
             let mut message = Signer::with_template(
                 message, signing_keypair,
                 signature::SignatureBuilder::new(SignatureType::Text)
-            ).detached().build()?;
+            )?.detached().build()?;
             message.write_all(data)?;
             message.finalize()?;
         }
@@ -6576,18 +7307,15 @@ mod test {
                 Ok(vec![Cert::from_bytes(crate::tests::key("testy-new.pgp"))?])
             }
             fn check(&mut self, structure: MessageStructure) -> Result<()> {
-                for (i, layer) in structure.iter().enumerate() {
-                    assert_eq!(i, 0);
-                    if let MessageLayer::SignatureGroup { results } = layer {
-                        assert_eq!(results.len(), 1);
-                        results[0].as_ref().unwrap();
-                        assert!(results[0].is_ok());
-                        return Ok(());
-                    } else {
-                        unreachable!();
-                    }
-                }
-                unreachable!()
+                let [layer]: [&MessageLayer; 1] = structure
+                    .iter().collect::<Vec<_>>().try_into().unwrap();
+                let MessageLayer::SignatureGroup { results } = layer else {
+                    unreachable!();
+                };
+                assert_eq!(results.len(), 1);
+                results[0].as_ref().unwrap();
+                assert!(results[0].is_ok());
+                return Ok(());
             }
         }
 
@@ -6731,6 +7459,47 @@ heLBX8Pq0kUBwQz2iFAzRwOdgTBvH5KsDU9lmE
         Ok(())
     }
 
+    /// Tests issue 1024.
+    #[test]
+    fn malformed_secret_mpi() {
+        // GnuPG often generates encrypted secret key material with
+        // malformed MPIs.  Check that we can parse those keys.
+
+        use crate::Cert;
+
+        for filename in &[
+            "malformed-secret-mpi-1.pgp",
+            "malformed-secret-mpi-2.pgp",
+        ] {
+            eprintln!("Checking that we can parse {}", filename);
+
+            let bytes = crate::tests::key(filename);
+
+            let cert = Cert::from_bytes(bytes)
+                .expect("Can parse certificate");
+
+            let key = cert.primary_key().key().clone()
+                .parts_into_secret()
+                .expect("have secret key material");
+
+            let key = key.decrypt_secret(&"password".into())
+                .expect("Can decrypt secret key material");
+
+            let SecretKeyMaterial::Unencrypted(secret) = key.secret() else {
+                panic!("key is unencrypted");
+            };
+
+            // Assert that the secret MPIs are malformed.
+            secret.map(|secret| {
+                let crate::crypto::mpi::SecretKeyMaterial::EdDSA { scalar } = secret else {
+                    panic!("key is EdDSA");
+                };
+
+                assert!(! scalar.well_formed());
+            });
+        }
+    }
+
     /// Tests that junk pseudo-packets have a proper map when
     /// buffering is turned on.
     #[test]
@@ -6791,5 +7560,153 @@ yCsBO81bKqlfklugX5yRX5qTopuXX6KbWpFZXKJXUlGSetb4dXm+gYFBCRcA
             i += 1;
         }
         Ok(())
+    }
+
+    #[test]
+    fn nested_embedded_signatures() {
+        // Builds a crafted OpenPGP certificate (~44 KB) that crashes any process
+        // parsing it. The certificate contains a signature with 3000 nested
+        // EmbeddedSignature subpackets - enough to overflow the default 8 MB stack.
+        // This is the same path triggered by keyserver fetches (Cert::from_bytes),
+        // RPM signature verification, Autocrypt header parsing, etc.
+
+        use crate::Cert;
+
+        let dummy_rsa_sig = [0x00, 0x01, 0x01]; // MPI: 1-bit value 1
+
+        // Innermost signature: minimal valid v4 body plus one RSA signature MPI.
+        let mut sig = vec![
+            0x04, 0x00, 0x01, 0x08, // v4, Binary, RSA, SHA256
+            0x00, 0x00,             // hashed subpacket area: 0 bytes
+            0x00, 0x00,             // unhashed subpacket area: 0 bytes
+            0x00, 0x00,             // hash prefix
+        ];
+        sig.extend_from_slice(&dummy_rsa_sig);
+
+        // Nest 3000 times: each layer wraps the previous signature as an
+        // EmbeddedSignature subpacket (tag 32) in the unhashed area.
+        for _ in 0..3000 {
+            let c_len = 1 + sig.len();
+            let len_enc = if c_len < 192 {
+                vec![c_len as u8]
+            } else if c_len < 16320 {
+                let a = c_len - 192;
+                vec![((a >> 8) as u8) + 192, (a & 0xFF) as u8]
+            } else {
+                let l = c_len as u32;
+                vec![0xFF, (l >> 24) as u8, (l >> 16) as u8, (l >> 8) as u8, l as u8]
+            };
+
+            let mut sub = len_enc;
+            sub.push(32); // EmbeddedSignature subpacket tag
+            sub.extend(&sig);
+            if sub.len() > 65535 { break; } // SubpacketArea max size
+
+            let ulen = sub.len();
+            let mut outer = vec![
+                0x04, 0x00, 0x01, 0x08, 0x00, 0x00,
+                (ulen >> 8) as u8, (ulen & 0xFF) as u8,
+            ];
+            outer.extend(&sub);
+            outer.extend(&[0x00, 0x00]); // hash prefix
+            outer.extend_from_slice(&dummy_rsa_sig);
+            sig = outer;
+        }
+
+        // Wrap in a minimal OpenPGP certificate so the payload matches
+        // real-world delivery: keyserver fetch, RPM package, Autocrypt header.
+        sig[1] = 0x10; // patch signature type -> Generic Certification
+
+        if let Err(err) = Signature::from_bytes(&sig) {
+            let err = err.downcast::<Error>();
+            assert!(matches!(err, Ok(Error::MalformedPacket(_))));
+        } else {
+            panic!("Failed to rejected nested embedded signatures");
+        }
+
+        // Minimal v4 RSA public key body
+        let mut pk = vec![0x04, 0x00, 0x00, 0x00, 0x00, 0x01]; // v4, time=0, RSA
+        pk.extend(&[0x02, 0x00]);          // 512-bit modulus
+        pk.extend(&[0xFF; 64]);            // dummy modulus
+        pk.extend(&[0x00, 0x11]);          // 17-bit exponent
+        pk.extend(&[0x01, 0x00, 0x01]);    // e = 65537
+
+        let uid = b"Test <test@test.com>";
+
+        // Assemble: Public Key (tag 6) + UserID (tag 13) + Signature (tag 2)
+        let mut cert_data = Vec::new();
+        let header = |tag: u8, len: usize| {
+            let mut h = vec![0xC0 | tag];
+            if len < 192 { h.push(len as u8); }
+            else {
+                let l = len as u32;
+                h.extend([0xFF, (l >> 24) as u8, (l >> 16) as u8, (l >> 8) as u8, l as u8]);
+            }
+            h
+        };
+        cert_data.extend(header(6, pk.len()));
+        cert_data.extend(&pk);
+        cert_data.extend(header(13, uid.len()));
+        cert_data.extend(uid);
+        cert_data.extend(header(2, sig.len()));
+        cert_data.extend(&sig);
+
+        // We should be able to parse the certificate by rejecting the
+        // invalid signature.  If we parse the nested signatures, then
+        // we'll probably exhaust the stack and crash.
+        eprintln!("{} bytes ({:.1} KB), calling Cert::from_bytes()...",
+                  cert_data.len(), cert_data.len() as f64 / 1024.0);
+        let _ = Cert::from_bytes(&cert_data);
+        eprintln!("no crash (stack may be larger than default)");
+    }
+
+    #[test]
+    fn cleartext() {
+        // Check if we're processing a clear text message.
+
+        eprintln!("Checking a cleartext signature with the clear text \
+                   transformation enabled.");
+        let mut ppr = PacketParserBuilder::from_bytes(
+            crate::tests::message("a-cypherpunks-manifesto.txt.cleartext.sig"))
+            .expect("Can read file")
+            .process_csf_message(true)
+            .build()
+            .expect("Can build packet parser");
+
+        while let PacketParserResult::Some(pp) = ppr {
+            eprintln!("Have {:?} packet", pp.packet.tag());
+            assert!(pp.processing_csf_message());
+            ppr = pp.recurse().expect("well-formed message").1;
+        }
+
+        eprintln!("Checking a cleartext signature with the clear text \
+                   transformation disabled.");
+        let mut ppr = PacketParserBuilder::from_bytes(
+            crate::tests::message("a-cypherpunks-manifesto.txt.cleartext.sig"))
+            .expect("Can read file")
+            .process_csf_message(false)
+            .build()
+            .expect("Can build packet parser");
+
+        while let PacketParserResult::Some(pp) = ppr {
+            eprintln!("Have {:?} packet", pp.packet.tag());
+            assert!(! pp.processing_csf_message());
+            ppr = pp.recurse().expect("well-formed message").1;
+        }
+
+        eprintln!("Checking a detached signature with the clear text \
+                   transformation enabled.");
+        let mut ppr = PacketParserBuilder::from_bytes(
+            crate::tests::message("a-cypherpunks-manifesto.txt.ed25519.sig"))
+            .expect("Can read file")
+            .process_csf_message(true)
+            .build()
+            .expect("Can build packet parser");
+
+        while let PacketParserResult::Some(pp) = ppr {
+            eprintln!("Have {:?} packet", pp.packet.tag());
+            assert!(! pp.processing_csf_message());
+            ppr = pp.recurse().expect("well-formed message").1;
+        }
     }
 }

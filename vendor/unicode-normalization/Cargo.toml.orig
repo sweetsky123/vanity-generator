@@ -1,15 +1,24 @@
 [package]
 
 name = "unicode-normalization"
-version = "0.1.9"
-authors = ["kwantam <kwantam@gmail.com>"]
+version = "0.1.26"
+authors = [
+    "kwantam <kwantam@gmail.com>",
+    "Manish Goregaokar <manishsmail@gmail.com>",
+]
 
 homepage = "https://github.com/unicode-rs/unicode-normalization"
 repository = "https://github.com/unicode-rs/unicode-normalization"
 documentation = "https://docs.rs/unicode-normalization/"
 
-license = "MIT/Apache-2.0"
-keywords = ["text", "unicode", "normalization", "decomposition", "recomposition"]
+license = "(MIT OR Apache-2.0) AND Unicode-3.0"
+keywords = [
+    "text",
+    "unicode",
+    "normalization",
+    "decomposition",
+    "recomposition",
+]
 readme = "README.md"
 description = """
 This crate provides functions for normalization of
@@ -18,7 +27,17 @@ Decomposition and Recomposition, as described in
 Unicode Standard Annex #15.
 """
 
-exclude = [ "target/*", "Cargo.lock", "scripts/tmp", "*.txt", "src/normalization_tests.rs", "src/test.rs" ]
+rust-version = "1.36"
 
-[dependencies]
-smallvec = "0.6"
+edition = "2018"
+
+exclude = ["target/*", "Cargo.lock", "scripts/tmp", "*.txt", "tests/*"]
+
+[dependencies.tinyvec]
+version = "1"
+features = ["alloc"]
+
+
+[features]
+default = ["std"]
+std = []

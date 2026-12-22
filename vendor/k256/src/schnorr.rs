@@ -5,7 +5,7 @@
 //! [Schnorr signatures] are a simple group-based digital signature scheme with
 //! a number of desirable properties relating to security and composability:
 //!
-//! - Provably secure: strongly unforgable under chosen message attack (SUF-CMA).
+//! - Provably secure: strongly unforgeable under chosen message attack (SUF-CMA).
 //! - Non-malleable: signatures cannot be altered by an attacker and still verify.
 //! - Linear: multiple parties can collaborate to produce a valid signature
 //!   a.k.a. multisignatures.
@@ -28,19 +28,25 @@
 //!
 //! # Usage
 //!
-#![cfg_attr(feature = "std", doc = "```")]
-#![cfg_attr(not(feature = "std"), doc = "```ignore")]
-//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use k256::schnorr::{
-//!     signature::{Signer, Verifier},
-//!     SigningKey, VerifyingKey
+#![cfg_attr(all(feature = "getrandom", feature = "schnorr"), doc = "```")]
+#![cfg_attr(
+    not(all(feature = "getrandom", feature = "schnorr")),
+    doc = "```ignore"
+)]
+//! # fn main() -> Result<(), Box<dyn core::error::Error>> {
+//! // NOTE: requires the `getrandom` and `schnorr` crate features are enabled
+//! use k256::{
+//!     elliptic_curve::Generate,
+//!     schnorr::{
+//!         signature::{Signer, Verifier},
+//!         SigningKey, VerifyingKey
+//!     }
 //! };
-//! use rand_core::OsRng; // requires 'getrandom' feature
 //!
 //! //
 //! // Signing
 //! //
-//! let signing_key = SigningKey::random(&mut OsRng); // serialize with `.to_bytes()`
+//! let signing_key = SigningKey::generate(); // serialize with `.to_bytes()`
 //! let verifying_key_bytes = signing_key.verifying_key().to_bytes(); // 32-bytes
 //!
 //! let message = b"Schnorr signatures prove knowledge of a secret in the random oracle model";
@@ -66,9 +72,9 @@ mod signing;
 mod verifying;
 
 pub use self::{signing::SigningKey, verifying::VerifyingKey};
-pub use signature::{self, rand_core::CryptoRngCore, Error};
+pub use signature::{self, Error, rand_core::CryptoRng};
 
-use crate::{arithmetic::FieldElement, NonZeroScalar};
+use crate::{FieldBytes, NonZeroScalar, arithmetic::FieldElement};
 use core::fmt;
 use elliptic_curve::subtle::ConstantTimeEq;
 use sha2::{Digest, Sha256};
@@ -95,6 +101,7 @@ impl Signature {
     pub const BYTE_SIZE: usize = 64;
 
     /// Serialize this signature as bytes.
+    #[must_use]
     pub fn to_bytes(&self) -> SignatureBytes {
         let mut ret = [0; Self::BYTE_SIZE];
         let (r_bytes, s_bytes) = ret.split_at_mut(Self::BYTE_SIZE / 2);
@@ -116,6 +123,40 @@ impl Signature {
     /// Split this signature into its `r` and `s` components.
     fn split(&self) -> (&FieldElement, &NonZeroScalar) {
         (self.r(), self.s())
+    }
+
+    /// Parse a Taproot Schnorr from a byte array.
+    ///
+    /// # Errors
+    /// Returns [`Error`] if the signature failed to parse successfully.
+    pub fn from_bytes(bytes: &SignatureBytes) -> Result<Self> {
+        let components = FieldBytes::slice_as_chunks(bytes).0;
+        let r_bytes = components[0];
+        let s_bytes = components[1];
+
+        let r = FieldElement::from_bytes(&r_bytes)
+            .into_option()
+            .ok_or_else(Error::new)?;
+
+        // one of the rules for valid signatures: !is_infinite(R);
+        if r.is_zero().into() {
+            return Err(Error::new());
+        }
+
+        let s = NonZeroScalar::try_from(s_bytes.as_slice()).map_err(|_| Error::new())?;
+
+        Ok(Self { r, s })
+    }
+
+    /// Parse a Taproot Schnorr from a byte slice.
+    ///
+    /// # Errors
+    /// Returns [`Error`] if `bytes` is not 64-bytes (i.e. [`Signature::BYTE_SIZE`]) long or if it
+    /// otherwise failed to parse successfully.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
+        SignatureBytes::try_from(bytes)
+            .map_err(|_| Error::new())?
+            .try_into()
     }
 }
 
@@ -139,23 +180,27 @@ impl PartialEq for Signature {
     }
 }
 
+impl TryFrom<SignatureBytes> for Signature {
+    type Error = Error;
+
+    fn try_from(signature: SignatureBytes) -> Result<Signature> {
+        Signature::from_bytes(&signature)
+    }
+}
+
+impl TryFrom<&SignatureBytes> for Signature {
+    type Error = Error;
+
+    fn try_from(signature: &SignatureBytes) -> Result<Signature> {
+        Signature::from_bytes(signature)
+    }
+}
+
 impl TryFrom<&[u8]> for Signature {
     type Error = Error;
 
     fn try_from(bytes: &[u8]) -> Result<Signature> {
-        let (r_bytes, s_bytes) = bytes.split_at(Self::BYTE_SIZE / 2);
-
-        let r: FieldElement =
-            Option::from(FieldElement::from_bytes(r_bytes.into())).ok_or_else(Error::new)?;
-
-        // one of the rules for valid signatures: !is_infinite(R);
-        if r.is_zero().into() {
-            return Err(Error::new());
-        }
-
-        let s = NonZeroScalar::try_from(s_bytes).map_err(|_| Error::new())?;
-
-        Ok(Self { r, s })
+        Signature::from_slice(bytes)
     }
 }
 
@@ -171,10 +216,6 @@ impl signature::SignatureEncoding for Signature {
     fn to_bytes(&self) -> Self::Repr {
         self.into()
     }
-}
-
-impl signature::PrehashSignature for Signature {
-    type Digest = Sha256;
 }
 
 fn tagged_hash(tag: &[u8]) -> Sha256 {
@@ -266,7 +307,7 @@ mod tests {
     #[test]
     fn bip340_sign_vectors() {
         for vector in BIP340_SIGN_VECTORS {
-            let sk = SigningKey::from_bytes(&vector.secret_key).unwrap();
+            let sk = SigningKey::from_bytes(&vector.secret_key.into()).unwrap();
             assert_eq!(sk.verifying_key().to_bytes().as_slice(), &vector.public_key);
 
             let sig = sk
@@ -288,13 +329,14 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "alloc")]
     fn bip340_ext_sign_vectors() {
         // Test indexes 15-18 from https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv
         //
         // These tests all use the same key and aux
-        let sk = SigningKey::from_bytes(&hex!(
-            "0340034003400340034003400340034003400340034003400340034003400340"
-        ))
+        let sk = SigningKey::from_bytes(
+            &hex!("0340034003400340034003400340034003400340034003400340034003400340").into(),
+        )
         .unwrap();
 
         let aux_rand = [0u8; 32];
@@ -310,24 +352,30 @@ mod tests {
                 index: 15,
                 msg: vec![],
                 signature: hex!(
-                   "71535DB165ECD9FBBC046E5FFAEA61186BB6AD436732FCCC25291A55895464CF
+                    "71535DB165ECD9FBBC046E5FFAEA61186BB6AD436732FCCC25291A55895464CF
                     6069CE26BF03466228F19A3A62DB8A649F2D560FAC652827D1AF0574E427AB63"
-                )
+                ),
             },
             Bip340ExtTest {
                 index: 16,
                 msg: hex!("11").to_vec(),
-                signature: hex!("08A20A0AFEF64124649232E0693C583AB1B9934AE63B4C3511F3AE1134C6A303EA3173BFEA6683BD101FA5AA5DBC1996FE7CACFC5A577D33EC14564CEC2BACBF")
+                signature: hex!(
+                    "08A20A0AFEF64124649232E0693C583AB1B9934AE63B4C3511F3AE1134C6A303EA3173BFEA6683BD101FA5AA5DBC1996FE7CACFC5A577D33EC14564CEC2BACBF"
+                ),
             },
             Bip340ExtTest {
                 index: 17,
                 msg: hex!("0102030405060708090A0B0C0D0E0F1011").to_vec(),
-                signature: hex!("5130F39A4059B43BC7CAC09A19ECE52B5D8699D1A71E3C52DA9AFDB6B50AC370C4A482B77BF960F8681540E25B6771ECE1E5A37FD80E5A51897C5566A97EA5A5"),
+                signature: hex!(
+                    "5130F39A4059B43BC7CAC09A19ECE52B5D8699D1A71E3C52DA9AFDB6B50AC370C4A482B77BF960F8681540E25B6771ECE1E5A37FD80E5A51897C5566A97EA5A5"
+                ),
             },
             Bip340ExtTest {
                 index: 18,
                 msg: vec![0x99; 100],
-                signature: hex!("403B12B0D8555A344175EA7EC746566303321E5DBFA8BE6F091635163ECA79A8585ED3E3170807E7C03B720FC54C7B23897FCBA0E9D0B4A06894CFD249F22367"),
+                signature: hex!(
+                    "403B12B0D8555A344175EA7EC746566303321E5DBFA8BE6F091635163ECA79A8585ED3E3170807E7C03B720FC54C7B23897FCBA0E9D0B4A06894CFD249F22367"
+                ),
             },
         ];
 
@@ -494,7 +542,7 @@ mod tests {
     fn bip340_verify_vectors() {
         for vector in BIP340_VERIFY_VECTORS {
             let valid = match (
-                VerifyingKey::from_bytes(&vector.public_key),
+                VerifyingKey::from_bytes(&vector.public_key.into()),
                 Signature::try_from(vector.signature.as_slice()),
             ) {
                 (Ok(pk), Ok(sig)) => pk.verify_prehash(&vector.message, &sig).is_ok(),
@@ -507,5 +555,13 @@ mod tests {
                 vector.index
             );
         }
+    }
+
+    #[test]
+    fn try_from() {
+        // Pass an invalid signature (shorter than Self::BYTES / 2) and make sure
+        // it does not panic, but return Err
+        let invalid_signature = [111; 24];
+        assert!(Signature::try_from(&invalid_signature[..]).is_err());
     }
 }

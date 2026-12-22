@@ -26,23 +26,22 @@
 //! that case, the fingerprint could not be used as a long-term,
 //! unique, and stable identifier.
 //!
-//! Signatures are described in [Section 5.2 of RFC 4880].
+//! Signatures are described in [Section 5.2 of RFC 9580].
 //!
 //! # Data Types
 //!
 //! The main signature-related data type is the [`Signature`] enum.
 //! This enum abstracts away the differences between the signature
-//! formats (the deprecated [version 3], the current [version 4], and
-//! the proposed [version 5] formats).  Nevertheless some
-//! functionality remains format specific.  For instance, version 4
-//! signatures introduced support for storing arbitrary key-value
-//! pairs (so-called [notations]).
+//! formats (the current [version 6], the deprecated [version 4], and
+//! the legacy [version 3] formats).  Nevertheless some functionality
+//! remains format specific.  For instance, [version 4] signatures
+//! introduced support for storing arbitrary key-value pairs
+//! (so-called [notations]).
 //!
-//! This version of Sequoia only supports version 4 signatures
-//! ([`Signature4`]).  However, future versions may include limited
-//! support for version 3 signatures to allow working with archived
-//! messages, and we intend to add support for version 5 signatures
-//! once the new version of the specification has been finalized.
+//! This version of Sequoia supports [version 6] and [version 4]
+//! signatures ([`Signature6`] and [`Signature4`]), and includes
+//! limited support for [version 3] signatures to allow working with
+//! archived messages.
 //!
 //! When signing a document, a `Signature` is typically created
 //! indirectly by the [streaming `Signer`].  Similarly, a `Signature`
@@ -78,17 +77,17 @@
 //! # }
 //! ```
 //!
-//! For version 4 signatures, attributes are set using so-called
-//! subpackets.  Subpackets can be stored in two places: either in the
-//! so-called hashed area or in the so-called unhashed area.  Whereas
-//! the hashed area's integrity is protected by the signature, the
-//! unhashed area is not.  Because an attacker can modify the unhashed
-//! area without detection, the unhashed area should only be used for
-//! storing self-authenticating data, e.g., the issuer, or a back
-//! signature.  It is also sometimes used for [hints].
-//! [`Signature::normalize`] removes unexpected subpackets from the
-//! unhashed area.  However, due to a lack of context, it does not
-//! validate the remaining subpackets.
+//! For [version 6] and [version 4] signatures, attributes are set
+//! using so-called subpackets.  Subpackets can be stored in two
+//! places: either in the so-called hashed area or in the so-called
+//! unhashed area.  Whereas the hashed area's integrity is protected
+//! by the signature, the unhashed area is not.  Because an attacker
+//! can modify the unhashed area without detection, the unhashed area
+//! should only be used for storing self-authenticating data, e.g.,
+//! the issuer, or a back signature.  It is also sometimes used for
+//! [hints].  [`Signature::normalize`] removes unexpected subpackets
+//! from the unhashed area.  However, due to a lack of context, it
+//! does not validate the remaining subpackets.
 //!
 //! In Sequoia, each subpacket area is represented by a
 //! [`SubpacketArea`] data structure.  The two subpacket areas are
@@ -98,15 +97,15 @@
 //! consults the unhashed subpacket area for certain packets.  See
 //! [its documentation] for details.
 //!
-//! [Section 5.2 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-5.2
+//! [Section 5.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2
 //! [`Signature`]: super::Signature
 //! [version 3]: https://tools.ietf.org/html/rfc1991#section-5.2.2
-//! [version 4]: https://tools.ietf.org/html/rfc4880#section-5.2.3
-//! [version 5]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-09.html#name-version-4-and-5-signature-p
-//! [notations]: https://tools.ietf.org/html/rfc4880#section-5.2.3.16
+//! [version 4]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3
+//! [version 6]: https://www.rfc-editor.org/rfc/rfc9580.html#name-versions-4-and-6-signature-
+//! [notations]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.24
 //! [streaming `Signer`]: crate::serialize::stream::Signer
 //! [`PacketParser`]: crate::parse::PacketParser
-//! [hints]: https://tools.ietf.org/html/rfc4880#section-5.13
+//! [hints]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.13
 //! [`Signature::normalize`]: super::Signature::normalize()
 //! [`SubpacketArea`]: subpacket::SubpacketArea
 //! [`SubpacketAreas`]: subpacket::SubpacketAreas
@@ -128,7 +127,7 @@ use crate::Error;
 use crate::Result;
 use crate::crypto::{
     mpi,
-    hash::{self, Hash, Digest},
+    hash::{self, Hash},
     Signer,
 };
 use crate::KeyID;
@@ -156,7 +155,7 @@ use crate::types::Timestamp;
 
 #[cfg(test)]
 /// Like quickcheck::Arbitrary, but bounded.
-trait ArbitraryBounded {
+pub(crate) trait ArbitraryBounded {
     /// Generates an arbitrary value, but only recurses if `depth >
     /// 0`.
     fn arbitrary_bounded(g: &mut Gen, depth: usize) -> Self;
@@ -181,6 +180,8 @@ macro_rules! impl_arbitrary_with_bound {
 
 pub mod subpacket;
 pub mod cache;
+mod v6;
+pub use v6::Signature6;
 
 /// How many seconds to backdate signatures.
 ///
@@ -211,7 +212,7 @@ pub(crate) const SIG_BACKDATE_BY: u64 = 60;
 ///
 /// A `SignatureField` derefs to a [`SubpacketAreas`].
 ///
-/// [`Signature`]: https://tools.ietf.org/html/rfc4880#section-5.2
+/// [`Signature`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2
 /// [`SubpacketAreas`]: subpacket::SubpacketAreas
 #[derive(Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SignatureFields {
@@ -288,6 +289,37 @@ impl SignatureFields {
     }
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub(crate) enum SBVersion {
+    V4 {},
+    V6 {
+        salt: Vec<u8>,
+    },
+}
+
+impl Default for SBVersion {
+    fn default() -> Self {
+        SBVersion::V4 {}
+    }
+}
+
+impl SBVersion {
+    fn to_u8(&self) -> u8 {
+        match self {
+            SBVersion::V4 { .. } => 4,
+            SBVersion::V6 { .. } => 6,
+        }
+    }
+
+    /// Returns the salt, if any.
+    pub(crate) fn salt(&self) -> Option<&[u8]> {
+        match self {
+            SBVersion::V4 { .. } => None,
+            SBVersion::V6 { salt, .. } => Some(&salt),
+        }
+    }
+}
+
 /// A Signature builder.
 ///
 /// The `SignatureBuilder` is used to create [`Signature`]s.  Although
@@ -313,7 +345,7 @@ impl SignatureFields {
 /// template, which is often the case when updating self signatures,
 /// and binding signatures.
 ///
-/// According to [Section 5.2.3.4 of RFC 4880], `Signatures` must
+/// According to [Section 5.2.3.11 of RFC 9580], `Signatures` must
 /// include a [`Signature Creation Time`] subpacket.  Since this
 /// should usually be set to the current time, and is easy to forget
 /// to update, we remove any `Signature Creation Time` subpackets
@@ -336,8 +368,8 @@ impl SignatureFields {
 /// explicitly set a signature creation time, or preserve the original
 /// one, or suppress the insertion of a timestamp.
 ///
-///   [Section 5.2.3.4 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-5.2.3.4
-///   [`Signature Creation Time`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.4
+///   [Section 5.2.3.11 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.11
+///   [`Signature Creation Time`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.11
 ///   [`set_signature_creation_time`]: SignatureBuilder::set_signature_creation_time()
 ///   [`preserve_signature_creation_time`]: SignatureBuilder::preserve_signature_creation_time()
 ///   [`suppress_signature_creation_time`]: SignatureBuilder::suppress_signature_creation_time()
@@ -358,8 +390,8 @@ impl SignatureFields {
 /// the [`set_issuer`] method and the [`set_issuer_fingerprint`]
 /// method, respectively).
 ///
-///   [`Issuer`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.5
-///   [`Issuer Fingerprint`]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-09.html#section-5.2.3.28
+///   [`Issuer`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.12
+///   [`Issuer Fingerprint`]: https://www.rfc-editor.org/rfc/rfc9580.html#name-issuer-fingerprint
 ///   [`Signer`]: super::super::crypto::Signer
 ///   [`set_issuer`]: SignatureBuilder::set_issuer()
 ///   [`set_issuer_fingerprint`]: SignatureBuilder::set_issuer_fingerprint()
@@ -442,7 +474,7 @@ impl SignatureFields {
 /// }
 ///
 /// // Merge in the new signatures.
-/// let cert = cert.insert_packets(sigs.into_iter().map(Packet::from))?;
+/// let cert = cert.insert_packets(sigs.into_iter().map(Packet::from))?.0;
 /// # assert_eq!(cert.bad_signatures().count(), 0);
 /// # Ok(())
 /// # }
@@ -454,7 +486,15 @@ pub struct SignatureBuilder {
     reference_time: Option<SystemTime>,
     overrode_creation_time: bool,
     original_creation_time: Option<SystemTime>,
-    fields: SignatureFields,
+    pub(crate) fields: SignatureFields,
+
+    /// The version of signature in the signature builder.
+    ///
+    /// Note: this is called sb_version instead of version, because
+    /// currently SignaturBuilder derefs to SignatureFields, which
+    /// also has a field called version, which lead to a lot of
+    /// confusion.  Consider renaming it once the deref is gone.
+    pub(crate) sb_version: SBVersion,
 }
 assert_send_and_sync!(SignatureBuilder);
 
@@ -485,7 +525,8 @@ impl SignatureBuilder {
                 pk_algo: PublicKeyAlgorithm::Unknown(0),
                 hash_algo: HashAlgorithm::default(),
                 subpackets: SubpacketAreas::default(),
-            }
+            },
+            sb_version: SBVersion::default(),
         }
     }
 
@@ -507,7 +548,7 @@ impl SignatureBuilder {
     /// self-contained signature, which is only over the signature
     /// packet.
     ///
-    ///   [Standalone Signature]: https://tools.ietf.org/html/rfc4880#section-5.2.1
+    ///   [Standalone Signature]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1
     ///   [`SignatureType::Standalone`]: crate::types::SignatureType::Standalone
     ///
     /// This function checks that the [signature type] (passed to
@@ -535,9 +576,9 @@ impl SignatureBuilder {
     /// subpacket area and set to the `signer`'s `KeyID` and
     /// `Fingerprint`, respectively.
     ///
-    ///   [`Issuer`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.5
+    ///   [`Issuer`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.12
     ///   [`SignatureBuilder::set_issuer`]: SignatureBuilder::set_issuer()
-    ///   [`Issuer Fingerprint`]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-09.html#section-5.2.3.28
+    ///   [`Issuer Fingerprint`]: https://www.rfc-editor.org/rfc/rfc9580.html#name-issuer-fingerprint
     ///   [`SignatureBuilder::set_issuer_fingerprint`]: SignatureBuilder::set_issuer_fingerprint()
     ///
     /// Likewise, a [`Signature Creation Time`] subpacket set to the
@@ -546,7 +587,7 @@ impl SignatureBuilder {
     /// the [`set_signature_creation_time`] method or the
     /// [`preserve_signature_creation_time`] method.
     ///
-    ///   [`Signature Creation Time`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.4
+    ///   [`Signature Creation Time`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.11
     ///   [`set_signature_creation_time`]: SignatureBuilder::set_signature_creation_time()
     ///   [`preserve_signature_creation_time`]: SignatureBuilder::preserve_signature_creation_time()
     ///
@@ -582,16 +623,11 @@ impl SignatureBuilder {
     pub fn sign_standalone(mut self, signer: &mut dyn Signer)
                            -> Result<Signature>
     {
-        match self.typ {
-            SignatureType::Standalone => (),
-            SignatureType::Unknown(_) => (),
-            _ => return Err(Error::UnsupportedSignatureType(self.typ).into()),
-        }
-
         self = self.pre_sign(signer)?;
 
-        let mut hash = self.hash_algo().context()?;
-        self.hash_standalone(&mut hash);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_standalone(&mut hash)?;
         self.sign(signer, hash.into_digest()?)
     }
 
@@ -611,14 +647,14 @@ impl SignatureBuilder {
     /// area.
     ///
     ///
-    ///   [Standalone Signature]: https://tools.ietf.org/html/rfc4880#section-5.2.1
+    ///   [Standalone Signature]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1
     ///   [`SignatureBuilder::sign_standalone`]: SignatureBuilder::sign_standalone()
-    ///   [Timestamp Signature]: https://tools.ietf.org/html/rfc4880#section-5.2.1
-    ///   [`Signature Creation Time`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.4
+    ///   [Timestamp Signature]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1
+    ///   [`Signature Creation Time`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.11
     ///   [timestamping services]: https://en.wikipedia.org/wiki/Trusted_timestamping
-    ///   [Signature Target subpacket]: https://tools.ietf.org/html/rfc4880#section-5.2.3.25
+    ///   [Signature Target subpacket]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.33
     ///   [`SignatureBuilder::set_signature_target`]: SignatureBuilder::set_signature_target()
-    ///   [Embedded Signature]: https://tools.ietf.org/html/rfc4880#section-5.2.3.26
+    ///   [Embedded Signature]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.34
     ///   [`SignatureBuilder::set_embedded_signature`]: SignatureBuilder::set_embedded_signature()
     ///
     /// This function checks that the [signature type] (passed to
@@ -646,9 +682,9 @@ impl SignatureBuilder {
     /// subpacket area and set to the `signer`'s `KeyID` and
     /// `Fingerprint`, respectively.
     ///
-    ///   [`Issuer`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.5
+    ///   [`Issuer`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.12
     ///   [`SignatureBuilder::set_issuer`]: SignatureBuilder::set_issuer()
-    ///   [`Issuer Fingerprint`]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-09.html#section-5.2.3.28
+    ///   [`Issuer Fingerprint`]: https://www.rfc-editor.org/rfc/rfc9580.html#name-issuer-fingerprint
     ///   [`SignatureBuilder::set_issuer_fingerprint`]: SignatureBuilder::set_issuer_fingerprint()
     ///
     /// Likewise, a [`Signature Creation Time`] subpacket set to the
@@ -657,7 +693,7 @@ impl SignatureBuilder {
     /// the [`set_signature_creation_time`] method or the
     /// [`preserve_signature_creation_time`] method.
     ///
-    ///   [`Signature Creation Time`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.4
+    ///   [`Signature Creation Time`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.11
     ///   [`set_signature_creation_time`]: SignatureBuilder::set_signature_creation_time()
     ///   [`preserve_signature_creation_time`]: SignatureBuilder::preserve_signature_creation_time()
     ///
@@ -695,16 +731,11 @@ impl SignatureBuilder {
     pub fn sign_timestamp(mut self, signer: &mut dyn Signer)
                           -> Result<Signature>
     {
-        match self.typ {
-            SignatureType::Timestamp => (),
-            SignatureType::Unknown(_) => (),
-            _ => return Err(Error::UnsupportedSignatureType(self.typ).into()),
-        }
-
         self = self.pre_sign(signer)?;
 
-        let mut hash = self.hash_algo().context()?;
-        self.hash_timestamp(&mut hash);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_timestamp(&mut hash)?;
         self.sign(signer, hash.into_digest()?)
     }
 
@@ -722,9 +753,9 @@ impl SignatureBuilder {
     /// Signature], which revokes the certificate.
     ///
     ///   [preferences]: crate::cert::Preferences
-    ///   [Direct Key Signature]: https://tools.ietf.org/html/rfc4880#section-5.2.1
-    ///   [Preferred Symmetric Algorithms]: https://tools.ietf.org/html/rfc4880#section-5.2.3.7
-    ///   [Key Revocation Signature]: https://tools.ietf.org/html/rfc4880#section-5.2.1
+    ///   [Direct Key Signature]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1
+    ///   [Preferred Symmetric Algorithms]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.14
+    ///   [Key Revocation Signature]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1
     ///
     /// This function checks that the [signature type] (passed to
     /// [`SignatureBuilder::new`], set via
@@ -753,9 +784,9 @@ impl SignatureBuilder {
     /// subpacket area and set to the `signer`'s `KeyID` and
     /// `Fingerprint`, respectively.
     ///
-    ///   [`Issuer`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.5
+    ///   [`Issuer`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.12
     ///   [`SignatureBuilder::set_issuer`]: SignatureBuilder::set_issuer()
-    ///   [`Issuer Fingerprint`]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-09.html#section-5.2.3.28
+    ///   [`Issuer Fingerprint`]: https://www.rfc-editor.org/rfc/rfc9580.html#name-issuer-fingerprint
     ///   [`SignatureBuilder::set_issuer_fingerprint`]: SignatureBuilder::set_issuer_fingerprint()
     ///
     /// Likewise, a [`Signature Creation Time`] subpacket set to the
@@ -764,7 +795,7 @@ impl SignatureBuilder {
     /// the [`set_signature_creation_time`] method or the
     /// [`preserve_signature_creation_time`] method.
     ///
-    ///   [`Signature Creation Time`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.4
+    ///   [`Signature Creation Time`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.11
     ///   [`set_signature_creation_time`]: SignatureBuilder::set_signature_creation_time()
     ///   [`preserve_signature_creation_time`]: SignatureBuilder::preserve_signature_creation_time()
     ///
@@ -822,18 +853,12 @@ impl SignatureBuilder {
         -> Result<Signature>
     where PK: Into<Option<&'a Key<key::PublicParts, key::PrimaryRole>>>
     {
-        match self.typ {
-            SignatureType::DirectKey => (),
-            SignatureType::KeyRevocation => (),
-            SignatureType::Unknown(_) => (),
-            _ => return Err(Error::UnsupportedSignatureType(self.typ).into()),
-        }
-
         self = self.pre_sign(signer)?;
 
-        let mut hash = self.hash_algo().context()?;
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
         let pk = pk.into().unwrap_or_else(|| signer.public().role_as_primary());
-        self.hash_direct_key(&mut hash, pk);
+        self.hash_direct_key(&mut hash, pk)?;
 
         self.sign(signer, hash.into_digest()?)
     }
@@ -847,7 +872,7 @@ impl SignatureBuilder {
     /// ID` should be associated with the `Certificate`, i.e., that
     /// the binding is authentic.
     ///
-    ///   [User ID certification]: https://tools.ietf.org/html/rfc4880#section-5.2.1
+    ///   [User ID certification]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1
     ///
     /// OpenPGP has four types of `User ID` certifications.  They are
     /// intended to express the degree of the signer's conviction,
@@ -860,7 +885,7 @@ impl SignatureBuilder {
     /// This function is also used to create [Certification
     /// Revocations].
     ///
-    ///   [Certification Revocations]: https://tools.ietf.org/html/rfc4880#section-5.2.1
+    ///   [Certification Revocations]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1
     ///
     /// This function checks that the [signature type] (passed to
     /// [`SignatureBuilder::new`], set via
@@ -893,9 +918,9 @@ impl SignatureBuilder {
     /// subpacket area and set to the `signer`'s `KeyID` and
     /// `Fingerprint`, respectively.
     ///
-    ///   [`Issuer`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.5
+    ///   [`Issuer`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.12
     ///   [`SignatureBuilder::set_issuer`]: SignatureBuilder::set_issuer()
-    ///   [`Issuer Fingerprint`]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-09.html#section-5.2.3.28
+    ///   [`Issuer Fingerprint`]: https://www.rfc-editor.org/rfc/rfc9580.html#name-issuer-fingerprint
     ///   [`SignatureBuilder::set_issuer_fingerprint`]: SignatureBuilder::set_issuer_fingerprint()
     ///
     /// Likewise, a [`Signature Creation Time`] subpacket set to the
@@ -904,7 +929,7 @@ impl SignatureBuilder {
     /// the [`set_signature_creation_time`] method or the
     /// [`preserve_signature_creation_time`] method.
     ///
-    ///   [`Signature Creation Time`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.4
+    ///   [`Signature Creation Time`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.11
     ///   [`set_signature_creation_time`]: SignatureBuilder::set_signature_creation_time()
     ///   [`preserve_signature_creation_time`]: SignatureBuilder::preserve_signature_creation_time()
     ///
@@ -962,22 +987,13 @@ impl SignatureBuilder {
         -> Result<Signature>
         where PK: Into<Option<&'a Key<key::PublicParts, key::PrimaryRole>>>
     {
-        match self.typ {
-            SignatureType::GenericCertification => (),
-            SignatureType::PersonaCertification => (),
-            SignatureType::CasualCertification => (),
-            SignatureType::PositiveCertification => (),
-            SignatureType::CertificationRevocation => (),
-            SignatureType::Unknown(_) => (),
-            _ => return Err(Error::UnsupportedSignatureType(self.typ).into()),
-        }
-
         self = self.pre_sign(signer)?;
 
         let key = key.into().unwrap_or_else(|| signer.public().role_as_primary());
 
-        let mut hash = self.hash_algo().context()?;
-        self.hash_userid_binding(&mut hash, key, userid);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_userid_binding(&mut hash, key, userid)?;
         self.sign(signer, hash.into_digest()?)
     }
 
@@ -996,7 +1012,7 @@ impl SignatureBuilder {
     ///
     /// This function is also used to create subkey revocations.
     ///
-    ///   [subkey binding signature]: https://tools.ietf.org/html/rfc4880#section-5.2.1
+    ///   [subkey binding signature]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1
     ///   [`SignatureBuilder::sign_primary_key_binding`]: SignatureBuilder::sign_primary_key_binding()
     ///
     /// This function checks that the [signature type] (passed to
@@ -1026,9 +1042,9 @@ impl SignatureBuilder {
     /// subpacket area and set to the `signer`'s `KeyID` and
     /// `Fingerprint`, respectively.
     ///
-    ///   [`Issuer`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.5
+    ///   [`Issuer`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.12
     ///   [`SignatureBuilder::set_issuer`]: SignatureBuilder::set_issuer()
-    ///   [`Issuer Fingerprint`]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-09.html#section-5.2.3.28
+    ///   [`Issuer Fingerprint`]: https://www.rfc-editor.org/rfc/rfc9580.html#name-issuer-fingerprint
     ///   [`SignatureBuilder::set_issuer_fingerprint`]: SignatureBuilder::set_issuer_fingerprint()
     ///
     /// Likewise, a [`Signature Creation Time`] subpacket set to the
@@ -1037,7 +1053,7 @@ impl SignatureBuilder {
     /// the [`set_signature_creation_time`] method or the
     /// [`preserve_signature_creation_time`] method.
     ///
-    ///   [`Signature Creation Time`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.4
+    ///   [`Signature Creation Time`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.11
     ///   [`set_signature_creation_time`]: SignatureBuilder::set_signature_creation_time()
     ///   [`preserve_signature_creation_time`]: SignatureBuilder::preserve_signature_creation_time()
     ///
@@ -1068,7 +1084,7 @@ impl SignatureBuilder {
     ///
     /// // Generate an encryption subkey.
     /// let mut subkey: Key<_, _> =
-    ///     Key4::generate_ecc(false, Curve::Cv25519)?.into();
+    ///     Key6::generate_ecc(false, Curve::Cv25519)?.into();
     /// // Derive a signer.
     /// let mut sk_signer = subkey.clone().into_keypair()?;
     ///
@@ -1077,7 +1093,7 @@ impl SignatureBuilder {
     ///     .sign_subkey_binding(&mut pk_signer, None, &subkey)?;
     ///
     /// let cert = cert.insert_packets(vec![Packet::SecretSubkey(subkey),
-    ///                                    sig.into()])?;
+    ///                                    sig.into()])?.0;
     ///
     /// assert_eq!(cert.with_policy(p, None)?.keys().count(), 2);
     /// # Ok(())
@@ -1090,18 +1106,12 @@ impl SignatureBuilder {
         where Q: key::KeyParts,
               PK: Into<Option<&'a Key<key::PublicParts, key::PrimaryRole>>>,
     {
-        match self.typ {
-            SignatureType::SubkeyBinding => (),
-            SignatureType::SubkeyRevocation => (),
-            SignatureType::Unknown(_) => (),
-            _ => return Err(Error::UnsupportedSignatureType(self.typ).into()),
-        }
-
         self = self.pre_sign(signer)?;
 
         let primary = primary.into().unwrap_or_else(|| signer.public().role_as_primary());
-        let mut hash = self.hash_algo().context()?;
-        self.hash_subkey_binding(&mut hash, primary, subkey);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_subkey_binding(&mut hash, primary, subkey)?;
         self.sign(signer, hash.into_digest()?)
     }
 
@@ -1117,9 +1127,9 @@ impl SignatureBuilder {
     /// Signature`] subpacket (set using
     /// [`SignatureBuilder::set_embedded_signature`]).
     ///
-    ///   [primary key binding signature]: https://tools.ietf.org/html/rfc4880#section-5.2.1
+    ///   [primary key binding signature]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1
     ///   [`SignatureBuilder::sign_subkey_binding`]: SignatureBuilder::sign_subkey_binding()
-    ///   [`Embedded Signature`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.26
+    ///   [`Embedded Signature`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.34
     ///   [`SignatureBuilder::set_embedded_signature`]: SignatureBuilder::set_embedded_signature()
     ///
     /// All subkeys that make signatures of any sort (signature
@@ -1172,9 +1182,9 @@ impl SignatureBuilder {
     /// subpacket area and set to the `signer`'s `KeyID` and
     /// `Fingerprint`, respectively.
     ///
-    ///   [`Issuer`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.5
+    ///   [`Issuer`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.12
     ///   [`SignatureBuilder::set_issuer`]: SignatureBuilder::set_issuer()
-    ///   [`Issuer Fingerprint`]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-09.html#section-5.2.3.28
+    ///   [`Issuer Fingerprint`]: https://www.rfc-editor.org/rfc/rfc9580.html#name-issuer-fingerprint
     ///   [`SignatureBuilder::set_issuer_fingerprint`]: SignatureBuilder::set_issuer_fingerprint()
     ///
     /// Likewise, a [`Signature Creation Time`] subpacket set to the
@@ -1183,7 +1193,7 @@ impl SignatureBuilder {
     /// the [`set_signature_creation_time`] method or the
     /// [`preserve_signature_creation_time`] method.
     ///
-    ///   [`Signature Creation Time`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.4
+    ///   [`Signature Creation Time`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.11
     ///   [`set_signature_creation_time`]: SignatureBuilder::set_signature_creation_time()
     ///   [`preserve_signature_creation_time`]: SignatureBuilder::preserve_signature_creation_time()
     ///
@@ -1212,7 +1222,7 @@ impl SignatureBuilder {
     ///
     /// // Generate a signing subkey.
     /// let mut subkey: Key<_, _> =
-    ///     Key4::generate_ecc(true, Curve::Ed25519)?.into();
+    ///     Key6::generate_ecc(true, Curve::Ed25519)?.into();
     /// // Derive a signer.
     /// let mut sk_signer = subkey.clone().into_keypair()?;
     ///
@@ -1225,7 +1235,7 @@ impl SignatureBuilder {
     ///     .sign_subkey_binding(&mut pk_signer, None, &subkey)?;
     ///
     /// let cert = cert.insert_packets(vec![Packet::SecretSubkey(subkey),
-    ///                                    sig.into()])?;
+    ///                                    sig.into()])?.0;
     ///
     /// assert_eq!(cert.with_policy(p, None)?.keys().count(), 2);
     /// # assert_eq!(cert.bad_signatures().count(), 0);
@@ -1240,16 +1250,11 @@ impl SignatureBuilder {
         where P: key::KeyParts,
               Q: key::KeyParts,
     {
-        match self.typ {
-            SignatureType::PrimaryKeyBinding => (),
-            SignatureType::Unknown(_) => (),
-            _ => return Err(Error::UnsupportedSignatureType(self.typ).into()),
-        }
-
         self = self.pre_sign(subkey_signer)?;
 
-        let mut hash = self.hash_algo().context()?;
-        self.hash_primary_key_binding(&mut hash, primary, subkey);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_primary_key_binding(&mut hash, primary, subkey)?;
         self.sign(subkey_signer, hash.into_digest()?)
     }
 
@@ -1262,7 +1267,7 @@ impl SignatureBuilder {
     /// that the User Attribute should be associated with the
     /// Certificate, i.e., that the binding is authentic.
     ///
-    ///   [User ID certification]: https://tools.ietf.org/html/rfc4880#section-5.2.1
+    ///   [User ID certification]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1
     ///
     /// OpenPGP has four types of User Attribute certifications.  They
     /// are intended to express the degree of the signer's conviction.
@@ -1302,9 +1307,9 @@ impl SignatureBuilder {
     /// subpacket area and set to the `signer`'s `KeyID` and
     /// `Fingerprint`, respectively.
     ///
-    ///   [`Issuer`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.5
+    ///   [`Issuer`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.12
     ///   [`SignatureBuilder::set_issuer`]: SignatureBuilder::set_issuer()
-    ///   [`Issuer Fingerprint`]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-09.html#section-5.2.3.28
+    ///   [`Issuer Fingerprint`]: https://www.rfc-editor.org/rfc/rfc9580.html#name-issuer-fingerprint
     ///   [`SignatureBuilder::set_issuer_fingerprint`]: SignatureBuilder::set_issuer_fingerprint()
     ///
     /// Likewise, a [`Signature Creation Time`] subpacket set to the
@@ -1313,7 +1318,7 @@ impl SignatureBuilder {
     /// the [`set_signature_creation_time`] method or the
     /// [`preserve_signature_creation_time`] method.
     ///
-    ///   [`Signature Creation Time`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.4
+    ///   [`Signature Creation Time`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.11
     ///   [`set_signature_creation_time`]: SignatureBuilder::set_signature_creation_time()
     ///   [`preserve_signature_creation_time`]: SignatureBuilder::preserve_signature_creation_time()
     ///
@@ -1364,7 +1369,7 @@ impl SignatureBuilder {
     /// // Verify it.
     /// sig.verify_user_attribute_binding(signer.public(), pk, &ua)?;
     ///
-    /// let cert = cert.insert_packets(vec![Packet::from(ua), sig.into()])?;
+    /// let cert = cert.insert_packets(vec![Packet::from(ua), sig.into()])?.0;
     /// assert_eq!(cert.with_policy(p, None)?.user_attributes().count(), 1);
     /// # Ok(())
     /// # }
@@ -1374,22 +1379,13 @@ impl SignatureBuilder {
         -> Result<Signature>
         where PK: Into<Option<&'a Key<key::PublicParts, key::PrimaryRole>>>
     {
-        match self.typ {
-            SignatureType::GenericCertification => (),
-            SignatureType::PersonaCertification => (),
-            SignatureType::CasualCertification => (),
-            SignatureType::PositiveCertification => (),
-            SignatureType::CertificationRevocation => (),
-            SignatureType::Unknown(_) => (),
-            _ => return Err(Error::UnsupportedSignatureType(self.typ).into()),
-        }
-
         self = self.pre_sign(signer)?;
 
         let key = key.into().unwrap_or_else(|| signer.public().role_as_primary());
 
-        let mut hash = self.hash_algo().context()?;
-        self.hash_user_attribute_binding(&mut hash, key, ua);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_user_attribute_binding(&mut hash, key, ua)?;
         self.sign(signer, hash.into_digest()?)
     }
 
@@ -1415,9 +1411,9 @@ impl SignatureBuilder {
     /// subpacket area and set to the `signer`'s `KeyID` and
     /// `Fingerprint`, respectively.
     ///
-    ///   [`Issuer`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.5
+    ///   [`Issuer`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.12
     ///   [`SignatureBuilder::set_issuer`]: SignatureBuilder::set_issuer()
-    ///   [`Issuer Fingerprint`]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-09.html#section-5.2.3.28
+    ///   [`Issuer Fingerprint`]: https://www.rfc-editor.org/rfc/rfc9580.html#name-issuer-fingerprint
     ///   [`SignatureBuilder::set_issuer_fingerprint`]: SignatureBuilder::set_issuer_fingerprint()
     ///
     /// Likewise, a [`Signature Creation Time`] subpacket set to the
@@ -1426,18 +1422,18 @@ impl SignatureBuilder {
     /// the [`set_signature_creation_time`] method or the
     /// [`preserve_signature_creation_time`] method.
     ///
-    ///   [`Signature Creation Time`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.4
+    ///   [`Signature Creation Time`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.11
     ///   [`set_signature_creation_time`]: SignatureBuilder::set_signature_creation_time()
     ///   [`preserve_signature_creation_time`]: SignatureBuilder::preserve_signature_creation_time()
     pub fn sign_hash(mut self, signer: &mut dyn Signer,
-                     mut hash: Box<dyn hash::Digest>)
+                     mut hash: hash::Context)
         -> Result<Signature>
     {
         self.hash_algo = hash.algo();
 
         self = self.pre_sign(signer)?;
 
-        self.hash(&mut hash);
+        self.hash(&mut hash)?;
         let mut digest = vec![0u8; hash.digest_size()];
         hash.digest(&mut digest)?;
 
@@ -1484,9 +1480,9 @@ impl SignatureBuilder {
     /// subpacket area and set to the `signer`'s `KeyID` and
     /// `Fingerprint`, respectively.
     ///
-    ///   [`Issuer`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.5
+    ///   [`Issuer`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.12
     ///   [`SignatureBuilder::set_issuer`]: SignatureBuilder::set_issuer()
-    ///   [`Issuer Fingerprint`]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-09.html#section-5.2.3.28
+    ///   [`Issuer Fingerprint`]: https://www.rfc-editor.org/rfc/rfc9580.html#name-issuer-fingerprint
     ///   [`SignatureBuilder::set_issuer_fingerprint`]: SignatureBuilder::set_issuer_fingerprint()
     ///
     /// Likewise, a [`Signature Creation Time`] subpacket set to the
@@ -1495,7 +1491,7 @@ impl SignatureBuilder {
     /// the [`set_signature_creation_time`] method or the
     /// [`preserve_signature_creation_time`] method.
     ///
-    ///   [`Signature Creation Time`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.4
+    ///   [`Signature Creation Time`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.11
     ///   [`set_signature_creation_time`]: SignatureBuilder::set_signature_creation_time()
     ///   [`preserve_signature_creation_time`]: SignatureBuilder::preserve_signature_creation_time()
     ///
@@ -1547,13 +1543,17 @@ impl SignatureBuilder {
             _ => return Err(Error::UnsupportedSignatureType(self.typ).into()),
         }
 
-        // Hash the message
-        let mut hash = self.hash_algo.context()?;
-        hash.update(msg.as_ref());
-
         self = self.pre_sign(signer)?;
 
-        self.hash(&mut hash);
+        // Hash the message
+        let mut hash =
+            self.hash_algo.context()?.for_signature(self.version());
+        if let Some(salt) = self.sb_version.salt() {
+            hash.update(salt);
+        }
+        hash.update(msg.as_ref());
+
+        self.hash(&mut hash)?;
         let mut digest = vec![0u8; hash.digest_size()];
         hash.digest(&mut digest)?;
 
@@ -1586,16 +1586,23 @@ impl SignatureBuilder {
     /// // If we set a reference time and don't set a creation time,
     /// // then that time is used for the creation time.
     /// let t = std::time::UNIX_EPOCH + Duration::new(1646660000, 0);
-    /// let sig = sig.set_reference_time(t);
+    /// let sig = sig.set_reference_time(t)?;
     /// assert_eq!(sig.effective_signature_creation_time()?, Some(t));
     /// # Ok(()) }
     /// ```
-    pub fn set_reference_time<T>(mut self, reference_time: T) -> Self
+    pub fn set_reference_time<T>(mut self, reference_time: T) -> Result<Self>
     where
         T: Into<Option<SystemTime>>,
     {
-        self.reference_time = reference_time.into();
-        self
+        let reference_time = reference_time.into();
+
+        // Make sure the time is representable.
+        if let Some(t) = reference_time.clone() {
+            Timestamp::try_from(t)?;
+        }
+
+        self.reference_time = reference_time;
+        Ok(self)
     }
 
     /// Returns the signature creation time that would be used if a
@@ -1686,7 +1693,7 @@ impl SignatureBuilder {
     /// # use openpgp::types::SignatureType;
     /// #
     /// # let key: Key<key::SecretParts, key::PrimaryRole>
-    /// #     = Key::from(Key4::generate_ecc(true, Curve::Ed25519)?);
+    /// #     = Key::from(Key6::generate_ecc(true, Curve::Ed25519)?);
     /// # let mut signer = key.into_keypair()?;
     /// let sig = SignatureBuilder::new(SignatureType::Binary)
     ///     .pre_sign(&mut signer)?; // Important for size calculation.
@@ -1705,7 +1712,27 @@ impl SignatureBuilder {
     /// # Ok(()) }
     /// ```
     pub fn pre_sign(mut self, signer: &dyn Signer) -> Result<Self> {
-        self.pk_algo = signer.public().pk_algo();
+        let pk = signer.public();
+        self.pk_algo = pk.pk_algo();
+
+        // Set the version.  A Key6 will create a Signature6, a key4
+        // will create a Signature4.  If necessary, generate a salt.
+        // If the salt has been explicitly set, it is not changed.
+        self.sb_version = match (self.sb_version, pk.version()) {
+            (SBVersion::V4 {}, 4) => SBVersion::V4 {},
+            (SBVersion::V6 { .. }, 4) => SBVersion::V4 {},
+            (SBVersion::V4 {}, 6) => {
+                let mut salt = vec![0; self.fields.hash_algo().salt_size()?];
+                crate::crypto::random(&mut salt)?;
+                SBVersion::V6 { salt }
+            },
+            (SBVersion::V6 { salt }, 6) => SBVersion::V6 { salt },
+            (_, n) => return Err(Error::InvalidOperation(
+                format!("Unsupported key version {}", n)).into()),
+        };
+
+        // Update the version in the field's struct.
+        self.fields.version = self.sb_version.to_u8();
 
         // Set the creation time.
         if ! self.overrode_creation_time {
@@ -1714,31 +1741,93 @@ impl SignatureBuilder {
             }
         }
 
-        // Make sure we have an issuer packet.
-        if self.issuers().next().is_none()
-            && self.issuer_fingerprints().next().is_none()
-        {
-            self = self.set_issuer(signer.public().keyid())?
-                .set_issuer_fingerprint(signer.public().fingerprint())?;
-        }
+        match &self.sb_version {
+            SBVersion::V4 {} => {
+                // Make sure we have an issuer packet.
+                if self.issuers().next().is_none()
+                    && self.issuer_fingerprints().next().is_none()
+                {
+                    self = self.set_issuer(signer.public().keyid())?
+                        .set_issuer_fingerprint(signer.public().fingerprint())?;
+                }
 
-        // Add a salt to make the signature unpredictable.
-        let mut salt = [0; 32];
-        crate::crypto::random(&mut salt);
-        self = self.set_notation("salt@notations.sequoia-pgp.org",
-                                 salt, None, false)?;
+                // Add a salt to v4 signatures to make the signature
+                // unpredictable.
+                let mut salt = [0; 32];
+                crate::crypto::random(&mut salt)?;
+                self = self.set_notation("salt@notations.sequoia-pgp.org",
+                                         salt, None, false)?;
+            },
+            SBVersion::V6 { .. } => {
+                // Make sure we have an issuer fingerprint packet.
+                if self.issuer_fingerprints().next().is_none() {
+                    self = self
+                        .set_issuer_fingerprint(signer.public().fingerprint())?;
+                }
+
+                // In v6 signatures, we have a proper prefix salt.
+            },
+        }
 
         self.sort();
 
         Ok(self)
     }
 
+    /// Returns the prefix salt.
+    ///
+    /// In OpenPGP v6 signatures, a salt is prefixed to the data
+    /// stream hashed in the signature.  If a v6 signature is
+    /// generated by using a v6 key, then a salt will be added
+    /// automatically.  If a salt has been set explicitly (see
+    /// [`SignatureBuilder::set_prefix_salt`]), this function will
+    /// return the salt.
+    pub fn prefix_salt(&self) -> Option<&[u8]> {
+        match &self.sb_version {
+            SBVersion::V4 {} => None,
+            SBVersion::V6 { salt } => Some(salt),
+        }
+    }
+
+    /// Explicitly sets the prefix salt.
+    ///
+    /// In OpenPGP v6 signatures, a salt is prefixed to the data
+    /// stream hashed in the signature.  If a v6 signature is
+    /// generated by using a v6 key, then a salt will be added
+    /// automatically.  In general, you do not need to call this
+    /// function.
+    ///
+    /// When streaming a signed message, it is useful to explicitly
+    /// set the salt using this function.
+    pub fn set_prefix_salt(mut self, new_salt: Vec<u8>) -> (Self, Option<Vec<u8>>) {
+        let mut old = None;
+
+        self.sb_version = match std::mem::take(&mut self.sb_version) {
+            SBVersion::V4 {} => SBVersion::V6 { salt: new_salt },
+            SBVersion::V6 { salt } => {
+                old = Some(salt);
+                SBVersion::V6 { salt: new_salt }
+            },
+        };
+
+        (self, old)
+    }
+
     fn sign(self, signer: &mut dyn Signer, digest: Vec<u8>)
         -> Result<Signature>
     {
-        let mpis = signer.sign(self.hash_algo, &digest)?;
+        // DSA is phased out in RFC9580.
+        #[allow(deprecated)]
+        if matches!(self.sb_version, SBVersion::V6 { .. })
+            && self.fields.pk_algo() == PublicKeyAlgorithm::DSA
+        {
+            return Err(Error::BadSignature(
+                "Version 6 signatures using DSA MUST NOT be created".into())
+                       .into());
+        }
 
-        Ok(Signature4 {
+        let mpis = signer.sign(self.hash_algo, &digest)?;
+        let v4 = Signature4 {
             common: Default::default(),
             fields: self.fields,
             digest_prefix: [digest[0], digest[1]],
@@ -1746,7 +1835,13 @@ impl SignatureBuilder {
             computed_digest: digest.into(),
             level: 0,
             additional_issuers: OnceLock::new(),
-        }.into())
+        };
+
+        match self.sb_version {
+            SBVersion::V4 {} => Ok(v4.into()),
+            SBVersion::V6 { salt } =>
+                Ok(Signature6::from_common(v4, salt)?.into())
+        }
     }
 }
 
@@ -1755,6 +1850,7 @@ impl From<Signature> for SignatureBuilder {
         match sig {
             Signature::V3(sig) => sig.into(),
             Signature::V4(sig) => sig.into(),
+            Signature::V6(sig) => sig.into(),
         }
     }
 }
@@ -1780,7 +1876,14 @@ impl From<Signature4> for SignatureBuilder {
             overrode_creation_time: false,
             original_creation_time: creation_time,
             fields,
+            sb_version: Default::default(),
         }
+    }
+}
+
+impl From<Signature6> for SignatureBuilder {
+    fn from(sig: Signature6) -> Self {
+        SignatureBuilder::from(sig.common)
     }
 }
 
@@ -1792,7 +1895,7 @@ impl From<Signature4> for SignatureBuilder {
 /// do version-specific operations.  But currently, there aren't any
 /// version-specific methods.
 ///
-///   [version 4]: https://tools.ietf.org/html/rfc4880#section-5.2
+///   [version 4]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2
 ///   [`Signature`]: super::Signature
 #[derive(Clone)]
 pub struct Signature4 {
@@ -2004,15 +2107,15 @@ impl Signature4 {
         ::std::mem::replace(&mut self.level, level)
     }
 
-    /// Returns whether or not this signature should be exported.
+    /// Returns whether this signature should be exported.
     ///
     /// This checks whether the [`Exportable Certification`] subpacket
     /// is absent or present and 1, and that the signature does not
     /// include any sensitive [`Revocation Key`] (designated revokers)
     /// subpackets.
     ///
-    ///   [`Exportable Certification`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.11
-    ///   [`Revocation Key`]: https://tools.ietf.org/html/rfc4880#section-5.2.3.15
+    ///   [`Exportable Certification`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.19
+    ///   [`Revocation Key`]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.23
     pub fn exportable(&self) -> Result<()> {
         if ! self.exportable_certification().unwrap_or(true) {
             return Err(Error::InvalidOperation(
@@ -2048,12 +2151,16 @@ impl From<Signature3> for SignatureBuilder {
 /// do version-specific operations.  But currently, there aren't any
 /// version-specific methods.
 ///
-///   [version 3]: https://tools.ietf.org/html/rfc4880#section-5.2
+///   [version 3]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2
 ///   [`Signature`]: super::Signature
 ///
-/// Note: Per RFC 4880, v3 signatures should not be generated, but
-/// they should be accepted.  As such, support for version 3
-/// signatures is limited to verifying them, but not generating them.
+/// Note: Per [Section 5.2 of RFC 9580], v3 signatures should not be
+/// generated, but they should be accepted.  As such, support for
+/// version 3 signatures is limited to verifying them, but not
+/// generating them.
+///
+/// [Section 5.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2
+
 #[derive(Clone)]
 pub struct Signature3 {
     pub(crate) intern: Signature4,
@@ -2235,8 +2342,8 @@ impl crate::packet::Signature {
     /// authenticates the subpacket), it is typically stored in the
     /// unhashed subpacket area.
     ///
-    ///   [Issuer subpacket]: https://tools.ietf.org/html/rfc4880#section-5.2.3.5
-    ///   [Issuer Fingerprint subpacket]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-09.html#section-5.2.3.28
+    ///   [Issuer subpacket]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.3.12
+    ///   [Issuer Fingerprint subpacket]: https://www.rfc-editor.org/rfc/rfc9580.html#name-issuer-fingerprint
     ///
     /// This function returns all instances of the Issuer subpacket
     /// and the Issuer Fingerprint subpacket in both the hashed
@@ -2285,7 +2392,7 @@ impl crate::packet::Signature {
     /// when comparing two signatures.  This prevents a malicious
     /// party from taking valid signatures, adding subpackets to the
     /// unhashed area, and deriving valid but distinct signatures,
-    /// which could be used to perform a denial of service attack.
+    /// which could be used to perform a denial-of-service attack.
     /// For instance, an attacker could create a lot of signatures,
     /// which need to be validated.  Ignoring the unhashed subpackets
     /// means that we can deduplicate signatures using this predicate.
@@ -2340,7 +2447,7 @@ impl crate::packet::Signature {
     /// when comparing two signatures.  This prevents a malicious
     /// party from taking valid signatures, adding subpackets to the
     /// unhashed area, and deriving valid but distinct signatures,
-    /// which could be used to perform a denial of service attack.
+    /// which could be used to perform a denial-of-service attack.
     /// For instance, an attacker could create a lot of signatures,
     /// which need to be validated.  Ignoring the unhashed subpackets
     /// means that we can deduplicate signatures using this predicate.
@@ -2469,7 +2576,7 @@ impl crate::packet::Signature {
     /// stored in the signature.  Note that we don't do this
     /// automatically when verifying signatures, because that would
     /// change the serialized representation of the signature as a
-    /// side-effect of verifying the signature.
+    /// side effect of verifying the signature.
     pub fn add_missing_issuers(&mut self) -> Result<()> {
         if self.additional_issuers().is_empty() {
             return Ok(());
@@ -2505,7 +2612,7 @@ impl crate::packet::Signature {
     /// [`Signature::normalized_eq`] may differ in the contents of the
     /// unhashed subpacket areas.  This function merges two signatures
     /// trying hard to incorporate all the information into one
-    /// signature while avoiding denial of service attacks by merging
+    /// signature while avoiding denial-of-service attacks by merging
     /// in bad information.
     ///
     /// The merge strategy is as follows:
@@ -2578,7 +2685,8 @@ impl crate::packet::Signature {
                     | SignatureTarget
                     | PreferredAEADAlgorithms
                     | IntendedRecipient
-                    | AttestedCertifications
+                    | ApprovedCertifications
+                    | PreferredAEADCiphersuites
                     | Reserved(_)
                     => false,
                 Issuer
@@ -2618,7 +2726,7 @@ impl crate::packet::Signature {
             };
 
             let l = p.serialized_len();
-            if size + l <= std::u16::MAX as usize && acc.insert(p) {
+            if size + l <= u16::MAX as usize && acc.insert(p) {
                 size += l;
             }
         }
@@ -2642,11 +2750,11 @@ impl crate::packet::Signature {
                    .filter(|p| eligible(p) && ! p.authenticated() && ! prefer(p)))
         {
             let l = p.serialized_len();
-            if size + l <= std::u16::MAX as usize && acc.insert(p.clone()) {
+            if size + l <= u16::MAX as usize && acc.insert(p.clone()) {
                 size += l;
             }
         }
-        assert!(size <= std::u16::MAX as usize);
+        assert!(size <= u16::MAX as usize);
         let mut a = SubpacketArea::new(acc.into_iter().collect())
             .expect("must fit");
         a.sort();
@@ -2717,12 +2825,12 @@ impl Signature {
     /// subkey binding signature (if appropriate), has the signing
     /// capability, etc.
     pub fn verify_hash<P, R>(&self, key: &Key<P, R>,
-                             mut hash: Box<dyn hash::Digest>)
+                             mut hash: hash::Context)
         -> Result<()>
         where P: key::KeyParts,
               R: key::KeyRole,
     {
-        self.hash(&mut hash);
+        self.hash(&mut hash)?;
         self.verify_digest_internal(
             key.parts_as_public().role_as_unspecified(),
             Some(hash.into_digest()?.into()))
@@ -2759,6 +2867,31 @@ impl Signature {
                               computed_digest: Option<Cow<[u8]>>)
                               -> Result<()>
     {
+        // Only v6 keys may create v6 signatures.
+        if (self.version() == 6) != (key.version() == 6) {
+            return Err(Error::BadSignature(
+                format!("Signature (v{}) and key (v{}) version mismatch",
+                        self.version(), key.version())).into());
+        }
+
+        // Check salt size.
+        if self.version() == 6 &&
+            Some(self.hash_algo().salt_size()?) != self.salt().map(|s| s.len())
+        {
+            return Err(Error::BadSignature(
+                format!("Salt of size {} bytes is wrong, expected {} bytes ",
+                        self.salt().map(|s| s.len()).unwrap_or(0),
+                        self.hash_algo().salt_size()?)).into());
+        }
+
+        // DSA is phased out in RFC9580.
+        #[allow(deprecated)]
+        if self.version() == 6 && self.pk_algo() == PublicKeyAlgorithm::DSA {
+            return Err(Error::BadSignature(
+                "Version 6 signatures using DSA MUST be rejected".into())
+                       .into());
+        }
+
         if let Some(creation_time) = self.signature_creation_time() {
             if creation_time < key.creation_time() {
                 return Err(Error::BadSignature(
@@ -2798,6 +2931,15 @@ impl Signature {
             key.verify(self.mpis(), self.hash_algo(), digest)
         };
 
+        if let Ok(expected_salt_len) = self.hash_algo().salt_size() {
+            let salt_len = self.salt().map(|s| s.len()).unwrap_or(0);
+            if self.version() == 6 && salt_len != expected_salt_len {
+                return Err(Error::BadSignature(format!(
+                    "bad salt length, expected {} got {}",
+                    expected_salt_len, salt_len)).into());
+            }
+        }
+
         if result.is_ok() {
             // Mark information in this signature as authenticated.
 
@@ -2826,7 +2968,7 @@ impl Signature {
             let mut additional_issuers = Vec::with_capacity(0);
 
             let id = KeyHandle::from(key.keyid());
-            if ! issuers.contains(&id) {
+            if self.version() <= 4 && ! issuers.contains(&id) {
                 additional_issuers.push(id);
             }
 
@@ -2863,7 +3005,7 @@ impl Signature {
     /// is not revoked, not expired, has a valid self-signature, has a
     /// subkey binding signature (if appropriate), has the signing
     /// capability, etc.
-    pub fn verify<P, R>(&self, key: &Key<P, R>) -> Result<()>
+    pub fn verify_document<P, R>(&self, key: &Key<P, R>) -> Result<()>
         where P: key::KeyParts,
               R: key::KeyRole,
     {
@@ -2899,8 +3041,9 @@ impl Signature {
 
         // Standalone signatures are like binary-signatures over the
         // zero-sized string.
-        let mut hash = self.hash_algo().context()?;
-        self.hash_standalone(&mut hash);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_standalone(&mut hash)?;
         self.verify_digest_internal(key.parts_as_public().role_as_unspecified(),
                                     Some(hash.into_digest()?.into()))
     }
@@ -2928,8 +3071,9 @@ impl Signature {
 
         // Timestamp signatures are like binary-signatures over the
         // zero-sized string.
-        let mut hash = self.hash_algo().context()?;
-        self.hash_timestamp(&mut hash);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_timestamp(&mut hash)?;
         self.verify_digest_internal(
             key.parts_as_public().role_as_unspecified(),
             Some(hash.into_digest()?.into()))
@@ -2966,8 +3110,9 @@ impl Signature {
             return Err(Error::UnsupportedSignatureType(self.typ()).into());
         }
 
-        let mut hash = self.hash_algo().context()?;
-        self.hash_direct_key(&mut hash, pk);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_direct_key(&mut hash, pk)?;
         self.verify_digest_internal(
             signer.parts_as_public().role_as_unspecified(),
             Some(hash.into_digest()?.into()))
@@ -3004,8 +3149,9 @@ impl Signature {
             return Err(Error::UnsupportedSignatureType(self.typ()).into());
         }
 
-        let mut hash = self.hash_algo().context()?;
-        self.hash_direct_key(&mut hash, pk);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_direct_key(&mut hash, pk)?;
         self.verify_digest_internal(
             signer.parts_as_public().role_as_unspecified(),
             Some(hash.into_digest()?.into()))
@@ -3050,8 +3196,9 @@ impl Signature {
             return Err(Error::UnsupportedSignatureType(self.typ()).into());
         }
 
-        let mut hash = self.hash_algo().context()?;
-        self.hash_subkey_binding(&mut hash, pk, subkey);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_subkey_binding(&mut hash, pk, subkey)?;
         self.verify_digest_internal(
             signer.parts_as_public().role_as_unspecified(),
             Some(hash.into_digest()?.into()))?;
@@ -3116,8 +3263,9 @@ impl Signature {
             return Err(Error::UnsupportedSignatureType(self.typ()).into());
         }
 
-        let mut hash = self.hash_algo().context()?;
-        self.hash_primary_key_binding(&mut hash, pk, subkey);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_primary_key_binding(&mut hash, pk, subkey)?;
         self.verify_digest_internal(
             subkey.parts_as_public().role_as_unspecified(),
             Some(hash.into_digest()?.into()))
@@ -3157,8 +3305,9 @@ impl Signature {
             return Err(Error::UnsupportedSignatureType(self.typ()).into());
         }
 
-        let mut hash = self.hash_algo().context()?;
-        self.hash_subkey_binding(&mut hash, pk, subkey);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_subkey_binding(&mut hash, pk, subkey)?;
         self.verify_digest_internal(
             signer.parts_as_public().role_as_unspecified(),
             Some(hash.into_digest()?.into()))
@@ -3199,8 +3348,9 @@ impl Signature {
             return Err(Error::UnsupportedSignatureType(self.typ()).into());
         }
 
-        let mut hash = self.hash_algo().context()?;
-        self.hash_userid_binding(&mut hash, pk, userid);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_userid_binding(&mut hash, pk, userid)?;
         self.verify_digest_internal(
             signer.parts_as_public().role_as_unspecified(),
             Some(hash.into_digest()?.into()))
@@ -3238,24 +3388,25 @@ impl Signature {
             return Err(Error::UnsupportedSignatureType(self.typ()).into());
         }
 
-        let mut hash = self.hash_algo().context()?;
-        self.hash_userid_binding(&mut hash, pk, userid);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_userid_binding(&mut hash, pk, userid)?;
         self.verify_digest_internal(
             signer.parts_as_public().role_as_unspecified(),
             Some(hash.into_digest()?.into()))
     }
 
-    /// Verifies an attested key signature on a user id.
+    /// Verifies an certification approval key signature on a user ID.
     ///
     /// This feature is [experimental](crate#experimental-features).
     ///
-    /// Allows the certificate owner to attest to third party
-    /// certifications. See [Section 5.2.3.30 of RFC 4880bis] for
+    /// Allows the certificate owner to approve of third party
+    /// certifications. See [Certification Approval Key Signature] for
     /// details.
     ///
-    /// `self` is the attested key signature, `signer` is the key that
-    /// allegedly made the signature, `pk` is the primary key, and
-    /// `userid` is the user id.
+    /// `self` is the certification approval key signature, `signer`
+    /// is the key that allegedly made the signature, `pk` is the
+    /// primary key, and `userid` is the user ID.
     ///
     /// Note: Due to limited context, this only verifies the
     /// cryptographic signature, checks the signature's type, and
@@ -3269,8 +3420,8 @@ impl Signature {
     /// has a subkey binding signature (if appropriate), has the
     /// signing capability, etc.
     ///
-    ///   [Section 5.2.3.30 of RFC 4880bis]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-10.html#section-5.2.3.30
-    pub fn verify_userid_attestation<P, Q, R>(
+    ///   [Certification Approval Key Signature]: https://www.ietf.org/archive/id/draft-dkg-openpgp-1pa3pc-02.html#name-certification-approval-key-
+    pub fn verify_userid_approval<P, Q, R>(
         &self,
         signer: &Key<P, R>,
         pk: &Key<Q, key::PrimaryRole>,
@@ -3280,13 +3431,10 @@ impl Signature {
               Q: key::KeyParts,
               R: key::KeyRole,
     {
-        if self.typ() != SignatureType::AttestationKey {
-            return Err(Error::UnsupportedSignatureType(self.typ()).into());
-        }
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
 
-        let mut hash = self.hash_algo().context()?;
-
-        if self.attested_certifications()?
+        if self.approved_certifications()?
             .any(|d| d.len() != hash.digest_size())
         {
             return Err(Error::BadSignature(
@@ -3294,7 +3442,7 @@ impl Signature {
                        .into());
         }
 
-        self.hash_userid_binding(&mut hash, pk, userid);
+        self.hash_userid_approval(&mut hash, pk, userid)?;
         self.verify_digest_internal(
             signer.parts_as_public().role_as_unspecified(),
             Some(hash.into_digest()?.into()))
@@ -3335,8 +3483,9 @@ impl Signature {
             return Err(Error::UnsupportedSignatureType(self.typ()).into());
         }
 
-        let mut hash = self.hash_algo().context()?;
-        self.hash_user_attribute_binding(&mut hash, pk, ua);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_user_attribute_binding(&mut hash, pk, ua)?;
         self.verify_digest_internal(
             signer.parts_as_public().role_as_unspecified(),
             Some(hash.into_digest()?.into()))
@@ -3375,24 +3524,26 @@ impl Signature {
             return Err(Error::UnsupportedSignatureType(self.typ()).into());
         }
 
-        let mut hash = self.hash_algo().context()?;
-        self.hash_user_attribute_binding(&mut hash, pk, ua);
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        self.hash_user_attribute_binding(&mut hash, pk, ua)?;
         self.verify_digest_internal(
             signer.parts_as_public().role_as_unspecified(),
             Some(hash.into_digest()?.into()))
     }
 
-    /// Verifies an attested key signature on a user attribute.
+    /// Verifies an certification approval key signature on a user
+    /// attribute.
     ///
     /// This feature is [experimental](crate#experimental-features).
     ///
-    /// Allows the certificate owner to attest to third party
-    /// certifications. See [Section 5.2.3.30 of RFC 4880bis] for
+    /// Allows the certificate owner to approve of third party
+    /// certifications. See [Certification Approval Key Signature] for
     /// details.
     ///
-    /// `self` is the attested key signature, `signer` is the key that
-    /// allegedly made the signature, `pk` is the primary key, and
-    /// `ua` is the user attribute.
+    /// `self` is the certification approval key signature, `signer`
+    /// is the key that allegedly made the signature, `pk` is the
+    /// primary key, and `ua` is the user attribute.
     ///
     /// Note: Due to limited context, this only verifies the
     /// cryptographic signature, checks the signature's type, and
@@ -3406,8 +3557,8 @@ impl Signature {
     /// has a subkey binding signature (if appropriate), has the
     /// signing capability, etc.
     ///
-    ///   [Section 5.2.3.30 of RFC 4880bis]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-10.html#section-5.2.3.30
-    pub fn verify_user_attribute_attestation<P, Q, R>(
+    ///   [Certification Approval Key Signature]: https://www.ietf.org/archive/id/draft-dkg-openpgp-1pa3pc-02.html#name-certification-approval-key-
+    pub fn verify_user_attribute_approval<P, Q, R>(
         &self,
         signer: &Key<P, R>,
         pk: &Key<Q, key::PrimaryRole>,
@@ -3417,13 +3568,10 @@ impl Signature {
               Q: key::KeyParts,
               R: key::KeyRole,
     {
-        if self.typ() != SignatureType::AttestationKey {
-            return Err(Error::UnsupportedSignatureType(self.typ()).into());
-        }
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
 
-        let mut hash = self.hash_algo().context()?;
-
-        if self.attested_certifications()?
+        if self.approved_certifications()?
             .any(|d| d.len() != hash.digest_size())
         {
             return Err(Error::BadSignature(
@@ -3431,7 +3579,7 @@ impl Signature {
                        .into());
         }
 
-        self.hash_user_attribute_binding(&mut hash, pk, ua);
+        self.hash_user_attribute_approval(&mut hash, pk, ua)?;
         self.verify_digest_internal(
             signer.parts_as_public().role_as_unspecified(),
             Some(hash.into_digest()?.into()))
@@ -3469,9 +3617,14 @@ impl Signature {
         }
 
         // Compute the digest.
-        let mut hash = self.hash_algo().context()?;
+        let mut hash =
+            self.hash_algo().context()?.for_signature(self.version());
+        if let Some(salt) = self.salt() {
+            hash.update(salt);
+        }
+
         hash.update(msg.as_ref());
-        self.hash(&mut hash);
+        self.hash(&mut hash)?;
         self.verify_digest_internal(
             signer.parts_as_public().role_as_unspecified(),
             Some(hash.into_digest()?.into()))
@@ -3505,10 +3658,11 @@ impl From<Signature4> for super::Signature {
 #[cfg(test)]
 impl ArbitraryBounded for super::Signature {
     fn arbitrary_bounded(g: &mut Gen, depth: usize) -> Self {
-        if bool::arbitrary(g) {
-            Signature3::arbitrary_bounded(g, depth).into()
-        } else {
-            Signature4::arbitrary_bounded(g, depth).into()
+        match u8::arbitrary(g) % 3 {
+            0 => Signature3::arbitrary_bounded(g, depth).into(),
+            1 => Signature4::arbitrary_bounded(g, depth).into(),
+            2 => Signature6::arbitrary_bounded(g, depth).into(),
+            _ => unreachable!(),
         }
     }
 }
@@ -3544,7 +3698,49 @@ impl ArbitraryBounded for Signature4 {
                 s: MPI::arbitrary(g),
             },
 
-            _ => unreachable!(),
+            Ed25519 => mpi::Signature::Ed25519 {
+                s: {
+                    let mut s = [0; 64];
+                    s.iter_mut().for_each(|p| *p = u8::arbitrary(g));
+                    Box::new(s)
+                },
+            },
+            Ed448 => mpi::Signature::Ed448 {
+                s: {
+                    let mut s = [0; 114];
+                    s.iter_mut().for_each(|p| *p = u8::arbitrary(g));
+                    Box::new(s)
+                },
+            },
+
+            MLDSA65_Ed25519 => mpi::Signature::MLDSA65_Ed25519 {
+                eddsa: Box::new(arbitrarize(g, [0; 64])),
+                mldsa: Box::new(arbitrarize(g, [0; 3309])),
+            },
+
+            MLDSA87_Ed448 => mpi::Signature::MLDSA87_Ed448 {
+                eddsa: Box::new(arbitrarize(g, [0; 114])),
+                mldsa: Box::new(arbitrarize(g, [0; 4627])),
+            },
+
+            SLHDSA128s => mpi::Signature::SLHDSA128s {
+                sig: arbitrarize(g, vec![0; 7856]).try_into().unwrap(),
+            },
+
+            SLHDSA128f => mpi::Signature::SLHDSA128f {
+                sig: arbitrarize(g, vec![0; 17088]).try_into().unwrap(),
+            },
+
+            SLHDSA256s => mpi::Signature::SLHDSA256s {
+                sig: arbitrarize(g, vec![0; 29792]).try_into().unwrap(),
+            },
+
+            ElGamalEncryptSign |
+            RSAEncrypt | ElGamalEncrypt | ECDH |
+            X25519 | X448 |
+            MLKEM768_X25519 |
+            MLKEM1024_X448 |
+            Private(_) | Unknown(_) => unreachable!(),
         };
 
         Signature4 {
@@ -3561,12 +3757,19 @@ impl ArbitraryBounded for Signature4 {
 }
 
 #[cfg(test)]
+pub(crate) fn arbitrarize<T: AsMut<[u8]>>(g: &mut Gen, mut a: T) -> T
+{
+    a.as_mut().iter_mut().for_each(|p| *p = Arbitrary::arbitrary(g));
+    a
+}
+
+#[cfg(test)]
 impl_arbitrary_with_bound!(Signature4);
 
 #[cfg(test)]
 impl ArbitraryBounded for Signature3 {
     fn arbitrary_bounded(g: &mut Gen, _depth: usize) -> Self {
-        use mpi::MPI;
+        use mpi::{arbitrarize, MPI};
         use PublicKeyAlgorithm::*;
 
         let pk_algo = PublicKeyAlgorithm::arbitrary_for_signing(g);
@@ -3590,6 +3793,36 @@ impl ArbitraryBounded for Signature3 {
             ECDSA => mpi::Signature::ECDSA  {
                 r: MPI::arbitrary(g),
                 s: MPI::arbitrary(g),
+            },
+
+            Ed25519 => mpi::Signature::Ed25519  {
+                s: Box::new(arbitrarize(g, [0; 64])),
+            },
+
+            Ed448 => mpi::Signature::Ed448  {
+                s: Box::new(arbitrarize(g, [0; 114])),
+            },
+
+            MLDSA65_Ed25519 => mpi::Signature::MLDSA65_Ed25519 {
+                eddsa: Box::new(arbitrarize(g, [0; 64])),
+                mldsa: Box::new(arbitrarize(g, [0; 3309])),
+            },
+
+            MLDSA87_Ed448 => mpi::Signature::MLDSA87_Ed448 {
+                eddsa: Box::new(arbitrarize(g, [0; 114])),
+                mldsa: Box::new(arbitrarize(g, [0; 4627])),
+            },
+
+            SLHDSA128s => mpi::Signature::SLHDSA128s {
+                sig: arbitrarize(g, vec![0; 7856]).try_into().unwrap(),
+            },
+
+            SLHDSA128f => mpi::Signature::SLHDSA128f {
+                sig: arbitrarize(g, vec![0; 17088]).try_into().unwrap(),
+            },
+
+            SLHDSA256s => mpi::Signature::SLHDSA256s {
+                sig: arbitrarize(g, vec![0; 29792]).try_into().unwrap(),
             },
 
             _ => unreachable!(),
@@ -3617,7 +3850,7 @@ mod test {
     use crate::crypto;
     use crate::parse::Parse;
     use crate::packet::Key;
-    use crate::packet::key::Key4;
+    use crate::packet::key::{Key4, Key6};
     use crate::types::Curve;
     use crate::policy::StandardPolicy as P;
 
@@ -3642,17 +3875,17 @@ mod test {
         let tests = [
             Test {
                 key: "neal.pgp",
-                data: "signed-1.gpg",
+                data: "signed-1.pgp",
                 good: 1,
             },
             Test {
                 key: "neal.pgp",
-                data: "signed-1-sha1-neal.gpg",
+                data: "signed-1-sha1-neal.pgp",
                 good: 1,
             },
             Test {
                 key: "testy.pgp",
-                data: "signed-1-sha256-testy.gpg",
+                data: "signed-1-sha256-testy.pgp",
                 good: 1,
             },
             Test {
@@ -3698,12 +3931,12 @@ mod test {
             // Check with the wrong key.
             Test {
                 key: "neal.pgp",
-                data: "signed-1-sha256-testy.gpg",
+                data: "signed-1-sha256-testy.pgp",
                 good: 0,
             },
             Test {
                 key: "neal.pgp",
-                data: "signed-2-partial-body.gpg",
+                data: "signed-2-partial-body.pgp",
                 good: 1,
             },
         ];
@@ -3714,12 +3947,12 @@ mod test {
 
             let cert = Cert::from_bytes(crate::tests::key(test.key)).unwrap();
 
-            if ! cert.keys().all(|k| k.pk_algo().is_supported()) {
+            if ! cert.keys().all(|ka| ka.key().pk_algo().is_supported()) {
                 eprintln!("Skipping because one algorithm is not supported");
                 continue;
             }
 
-            if let Some(curve) = match cert.primary_key().mpis() {
+            if let Some(curve) = match cert.primary_key().key().mpis() {
                 mpi::PublicKey::EdDSA { curve, .. } => Some(curve),
                 mpi::PublicKey::ECDSA { curve, .. } => Some(curve),
                 _ => None,
@@ -3735,7 +3968,7 @@ mod test {
                 crate::tests::message(test.data)).unwrap();
             while let PacketParserResult::Some(mut pp) = ppr {
                 if let Packet::Signature(sig) = &mut pp.packet {
-                    let result = sig.verify(cert.primary_key().key()).is_ok();
+                    let result = sig.verify_document(cert.primary_key().key()).is_ok();
                     eprintln!("  Primary {:?}: {:?}",
                               cert.fingerprint(), result);
                     if result {
@@ -3743,7 +3976,7 @@ mod test {
                     }
 
                     for sk in cert.subkeys() {
-                        let result = sig.verify(sk.key()).is_ok();
+                        let result = sig.verify_document(sk.key()).is_ok();
                         eprintln!("   Subkey {:?}: {:?}",
                                   sk.key().fingerprint(), result);
                         if result {
@@ -3770,7 +4003,7 @@ mod test {
                 }
 
                 if let Packet::Signature(sig) = &mut pp.packet {
-                    let result = sig.verify(cert.primary_key().key()).is_ok();
+                    let result = sig.verify_document(cert.primary_key().key()).is_ok();
                     eprintln!("  Primary {:?}: {:?}",
                               cert.fingerprint(), result);
                     if result {
@@ -3778,7 +4011,7 @@ mod test {
                     }
 
                     for sk in cert.subkeys() {
-                        let result = sig.verify(sk.key()).is_ok();
+                        let result = sig.verify_document(sk.key()).is_ok();
                         eprintln!("   Subkey {:?}: {:?}",
                                   sk.key().fingerprint(), result);
                         if result {
@@ -3819,8 +4052,8 @@ mod test {
     #[test]
     fn sign_verify() {
         let hash_algo = HashAlgorithm::SHA512;
-        let mut hash = vec![0; hash_algo.context().unwrap().digest_size()];
-        crypto::random(&mut hash);
+        let mut hash = vec![0; hash_algo.digest_size().unwrap()];
+        crypto::random(&mut hash).unwrap();
 
         for key in &[
             "testy-private.pgp",
@@ -3833,12 +4066,12 @@ mod test {
             eprintln!("{}...", key);
             let cert = Cert::from_bytes(crate::tests::key(key)).unwrap();
 
-            if ! cert.primary_key().pk_algo().is_supported() {
+            if ! cert.primary_key().key().pk_algo().is_supported() {
                 eprintln!("Skipping because we don't support the algo");
                 continue;
             }
 
-            if let Some(curve) = match cert.primary_key().mpis() {
+            if let Some(curve) = match cert.primary_key().key().mpis() {
                 mpi::PublicKey::EdDSA { curve, .. } => Some(curve),
                 mpi::PublicKey::ECDSA { curve, .. } => Some(curve),
                 _ => None,
@@ -3855,14 +4088,16 @@ mod test {
                 .expect("secret key is encrypted/missing");
 
             let sig = SignatureBuilder::new(SignatureType::Binary);
-            let hash = hash_algo.context().unwrap();
+            let hash = hash_algo.context().unwrap()
+                .for_signature(pair.public().version());
 
             // Make signature.
             let sig = sig.sign_hash(&mut pair, hash).unwrap();
 
             // Good signature.
-            let mut hash = hash_algo.context().unwrap();
-            sig.hash(&mut hash);
+            let mut hash = hash_algo.context().unwrap()
+                .for_signature(sig.version());
+            sig.hash(&mut hash).unwrap();
             let mut digest = vec![0u8; hash.digest_size()];
             hash.digest(&mut digest).unwrap();
             sig.verify_digest(pair.public(), &digest[..]).unwrap();
@@ -3889,7 +4124,7 @@ mod test {
             }
 
             let key: Key<key::SecretParts, key::PrimaryRole>
-                = Key4::generate_ecc(true, curve).unwrap().into();
+                = Key6::generate_ecc(true, curve).unwrap().into();
             let msg = b"Hello, World";
             let mut pair = key.into_keypair().unwrap();
             let sig = SignatureBuilder::new(SignatureType::Binary)
@@ -3917,6 +4152,7 @@ mod test {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn verify_v3_sig() {
         if ! PublicKeyAlgorithm::DSA.is_supported() {
             return;
@@ -3953,7 +4189,8 @@ mod test {
 
         let mut pair = key.into_keypair().unwrap();
         let msg = b"Hello, World";
-        let mut hash = HashAlgorithm::SHA256.context().unwrap();
+        let mut hash = HashAlgorithm::SHA256.context().unwrap()
+            .for_signature(pair.public().version());
 
         hash.update(&msg[..]);
 
@@ -3990,13 +4227,15 @@ mod test {
         use crate::packet::signature::subpacket::*;
 
         let key : key::SecretKey
-            = Key4::generate_ecc(true, Curve::Ed25519).unwrap().into();
+            = Key6::generate_ecc(true, Curve::Ed25519).unwrap().into();
         let mut pair = key.into_keypair().unwrap();
         let msg = b"Hello, World";
-        let mut hash = HashAlgorithm::SHA256.context().unwrap();
+        let mut hash = HashAlgorithm::SHA256.context().unwrap()
+            .for_signature(pair.public().version());
         hash.update(&msg[..]);
 
-        let fp = Fingerprint::from_bytes(b"bbbbbbbbbbbbbbbbbbbb");
+        let fp =
+            Fingerprint::from_bytes(4, b"bbbbbbbbbbbbbbbbbbbb").unwrap();
         let keyid = KeyID::from(&fp);
 
         // First, make sure any superfluous subpackets are removed,
@@ -4037,7 +4276,7 @@ mod test {
     #[test]
     fn standalone_signature_roundtrip() {
         let key : key::SecretKey
-            = Key4::generate_ecc(true, Curve::Ed25519).unwrap().into();
+            = Key6::generate_ecc(true, Curve::Ed25519).unwrap().into();
         let mut pair = key.into_keypair().unwrap();
 
         let sig = SignatureBuilder::new(SignatureType::Standalone)
@@ -4048,6 +4287,7 @@ mod test {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn timestamp_signature() {
         if ! PublicKeyAlgorithm::DSA.is_supported() {
             eprintln!("Skipping test, algorithm is not supported.");
@@ -4059,8 +4299,9 @@ mod test {
         let p = Packet::from_bytes(crate::tests::file(
             "contrib/gnupg/timestamp-signature-by-alice.asc")).unwrap();
         if let Packet::Signature(sig) = p {
-            let mut hash = sig.hash_algo().context().unwrap();
-            sig.hash_standalone(&mut hash);
+            let mut hash = sig.hash_algo().context().unwrap()
+                .for_signature(sig.version());
+            sig.hash_timestamp(&mut hash).unwrap();
             let digest = hash.into_digest().unwrap();
             eprintln!("{}", crate::fmt::hex::encode(&digest));
             sig.verify_timestamp(alpha.primary_key().key()).unwrap();
@@ -4072,7 +4313,7 @@ mod test {
     #[test]
     fn timestamp_signature_roundtrip() {
         let key : key::SecretKey
-            = Key4::generate_ecc(true, Curve::Ed25519).unwrap().into();
+            = Key6::generate_ecc(true, Curve::Ed25519).unwrap().into();
         let mut pair = key.into_keypair().unwrap();
 
         let sig = SignatureBuilder::new(SignatureType::Timestamp)
@@ -4088,7 +4329,7 @@ mod test {
         for f in [
             // This has Fingerprint in the hashed, Issuer in the
             // unhashed area.
-            "messages/sig.gpg",
+            "messages/sig.pgp",
             // This has [Issuer, Fingerprint] in the hashed area.
             "contrib/gnupg/timestamp-signature-by-alice.asc",
         ].iter() {
@@ -4116,7 +4357,7 @@ mod test {
         // Create a certificate and try to update the userid's binding
         // signature.
         let (mut alice, _) =
-            CertBuilder::general_purpose(None, Some("alice@example.org"))
+            CertBuilder::general_purpose(Some("alice@example.org"))
             .generate()?;
         let mut primary_signer = alice.primary_key().key().clone()
             .parts_into_secret()?.into_keypair()?;
@@ -4141,7 +4382,7 @@ mod test {
                               false)?
                 .sign_userid_binding(&mut primary_signer,
                                      alice.primary_key().component(),
-                                     &alice.userids().next().unwrap()) {
+                                     alice.userids().next().unwrap().userid()) {
                     Ok(v) => v,
                     Err(e) => {
                         eprintln!("Failed to make {} signatures on top of \
@@ -4152,7 +4393,7 @@ mod test {
 
             // Merge it and check that the new binding signature is
             // the current one.
-            alice = alice.insert_packets(new_sig.clone())?;
+            alice = alice.insert_packets(new_sig.clone())?.0;
             let sig = alice.with_policy(p, None)?.userids().next().unwrap()
                 .binding_signature();
             assert_eq!(sig, &new_sig);
@@ -4294,10 +4535,11 @@ mod test {
         use crate::packet::signature::subpacket::*;
 
         let key: key::SecretKey
-            = Key4::generate_ecc(true, Curve::Ed25519)?.into();
+            = Key6::generate_ecc(true, Curve::Ed25519)?.into();
         let mut pair = key.into_keypair()?;
         let msg = b"Hello, World";
-        let mut hash = HashAlgorithm::SHA256.context()?;
+        let mut hash = HashAlgorithm::SHA256.context()?
+            .for_signature(pair.public().version());
         hash.update(&msg[..]);
 
         let fp = pair.public().fingerprint();
@@ -4434,10 +4676,70 @@ mod test {
                     SubpacketValue::SignatureExpirationTime(hour_t), true)?)?;
                 Ok(a)
             })?;
-        let sig = sig.set_reference_time(now);
+        let sig = sig.set_reference_time(now)?;
         assert_eq!(sig.signature_expiration_time(), Some(now + hour));
-        let sig = sig.set_reference_time(past);
+        let sig = sig.set_reference_time(past)?;
         assert_eq!(sig.signature_expiration_time(), Some(now - hour));
+        Ok(())
+    }
+
+    /// Checks that `SubpacketArea::retain` keeps the selected
+    /// subpackets and drops the rest.
+    #[test]
+    fn subpacket_area_retain() -> Result<()> {
+        use subpacket::SubpacketTag;
+
+        // This certificate has certifications from different
+        // implementations, so it contains a variety of signatures.
+        let pp = crate::PacketPile::from_bytes(crate::tests::key("neal.pgp"))?;
+
+        let mut signatures = 0;
+        let mut retained_hashed = 0;
+        for packet in pp.descendants() {
+            let mut sig = if let Packet::Signature(sig) = packet {
+                sig.clone()
+            } else {
+                continue;
+            };
+            signatures += 1;
+
+            // Restrict the hashed area to the creation time.
+            let before = sig.hashed_area().iter()
+                .filter(|sp| sp.tag() == SubpacketTag::SignatureCreationTime)
+                .count();
+            sig.hashed_area_mut().retain(|sp| {
+                sp.tag() == SubpacketTag::SignatureCreationTime
+            });
+            assert_eq!(sig.hashed_area().iter().count(), before);
+            assert!(sig.hashed_area().iter().all(|sp| {
+                sp.tag() == SubpacketTag::SignatureCreationTime
+            }));
+            retained_hashed += before;
+
+            // Restrict the unhashed area to the issuer information.
+            let before = sig.unhashed_area().iter()
+                .filter(|sp| {
+                    matches!(sp.tag(),
+                             SubpacketTag::Issuer
+                             | SubpacketTag::IssuerFingerprint)
+                })
+                .count();
+            sig.unhashed_area_mut().retain(|sp| {
+                matches!(sp.tag(),
+                         SubpacketTag::Issuer
+                         | SubpacketTag::IssuerFingerprint)
+            });
+            assert_eq!(sig.unhashed_area().iter().count(), before);
+            assert!(sig.unhashed_area().iter().all(|sp| {
+                matches!(sp.tag(),
+                         SubpacketTag::Issuer
+                         | SubpacketTag::IssuerFingerprint)
+            }));
+        }
+
+        assert!(signatures > 0, "expected some signatures");
+        assert!(retained_hashed > 0, "expected some creation times");
+
         Ok(())
     }
 }

@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use sequoia_openpgp as openpgp;
 use openpgp::parse::Parse;
 use openpgp::policy::StandardPolicy;
-use openpgp::serialize::stream::{Armorer, Encryptor2, LiteralWriter, Message};
+use openpgp::serialize::stream::{Armorer, Encryptor, LiteralWriter, Message};
 use zeroize::Zeroizing;
 
 use crate::error::VanityError;
@@ -135,7 +135,7 @@ impl GpgEncryptor {
                             .is_some_and(|f| f.for_storage_encryption() || f.for_transport_encryption())
                     })
             });
-            let message = Encryptor2::for_recipients(message, recipients)
+            let message = Encryptor::for_recipients(message, recipients)
                 .build()
                 .map_err(sequoia_err)?;
             let mut writer = LiteralWriter::new(message).build().map_err(sequoia_err)?;

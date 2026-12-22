@@ -3,11 +3,11 @@ use std::fmt;
 use std::str;
 use std::hash::{Hash, Hasher};
 use std::cmp::Ordering;
+use std::sync::OnceLock;
 
 #[cfg(test)]
 use quickcheck::{Arbitrary, Gen};
 
-use once_cell::sync::OnceCell;
 use regex::Regex;
 
 use crate::Result;
@@ -15,6 +15,7 @@ use crate::packet;
 use crate::Packet;
 use crate::Error;
 use crate::policy::HashAlgoSecurity;
+use crate::Safe;
 
 /// A conventionally parsed UserID.
 #[derive(Clone, Debug)]
@@ -33,7 +34,7 @@ impl ConventionallyParsedUserID {
     pub fn new<S>(userid: S) -> Result<Self>
         where S: Into<String>
     {
-        Self::parse(userid.into())
+        Ok(Self::parse(userid.into())?)
     }
 
     /// Returns the User ID's name component, if any.
@@ -60,8 +61,10 @@ impl ConventionallyParsedUserID {
     }
 
     fn parse(userid: String) -> Result<Self> {
-        lazy_static::lazy_static!{
-            static ref USER_ID_PARSER: Regex = {
+        fn user_id_parser() -> &'static Regex {
+            use std::sync::OnceLock;
+            static USER_ID_PARSER: OnceLock<Regex> = OnceLock::new();
+            USER_ID_PARSER.get_or_init(|| {
                 // Whitespace.
                 let ws_bare = " ";
                 let ws = format!("[{}]", ws_bare);
@@ -216,12 +219,12 @@ impl ConventionallyParsedUserID {
                               bare_name);
 
                 Regex::new(&pgp_uid_convention).unwrap()
-            };
+            })
         }
 
         // The regex is anchored at the start and at the end so we
         // have either 0 or 1 matches.
-        if let Some(cap) = USER_ID_PARSER.captures_iter(&userid).next() {
+        if let Some(cap) = user_id_parser().captures_iter(&userid).next() {
             let to_range = |m: regex::Match| (m.start(), m.end());
 
             // We need to figure out which branch matched.  Match on a
@@ -300,7 +303,7 @@ impl ConventionallyParsedUserID {
 /// Holds a UserID packet.
 ///
 /// The standard imposes no structure on UserIDs, but suggests to
-/// follow [RFC 2822].  See [Section 5.11 of RFC 4880] for details.
+/// follow [RFC 2822].  See [Section 5.11 of RFC 9580] for details.
 /// In practice though, implementations do not follow [RFC 2822], or
 /// do not even help their users in producing well-formed User IDs.
 /// Experience has shown that parsing User IDs using [RFC 2822] does
@@ -308,7 +311,7 @@ impl ConventionallyParsedUserID {
 /// what we call *Conventional User IDs*.
 ///
 ///   [RFC 2822]: https://tools.ietf.org/html/rfc2822
-///   [Section 5.11 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-5.11
+///   [Section 5.11 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.11
 ///
 /// Using this definition, we provide methods to extract the [name],
 /// [comment], [email address], or [URI] from `UserID` packets.
@@ -465,18 +468,18 @@ pub struct UserID {
     pub(crate) common: packet::Common,
     /// The user id.
     ///
-    /// According to [RFC 4880], the text is by convention UTF-8 encoded
+    /// According to [Section 5.11 of RFC 9580], the text is by convention UTF-8 encoded
     /// and in "mail name-addr" form, i.e., "Name (Comment)
     /// <email@example.com>".
     ///
-    ///   [RFC 4880]: https://tools.ietf.org/html/rfc4880#section-5.11
+    ///   [Section 5.11 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.11
     ///
     /// Use `UserID::default()` to get a UserID with a default settings.
     value: Cow<'static, [u8]>,
 
-    hash_algo_security: OnceCell<HashAlgoSecurity>,
+    hash_algo_security: OnceLock<HashAlgoSecurity>,
 
-    parsed: OnceCell<ConventionallyParsedUserID>,
+    parsed: OnceLock<ConventionallyParsedUserID>,
 }
 assert_send_and_sync!(UserID);
 
@@ -497,10 +500,23 @@ impl UserID {
     pub const fn from_static_bytes(u: &'static [u8]) -> Self {
         UserID {
             common: packet::Common::new(),
-            hash_algo_security: OnceCell::new(),
+            hash_algo_security: OnceLock::new(),
             value: Cow::Borrowed(u),
-            parsed: OnceCell::new(),
+            parsed: OnceLock::new(),
         }
+    }
+
+    /// Formats the user ID, avoiding a heap allocation, if possible.
+    ///
+    /// This is equivalent to `format!("{}", userid)`, but it avoids a
+    /// heap allocation, if possible.
+    pub fn display(&self) -> Cow<'_, str> {
+        Safe::from(self.value()).into_display()
+    }
+
+    /// Formats the user ID, always putting it in quotes.
+    pub fn display_quoted(&self) -> String {
+        Safe::from(self.value()).debug()
     }
 }
 
@@ -544,17 +560,14 @@ impl<'a> From<Cow<'a, str>> for UserID {
 
 impl fmt::Display for UserID {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let userid = String::from_utf8_lossy(&self.value[..]);
-        write!(f, "{}", userid)
+        Safe::from(self.value()).fmt(f)
     }
 }
 
 impl fmt::Debug for UserID {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let userid = String::from_utf8_lossy(&self.value[..]);
-
         f.debug_struct("UserID")
-            .field("value", &userid)
+            .field("value", &Safe::from(self.value()))
             .finish()
     }
 }
@@ -597,9 +610,9 @@ impl Clone for UserID {
             hash_algo_security: self.hash_algo_security.clone(),
             value: self.value.clone(),
             parsed: if let Some(p) = self.parsed.get() {
-                OnceCell::with_value(p.clone())
+                p.clone().into()
             } else {
-                OnceCell::new()
+                OnceLock::new()
             },
         }
     }
@@ -801,7 +814,7 @@ impl UserID {
     /// # use sequoia_openpgp as openpgp;
     /// # use openpgp::packet::UserID;
     /// assert_eq!(UserID::from_address(
-    ///                "John Smith".into(),
+    ///                "John Smith",
     ///                None,
     ///                "boat@example.org")?.value(),
     ///            &b"John Smith <boat@example.org>"[..]);
@@ -813,10 +826,12 @@ impl UserID {
     ///            &b"John Smith (Who is Advok?) <boat@example.org>"[..]);
     /// # Ok(()) }
     /// ```
-    pub fn from_address<O, S>(name: O, comment: O, email: S)
+    pub fn from_address<'a, N, C, E>(name: N, comment: C, email: E)
         -> Result<Self>
-        where S: AsRef<str>,
-              O: Into<Option<S>>
+    where
+        N: Into<Option<&'a str>>,
+        C: Into<Option<&'a str>>,
+        E: AsRef<str>,
     {
         Self::assemble(name.into().as_ref().map(|s| s.as_ref()),
                        comment.into().as_ref().map(|s| s.as_ref()),
@@ -843,15 +858,17 @@ impl UserID {
     /// # use sequoia_openpgp as openpgp;
     /// # use openpgp::packet::UserID;
     /// assert_eq!(UserID::from_unchecked_address(
-    ///                "NAS".into(),
+    ///                "NAS",
     ///                None, "ssh://host.example.org")?.value(),
     ///            &b"NAS <ssh://host.example.org>"[..]);
     /// # Ok(()) }
     /// ```
-    pub fn from_unchecked_address<O, S>(name: O, comment: O, address: S)
+    pub fn from_unchecked_address<'a, N, C, E>(name: N, comment: C, address: E)
         -> Result<Self>
-        where S: AsRef<str>,
-              O: Into<Option<S>>
+    where
+        N: Into<Option<&'a str>>,
+        C: Into<Option<&'a str>>,
+        E: AsRef<str>,
     {
         Self::assemble(name.into().as_ref().map(|s| s.as_ref()),
                        comment.into().as_ref().map(|s| s.as_ref()),
@@ -878,15 +895,14 @@ impl UserID {
     }
 
     fn do_parse(&self) -> Result<&ConventionallyParsedUserID> {
-        self.parsed.get_or_try_init(|| {
-            let s = str::from_utf8(&self.value)?;
+        if let Some(p) = self.parsed.get() {
+            return Ok(p);
+        }
 
-            ConventionallyParsedUserID::new(s).map_err(|err| {
-                // Return the error from the NameAddrOrOther parser.
-                err.context(format!(
-                    "Failed to parse User ID: {:?}", s))
-            })
-        })
+        let s = str::from_utf8(&self.value)?;
+        let p = ConventionallyParsedUserID::parse(s.to_string())?;
+        let _lost_race = self.parsed.set(p.clone());
+        Ok(self.parsed.get().expect("just set"))
     }
 
     /// Parses the User ID according to de facto conventions, and
@@ -895,74 +911,38 @@ impl UserID {
     /// See [conventional User ID] for more information.
     ///
     ///   [conventional User ID]: #conventional-user-ids
-    pub fn name2(&self) -> Result<Option<&str>> {
+    pub fn name(&self) -> Result<Option<&str>> {
         Ok(self.do_parse()?.name())
     }
 
     /// Parses the User ID according to de facto conventions, and
-    /// returns the name component, if any.
-    ///
-    /// Like [`UserID::name2`], but heap-allocates.
-    #[deprecated(note = "Use UserID::name2")]
-    pub fn name(&self) -> Result<Option<String>> {
-        Ok(self.do_parse()?.name().map(|s| s.to_string()))
-    }
-
-    /// Parses the User ID according to de facto conventions, and
     /// returns the comment field, if any.
     ///
     /// See [conventional User ID] for more information.
     ///
     ///   [conventional User ID]: #conventional-user-ids
-    pub fn comment2(&self) -> Result<Option<&str>> {
+    pub fn comment(&self) -> Result<Option<&str>> {
         Ok(self.do_parse()?.comment())
     }
 
     /// Parses the User ID according to de facto conventions, and
-    /// returns the comment field, if any.
-    ///
-    /// Like [`UserID::comment2`], but heap-allocates.
-    #[deprecated(note = "Use UserID::comment2")]
-    pub fn comment(&self) -> Result<Option<String>> {
-        Ok(self.do_parse()?.comment().map(|s| s.to_string()))
-    }
-
-    /// Parses the User ID according to de facto conventions, and
     /// returns the email address, if any.
     ///
     /// See [conventional User ID] for more information.
     ///
     ///   [conventional User ID]: #conventional-user-ids
-    pub fn email2(&self) -> Result<Option<&str>> {
+    pub fn email(&self) -> Result<Option<&str>> {
         Ok(self.do_parse()?.email())
     }
 
     /// Parses the User ID according to de facto conventions, and
-    /// returns the email address, if any.
-    ///
-    /// Like [`UserID::email2`], but heap-allocates.
-    #[deprecated(note = "Use UserID::email2")]
-    pub fn email(&self) -> Result<Option<String>> {
-        Ok(self.do_parse()?.email().map(|s| s.to_string()))
-    }
-
-    /// Parses the User ID according to de facto conventions, and
     /// returns the URI, if any.
     ///
     /// See [conventional User ID] for more information.
     ///
     ///   [conventional User ID]: #conventional-user-ids
-    pub fn uri2(&self) -> Result<Option<&str>> {
+    pub fn uri(&self) -> Result<Option<&str>> {
         Ok(self.do_parse()?.uri())
-    }
-
-    /// Parses the User ID according to de facto conventions, and
-    /// returns the URI, if any.
-    ///
-    /// Like [`UserID::uri2`], but heap-allocates.
-    #[deprecated(note = "Use UserID::uri2")]
-    pub fn uri(&self) -> Result<Option<String>> {
-        Ok(self.do_parse()?.uri().map(|s| s.to_string()))
     }
 
     /// Returns a normalized version of the UserID's email address.
@@ -984,7 +964,7 @@ impl UserID {
     ///   [empty locale]: https://www.w3.org/International/wiki/Case_folding
     ///   [Autocrypt]: https://autocrypt.org/level1.html#e-mail-address-canonicalization
     pub fn email_normalized(&self) -> Result<Option<String>> {
-        match self.email2()? {
+        match self.email()? {
             None => Ok(None),
             Some(address) => {
                 let mut iter = address.split('@');
@@ -1342,7 +1322,7 @@ mod tests {
           None, None, Some("name@example.org"), None);
     }
 
-    // Make sure we can't parse non conventional User IDs.
+    // Make sure we can't parse non-conventional User IDs.
     #[test]
     fn decompose_non_conventional() {
         // Empty string is not allowed.
@@ -1436,7 +1416,7 @@ mod tests {
                        .unwrap().value(),
                    b"<foo@bar.com>");
         assert!(UserID::from_address(None, None, "foo@@bar.com").is_err());
-        assert_eq!(UserID::from_address("Foo Q. Bar".into(), None, "foo@bar.com")
+        assert_eq!(UserID::from_address("Foo Q. Bar", None, "foo@bar.com")
                       .unwrap().value(),
                    b"Foo Q. Bar <foo@bar.com>");
     }
@@ -1467,5 +1447,19 @@ mod tests {
             UserID::from(String::from_utf8(vec![b'a'; 100]).unwrap())
                 .hash_algo_security(),
             HashAlgoSecurity::CollisionResistance);
+    }
+
+    #[test]
+    fn escape_dangerous_characters() {
+        assert_eq!(UserID::from("a").to_string(), "a");
+        assert_eq!(UserID::from("").to_string(), "");
+        assert_eq!(UserID::from("a\nb").to_string(), "\"a\\nb\"");
+        // Null.
+        assert_eq!(UserID::from("\x00").to_string(), "\"\\0\"");
+        // \x00 = null, \x07 = bell, \x08 = backspace, \x0d = carriage
+        // return, \x1b = ESC (ANSI escape prefix for terminal
+        // manipulation).
+        assert_eq!(UserID::from("\x00\x07\x08\x0d\x1b").to_string(),
+                   "\"\\0\\u{7}\\u{8}\\r\\u{1b}\"");
     }
 }

@@ -2,24 +2,27 @@
 
 #![allow(clippy::op_ref)]
 
-use super::{AffinePoint, FieldElement, Scalar, CURVE_EQUATION_B_SINGLE};
-use crate::{CompressedPoint, EncodedPoint, PublicKey, Secp256k1};
+use super::{AffinePoint, CURVE_EQUATION_B_SINGLE, FieldElement, Scalar};
+use crate::{CompressedPoint, PublicKey, Sec1Point, Secp256k1};
 use core::{
     iter::Sum,
     ops::{Add, AddAssign, Neg, Sub, SubAssign},
 };
-use elliptic_curve::ops::BatchInvert;
 use elliptic_curve::{
+    BatchNormalize, CurveGroup, Error, Generate, Result,
+    array::{Array, ArraySize},
+    ctutils,
     group::{
-        ff::Field,
-        prime::{PrimeCurve, PrimeCurveAffine, PrimeGroup},
-        Curve, Group, GroupEncoding,
+        CurveAffine, Group, GroupEncoding,
+        cofactor::CofactorGroup,
+        prime::{PrimeCurve, PrimeGroup},
     },
-    rand_core::RngCore,
-    sec1::{FromEncodedPoint, ToEncodedPoint},
+    ops::{BatchInvert, Double},
+    point::NonIdentity,
+    rand_core::{TryCryptoRng, TryRng},
+    sec1::{FromSec1Point, ToSec1Point},
     subtle::{Choice, ConditionallySelectable, ConstantTimeEq, CtOption},
     zeroize::DefaultIsZeroes,
-    BatchNormalize, Error, Result,
 };
 
 #[cfg(feature = "alloc")]
@@ -56,20 +59,8 @@ impl ProjectivePoint {
         z: FieldElement::ONE,
     };
 
-    /// Returns the additive identity of SECP256k1, also known as the "neutral element" or
-    /// "point at infinity".
-    #[deprecated(since = "0.10.2", note = "use `ProjectivePoint::IDENTITY` instead")]
-    pub const fn identity() -> ProjectivePoint {
-        Self::IDENTITY
-    }
-
-    /// Returns the base point of SECP256k1.
-    #[deprecated(since = "0.10.2", note = "use `ProjectivePoint::GENERATOR` instead")]
-    pub fn generator() -> ProjectivePoint {
-        Self::GENERATOR
-    }
-
     /// Returns the affine representation of this point.
+    #[must_use]
     pub fn to_affine(&self) -> AffinePoint {
         self.z
             .invert()
@@ -84,6 +75,7 @@ impl ProjectivePoint {
     }
 
     /// Returns `-self`.
+    #[inline]
     fn neg(&self) -> ProjectivePoint {
         ProjectivePoint {
             x: self.x,
@@ -93,7 +85,15 @@ impl ProjectivePoint {
     }
 
     /// Returns `self + other`.
+    #[inline]
     fn add(&self, other: &ProjectivePoint) -> ProjectivePoint {
+        let mut ret = *self;
+        ret.add_assign(other);
+        ret
+    }
+
+    /// Assign `self + other` to `self`.
+    fn add_assign(&mut self, other: &ProjectivePoint) {
         // We implement the complete addition formula from Renes-Costello-Batina 2015
         // (https://eprint.iacr.org/2015/1060 Algorithm 7).
 
@@ -125,19 +125,21 @@ impl ProjectivePoint {
             .mul_single(CURVE_EQUATION_B_SINGLE)
             .normalize_weak();
 
-        let new_x = ((xy_pairs * &yy_m_bzz3) + &(byz3 * &xz_pairs).negate(1)).normalize_weak(); // m1
-        let new_y = ((yy_p_bzz3 * &yy_m_bzz3) + &(bxx9 * &xz_pairs)).normalize_weak();
-        let new_z = ((yz_pairs * &yy_p_bzz3) + &(xx3 * &xy_pairs)).normalize_weak();
-
-        ProjectivePoint {
-            x: new_x,
-            y: new_y,
-            z: new_z,
-        }
+        self.x = ((xy_pairs * &yy_m_bzz3) + &(byz3 * &xz_pairs).negate(1)).normalize_weak(); // m1
+        self.y = ((yy_p_bzz3 * &yy_m_bzz3) + &(bxx9 * &xz_pairs)).normalize_weak();
+        self.z = ((yz_pairs * &yy_p_bzz3) + &(xx3 * &xy_pairs)).normalize_weak();
     }
 
     /// Returns `self + other`.
+    #[inline]
     fn add_mixed(&self, other: &AffinePoint) -> ProjectivePoint {
+        let mut ret = *self;
+        ret.add_assign_mixed(other);
+        ret
+    }
+
+    /// Assign `self + other` to `self`.
+    fn add_assign_mixed(&mut self, other: &AffinePoint) {
         // We implement the complete addition formula from Renes-Costello-Batina 2015
         // (https://eprint.iacr.org/2015/1060 Algorithm 8).
 
@@ -164,18 +166,27 @@ impl ProjectivePoint {
             .mul_single(CURVE_EQUATION_B_SINGLE)
             .normalize_weak();
 
-        let mut ret = ProjectivePoint {
-            x: ((xy_pairs * &yy_m_bzz3) + &(byz3 * &xz_pairs).negate(1)).normalize_weak(),
-            y: ((yy_p_bzz3 * &yy_m_bzz3) + &(bxx9 * &xz_pairs)).normalize_weak(),
-            z: ((yz_pairs * &yy_p_bzz3) + &(xx3 * &xy_pairs)).normalize_weak(),
-        };
-        ret.conditional_assign(self, other.is_identity());
-        ret
+        let x = ((xy_pairs * &yy_m_bzz3) + &(byz3 * &xz_pairs).negate(1)).normalize_weak();
+        let y = ((yy_p_bzz3 * &yy_m_bzz3) + &(bxx9 * &xz_pairs)).normalize_weak();
+        let z = ((yz_pairs * &yy_p_bzz3) + &(xx3 * &xy_pairs)).normalize_weak();
+
+        self.x.conditional_assign(&x, !other.is_identity());
+        self.y.conditional_assign(&y, !other.is_identity());
+        self.z.conditional_assign(&z, !other.is_identity());
     }
 
     /// Doubles this point.
     #[inline]
+    #[must_use]
     pub fn double(&self) -> ProjectivePoint {
+        let mut ret = *self;
+        ret.double_in_place();
+        ret
+    }
+
+    /// Doubles this point in-place.
+    #[inline]
+    pub fn double_in_place(&mut self) {
         // We implement the complete addition formula from Renes-Costello-Batina 2015
         // (https://eprint.iacr.org/2015/1060 Algorithm 9).
 
@@ -196,15 +207,13 @@ impl ProjectivePoint {
             .normalize_weak()
             .mul_single(CURVE_EQUATION_B_SINGLE);
 
-        ProjectivePoint {
-            x: xy2 * &yy_m_bzz9,
-            y: ((yy_m_bzz9 * &yy_p_bzz3) + &t).normalize_weak(),
-            z: ((yy * &self.y) * &self.z)
-                .double()
-                .double()
-                .double()
-                .normalize_weak(),
-        }
+        self.x = xy2 * &yy_m_bzz9;
+        self.z = ((yy * &self.y) * &self.z)
+            .double()
+            .double()
+            .double()
+            .normalize_weak();
+        self.y = ((yy_m_bzz9 * &yy_p_bzz3) + &t).normalize_weak();
     }
 
     /// Returns `self - other`.
@@ -212,12 +221,23 @@ impl ProjectivePoint {
         self.add(&other.neg())
     }
 
+    /// Assign `self - other` to `self`.
+    fn sub_assign(&mut self, other: &ProjectivePoint) {
+        self.add_assign(&other.neg());
+    }
+
     /// Returns `self - other`.
     fn sub_mixed(&self, other: &AffinePoint) -> ProjectivePoint {
         self.add_mixed(&other.neg())
     }
 
+    /// Assign `self - other` to `self`.
+    fn sub_assign_mixed(&mut self, other: &AffinePoint) {
+        self.add_assign_mixed(&other.neg());
+    }
+
     /// Calculates SECP256k1 endomorphism: `self * lambda`.
+    #[must_use]
     pub fn endomorphism(&self) -> Self {
         Self {
             x: self.x * &ENDOMORPHISM_BETA,
@@ -230,6 +250,7 @@ impl ProjectivePoint {
     ///
     /// This is a lot faster than first converting `self` to an `AffinePoint` and then doing the
     /// comparison. It is a little bit faster than converting `other` to a `ProjectivePoint` first.
+    #[must_use]
     pub fn eq_affine(&self, other: &AffinePoint) -> Choice {
         // For understanding of this algorithm see Projective equality comment. It's the same except
         // that we know z = 1 for rhs and we have to check identity as a separate case.
@@ -245,6 +266,18 @@ impl ProjectivePoint {
     }
 }
 
+impl Double for ProjectivePoint {
+    #[inline]
+    fn double(&self) -> Self {
+        self.double()
+    }
+
+    #[inline]
+    fn double_in_place(&mut self) {
+        self.double_in_place();
+    }
+}
+
 impl From<AffinePoint> for ProjectivePoint {
     fn from(p: AffinePoint) -> Self {
         let projective = ProjectivePoint {
@@ -256,65 +289,142 @@ impl From<AffinePoint> for ProjectivePoint {
     }
 }
 
+impl Generate for ProjectivePoint {
+    fn try_generate_from_rng<R: TryCryptoRng + ?Sized>(
+        rng: &mut R,
+    ) -> core::result::Result<Self, R::Error> {
+        AffinePoint::try_generate_from_rng(rng).map(Into::into)
+    }
+}
+
 impl<const N: usize> BatchNormalize<[ProjectivePoint; N]> for ProjectivePoint {
-    type Output = [Self::AffineRepr; N];
+    type Output = [AffinePoint; N];
 
     #[inline]
-    fn batch_normalize(points: &[Self; N]) -> [Self::AffineRepr; N] {
-        let mut zs = [FieldElement::ONE; N];
+    fn batch_normalize(points: &[Self; N]) -> [AffinePoint; N] {
+        let mut zs = [FieldElement::ZERO; N];
+        let mut scratch = [FieldElement::ZERO; N];
         let mut affine_points = [AffinePoint::IDENTITY; N];
-        batch_normalize_generic(points, &mut zs, &mut affine_points);
+        batch_normalize(points, &mut zs, &mut scratch, &mut affine_points);
+        affine_points
+    }
+
+    #[inline]
+    fn batch_normalize_vartime(points: &[Self; N]) -> [AffinePoint; N] {
+        let mut zs = [FieldElement::ZERO; N];
+        let mut scratch = [FieldElement::ZERO; N];
+        let mut affine_points = [AffinePoint::IDENTITY; N];
+        batch_normalize_vartime(points, &mut zs, &mut scratch, &mut affine_points);
+        affine_points
+    }
+}
+
+impl<U: ArraySize> BatchNormalize<Array<ProjectivePoint, U>> for ProjectivePoint {
+    type Output = Array<AffinePoint, U>;
+
+    #[inline]
+    fn batch_normalize(points: &Array<Self, U>) -> Array<AffinePoint, U> {
+        let mut zs = Array::<FieldElement, U>::default();
+        let mut scratch = Array::<FieldElement, U>::default();
+        let mut affine_points = Array::<AffinePoint, U>::default();
+        batch_normalize(points, &mut zs, &mut scratch, &mut affine_points);
+        affine_points
+    }
+
+    #[inline]
+    fn batch_normalize_vartime(points: &Array<Self, U>) -> Array<AffinePoint, U> {
+        let mut zs = Array::<FieldElement, U>::default();
+        let mut scratch = Array::<FieldElement, U>::default();
+        let mut affine_points = Array::<AffinePoint, U>::default();
+        batch_normalize_vartime(points, &mut zs, &mut scratch, &mut affine_points);
         affine_points
     }
 }
 
 #[cfg(feature = "alloc")]
 impl BatchNormalize<[ProjectivePoint]> for ProjectivePoint {
-    type Output = Vec<Self::AffineRepr>;
+    type Output = Vec<AffinePoint>;
 
     #[inline]
-    fn batch_normalize(points: &[Self]) -> Vec<Self::AffineRepr> {
-        let mut zs = vec![FieldElement::ONE; points.len()];
+    fn batch_normalize(points: &[Self]) -> Vec<AffinePoint> {
+        let mut zs = vec![FieldElement::ZERO; points.len()];
+        let mut scratch = vec![FieldElement::ZERO; points.len()];
         let mut affine_points = vec![AffinePoint::IDENTITY; points.len()];
-        batch_normalize_generic(points, zs.as_mut_slice(), &mut affine_points);
+        batch_normalize(points, &mut zs, &mut scratch, &mut affine_points);
+        affine_points
+    }
+
+    #[inline]
+    fn batch_normalize_vartime(points: &[Self]) -> Vec<AffinePoint> {
+        let mut zs = vec![FieldElement::ZERO; points.len()];
+        let mut scratch = vec![FieldElement::ZERO; points.len()];
+        let mut affine_points = vec![AffinePoint::IDENTITY; points.len()];
+        batch_normalize_vartime(points, &mut zs, &mut scratch, &mut affine_points);
         affine_points
     }
 }
 
-fn batch_normalize_generic<P, Z, O>(points: &P, zs: &mut Z, out: &mut O)
-where
-    FieldElement: BatchInvert<Z>,
-    P: AsRef<[ProjectivePoint]> + ?Sized,
-    Z: AsMut<[FieldElement]> + ?Sized,
-    O: AsMut<[AffinePoint]> + ?Sized,
-{
-    let points = points.as_ref();
-    let out = out.as_mut();
+fn batch_normalize(
+    points: &[ProjectivePoint],
+    zs: &mut [FieldElement],
+    scratch: &mut [FieldElement],
+    out: &mut [AffinePoint],
+) {
+    debug_assert_eq!(points.len(), zs.len());
+    debug_assert_eq!(points.len(), scratch.len());
+    debug_assert_eq!(points.len(), out.len());
 
-    for i in 0..points.len() {
-        // Even a single zero value will fail inversion for the entire batch.
-        // Put a dummy value (above `FieldElement::ONE`) so inversion succeeds
-        // and treat that case specially later-on.
-        zs.as_mut()[i].conditional_assign(&points[i].z, !points[i].z.ct_eq(&FieldElement::ZERO));
+    for (z, point) in zs.iter_mut().zip(points) {
+        *z = point.z;
     }
 
-    // This is safe to unwrap since we assured that all elements are non-zero
-    let zs_inverses = <FieldElement as BatchInvert<Z>>::batch_invert(zs).unwrap();
+    // Zero `zs` (identity) are handled explicitly below, so the `Choice` here is informational only
+    let _ = FieldElement::batch_invert_in_place(zs, scratch);
 
     for i in 0..out.len() {
-        // If the `z` coordinate is non-zero, we can use it to invert;
-        // otherwise it defaults to the `IDENTITY` value.
         out[i] = AffinePoint::conditional_select(
-            &points[i].to_affine_internal(zs_inverses.as_ref()[i]),
+            &points[i].to_affine_internal(zs[i]),
             &AffinePoint::IDENTITY,
-            points[i].z.ct_eq(&FieldElement::ZERO),
+            points[i].z.normalizes_to_zero(),
         );
+    }
+}
+
+fn batch_normalize_vartime(
+    points: &[ProjectivePoint],
+    zs: &mut [FieldElement],
+    scratch: &mut [FieldElement],
+    out: &mut [AffinePoint],
+) {
+    debug_assert_eq!(points.len(), zs.len());
+    debug_assert_eq!(points.len(), scratch.len());
+    debug_assert_eq!(points.len(), out.len());
+
+    for (z, point) in zs.iter_mut().zip(points) {
+        *z = point.z;
+    }
+
+    // Zero `zs` (identity) are handled explicitly below, so the `Choice` here is informational only
+    let _ = FieldElement::batch_invert_in_place_vartime(zs, scratch);
+
+    for i in 0..out.len() {
+        out[i] = if bool::from(points[i].z.normalizes_to_zero()) {
+            AffinePoint::IDENTITY
+        } else {
+            points[i].to_affine_internal(zs[i])
+        };
     }
 }
 
 impl From<&AffinePoint> for ProjectivePoint {
     fn from(p: &AffinePoint) -> Self {
         Self::from(*p)
+    }
+}
+
+impl From<NonIdentity<ProjectivePoint>> for ProjectivePoint {
+    fn from(p: NonIdentity<ProjectivePoint>) -> Self {
+        p.to_point()
     }
 }
 
@@ -330,15 +440,15 @@ impl From<&ProjectivePoint> for AffinePoint {
     }
 }
 
-impl FromEncodedPoint<Secp256k1> for ProjectivePoint {
-    fn from_encoded_point(p: &EncodedPoint) -> CtOption<Self> {
-        AffinePoint::from_encoded_point(p).map(ProjectivePoint::from)
+impl FromSec1Point<Secp256k1> for ProjectivePoint {
+    fn from_sec1_point(p: &Sec1Point) -> ctutils::CtOption<Self> {
+        AffinePoint::from_sec1_point(p).map(ProjectivePoint::from)
     }
 }
 
-impl ToEncodedPoint<Secp256k1> for ProjectivePoint {
-    fn to_encoded_point(&self, compress: bool) -> EncodedPoint {
-        self.to_affine().to_encoded_point(compress)
+impl ToSec1Point<Secp256k1> for ProjectivePoint {
+    fn to_sec1_point(&self, compress: bool) -> Sec1Point {
+        self.to_affine().to_sec1_point(compress)
     }
 }
 
@@ -354,7 +464,7 @@ impl ConditionallySelectable for ProjectivePoint {
 
 impl ConstantTimeEq for ProjectivePoint {
     fn ct_eq(&self, other: &Self) -> Choice {
-        // If both points are not equal to inifinity then they are in the form:
+        // If both points are not equal to infinity then they are in the form:
         //
         // lhs: (x₁z₁, y₁z₁, z₁), rhs: (x₂z₂, y₂z₂, z₂) where z₁ ≠ 0 and z₂ ≠ 0.
         // we want to know if x₁ == x₂ and y₁ == y₂
@@ -379,6 +489,28 @@ impl ConstantTimeEq for ProjectivePoint {
     }
 }
 
+impl ctutils::CtEq for ProjectivePoint {
+    fn ct_eq(&self, other: &Self) -> ctutils::Choice {
+        ConstantTimeEq::ct_eq(self, other).into()
+    }
+}
+
+impl ctutils::CtSelect for ProjectivePoint {
+    fn ct_select(&self, other: &Self, choice: ctutils::Choice) -> Self {
+        ConditionallySelectable::conditional_select(self, other, choice.into())
+    }
+}
+
+impl Default for ProjectivePoint {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl DefaultIsZeroes for ProjectivePoint {}
+
+impl Eq for ProjectivePoint {}
+
 impl PartialEq for ProjectivePoint {
     fn eq(&self, other: &Self) -> bool {
         self.ct_eq(other).into()
@@ -397,13 +529,49 @@ impl PartialEq<ProjectivePoint> for AffinePoint {
     }
 }
 
-impl Eq for ProjectivePoint {}
+//
+// `group` trait impls
+//
+
+/// secp256k1 has a cofactor of 1.
+impl CofactorGroup for ProjectivePoint {
+    type Subgroup = Self;
+
+    fn clear_cofactor(&self) -> Self::Subgroup {
+        *self
+    }
+
+    fn into_subgroup(self) -> CtOption<Self::Subgroup> {
+        CtOption::new(self, Choice::from(1))
+    }
+
+    fn is_torsion_free(&self) -> Choice {
+        Choice::from(1)
+    }
+}
+
+impl CurveGroup for ProjectivePoint {
+    type Affine = AffinePoint;
+
+    fn to_affine(&self) -> AffinePoint {
+        ProjectivePoint::to_affine(self)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn batch_normalize(projective: &[Self], affine: &mut [Self::Affine]) {
+        assert_eq!(projective.len(), affine.len());
+        let mut zs = vec![FieldElement::ZERO; projective.len()];
+        let mut scratch = vec![FieldElement::ZERO; projective.len()];
+        batch_normalize(projective, &mut zs, &mut scratch, affine);
+    }
+}
 
 impl Group for ProjectivePoint {
     type Scalar = Scalar;
 
-    fn random(mut rng: impl RngCore) -> Self {
-        Self::GENERATOR * Scalar::random(&mut rng)
+    fn try_random<R: TryRng + ?Sized>(rng: &mut R) -> core::result::Result<Self, R::Error> {
+        AffinePoint::try_random(rng).map(Self::from)
     }
 
     fn identity() -> Self {
@@ -418,9 +586,14 @@ impl Group for ProjectivePoint {
         self.z.normalizes_to_zero()
     }
 
-    #[must_use]
+    #[inline]
     fn double(&self) -> Self {
         Self::double(self)
+    }
+
+    #[inline]
+    fn mul_by_generator(k: &Scalar) -> Self {
+        Self::mul_by_generator(k)
     }
 }
 
@@ -441,115 +614,104 @@ impl GroupEncoding for ProjectivePoint {
     }
 }
 
+impl PrimeCurve for ProjectivePoint {}
 impl PrimeGroup for ProjectivePoint {}
 
-impl Curve for ProjectivePoint {
-    type AffineRepr = AffinePoint;
-
-    fn to_affine(&self) -> AffinePoint {
-        ProjectivePoint::to_affine(self)
-    }
-
-    #[cfg(feature = "alloc")]
-    #[inline]
-    fn batch_normalize(projective: &[Self], affine: &mut [Self::AffineRepr]) {
-        assert_eq!(projective.len(), affine.len());
-        let mut zs = vec![FieldElement::ONE; projective.len()];
-        batch_normalize_generic(projective, zs.as_mut_slice(), affine);
-    }
-}
-
-impl PrimeCurve for ProjectivePoint {
-    type Affine = AffinePoint;
-}
-
-impl Default for ProjectivePoint {
-    fn default() -> Self {
-        Self::IDENTITY
-    }
-}
-
-impl DefaultIsZeroes for ProjectivePoint {}
+//
+// `core::ops` trait impls
+//
 
 impl Add<&ProjectivePoint> for &ProjectivePoint {
     type Output = ProjectivePoint;
 
-    fn add(self, other: &ProjectivePoint) -> ProjectivePoint {
-        ProjectivePoint::add(self, other)
+    #[inline]
+    fn add(self, rhs: &ProjectivePoint) -> ProjectivePoint {
+        ProjectivePoint::add(self, rhs)
     }
 }
 
 impl Add<ProjectivePoint> for ProjectivePoint {
     type Output = ProjectivePoint;
 
-    fn add(self, other: ProjectivePoint) -> ProjectivePoint {
-        ProjectivePoint::add(&self, &other)
+    #[inline]
+    fn add(self, rhs: ProjectivePoint) -> ProjectivePoint {
+        ProjectivePoint::add(&self, &rhs)
     }
 }
 
 impl Add<&ProjectivePoint> for ProjectivePoint {
     type Output = ProjectivePoint;
 
-    fn add(self, other: &ProjectivePoint) -> ProjectivePoint {
-        ProjectivePoint::add(&self, other)
+    #[inline]
+    fn add(self, rhs: &ProjectivePoint) -> ProjectivePoint {
+        ProjectivePoint::add(&self, rhs)
     }
 }
 
 impl AddAssign<ProjectivePoint> for ProjectivePoint {
+    #[inline]
     fn add_assign(&mut self, rhs: ProjectivePoint) {
-        *self = ProjectivePoint::add(self, &rhs);
+        ProjectivePoint::add_assign(self, &rhs);
     }
 }
 
 impl AddAssign<&ProjectivePoint> for ProjectivePoint {
+    #[inline]
     fn add_assign(&mut self, rhs: &ProjectivePoint) {
-        *self = ProjectivePoint::add(self, rhs);
+        ProjectivePoint::add_assign(self, rhs);
     }
 }
 
 impl Add<AffinePoint> for ProjectivePoint {
     type Output = ProjectivePoint;
 
-    fn add(self, other: AffinePoint) -> ProjectivePoint {
-        ProjectivePoint::add_mixed(&self, &other)
+    #[inline]
+    fn add(self, rhs: AffinePoint) -> ProjectivePoint {
+        ProjectivePoint::add_mixed(&self, &rhs)
     }
 }
 
 impl Add<&AffinePoint> for &ProjectivePoint {
     type Output = ProjectivePoint;
 
-    fn add(self, other: &AffinePoint) -> ProjectivePoint {
-        ProjectivePoint::add_mixed(self, other)
+    #[inline]
+    fn add(self, rhs: &AffinePoint) -> ProjectivePoint {
+        ProjectivePoint::add_mixed(self, rhs)
     }
 }
 
 impl Add<&AffinePoint> for ProjectivePoint {
     type Output = ProjectivePoint;
 
-    fn add(self, other: &AffinePoint) -> ProjectivePoint {
-        ProjectivePoint::add_mixed(&self, other)
+    #[inline]
+    fn add(self, rhs: &AffinePoint) -> ProjectivePoint {
+        ProjectivePoint::add_mixed(&self, rhs)
     }
 }
 
 impl AddAssign<AffinePoint> for ProjectivePoint {
+    #[inline]
     fn add_assign(&mut self, rhs: AffinePoint) {
-        *self = ProjectivePoint::add_mixed(self, &rhs);
+        ProjectivePoint::add_assign_mixed(self, &rhs);
     }
 }
 
 impl AddAssign<&AffinePoint> for ProjectivePoint {
+    #[inline]
     fn add_assign(&mut self, rhs: &AffinePoint) {
-        *self = ProjectivePoint::add_mixed(self, rhs);
+        ProjectivePoint::add_assign_mixed(self, rhs);
     }
 }
 
 impl Sum for ProjectivePoint {
+    #[inline]
     fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
         iter.fold(ProjectivePoint::IDENTITY, |a, b| a + b)
     }
 }
 
 impl<'a> Sum<&'a ProjectivePoint> for ProjectivePoint {
+    #[inline]
     fn sum<I: Iterator<Item = &'a ProjectivePoint>>(iter: I) -> Self {
         iter.cloned().sum()
     }
@@ -558,86 +720,98 @@ impl<'a> Sum<&'a ProjectivePoint> for ProjectivePoint {
 impl Sub<ProjectivePoint> for ProjectivePoint {
     type Output = ProjectivePoint;
 
-    fn sub(self, other: ProjectivePoint) -> ProjectivePoint {
-        ProjectivePoint::sub(&self, &other)
+    #[inline]
+    fn sub(self, rhs: ProjectivePoint) -> ProjectivePoint {
+        ProjectivePoint::sub(&self, &rhs)
     }
 }
 
 impl Sub<&ProjectivePoint> for &ProjectivePoint {
     type Output = ProjectivePoint;
 
-    fn sub(self, other: &ProjectivePoint) -> ProjectivePoint {
-        ProjectivePoint::sub(self, other)
+    #[inline]
+    fn sub(self, rhs: &ProjectivePoint) -> ProjectivePoint {
+        ProjectivePoint::sub(self, rhs)
     }
 }
 
 impl Sub<&ProjectivePoint> for ProjectivePoint {
     type Output = ProjectivePoint;
 
-    fn sub(self, other: &ProjectivePoint) -> ProjectivePoint {
-        ProjectivePoint::sub(&self, other)
+    #[inline]
+    fn sub(self, rhs: &ProjectivePoint) -> ProjectivePoint {
+        ProjectivePoint::sub(&self, rhs)
     }
 }
 
 impl SubAssign<ProjectivePoint> for ProjectivePoint {
+    #[inline]
     fn sub_assign(&mut self, rhs: ProjectivePoint) {
-        *self = ProjectivePoint::sub(self, &rhs);
+        ProjectivePoint::sub_assign(self, &rhs);
     }
 }
 
 impl SubAssign<&ProjectivePoint> for ProjectivePoint {
+    #[inline]
     fn sub_assign(&mut self, rhs: &ProjectivePoint) {
-        *self = ProjectivePoint::sub(self, rhs);
+        ProjectivePoint::sub_assign(self, rhs);
     }
 }
 
 impl Sub<AffinePoint> for ProjectivePoint {
     type Output = ProjectivePoint;
 
-    fn sub(self, other: AffinePoint) -> ProjectivePoint {
-        ProjectivePoint::sub_mixed(&self, &other)
+    #[inline]
+    fn sub(self, rhs: AffinePoint) -> ProjectivePoint {
+        ProjectivePoint::sub_mixed(&self, &rhs)
     }
 }
 
 impl Sub<&AffinePoint> for &ProjectivePoint {
     type Output = ProjectivePoint;
 
-    fn sub(self, other: &AffinePoint) -> ProjectivePoint {
-        ProjectivePoint::sub_mixed(self, other)
+    #[inline]
+    fn sub(self, rhs: &AffinePoint) -> ProjectivePoint {
+        ProjectivePoint::sub_mixed(self, rhs)
     }
 }
 
 impl Sub<&AffinePoint> for ProjectivePoint {
     type Output = ProjectivePoint;
 
-    fn sub(self, other: &AffinePoint) -> ProjectivePoint {
-        ProjectivePoint::sub_mixed(&self, other)
+    #[inline]
+    fn sub(self, rhs: &AffinePoint) -> ProjectivePoint {
+        ProjectivePoint::sub_mixed(&self, rhs)
     }
 }
 
 impl SubAssign<AffinePoint> for ProjectivePoint {
+    #[inline]
     fn sub_assign(&mut self, rhs: AffinePoint) {
-        *self = ProjectivePoint::sub_mixed(self, &rhs);
+        ProjectivePoint::sub_assign_mixed(self, &rhs);
     }
 }
 
 impl SubAssign<&AffinePoint> for ProjectivePoint {
+    #[inline]
     fn sub_assign(&mut self, rhs: &AffinePoint) {
-        *self = ProjectivePoint::sub_mixed(self, rhs);
+        ProjectivePoint::sub_assign_mixed(self, rhs);
     }
 }
 
 impl Neg for ProjectivePoint {
     type Output = ProjectivePoint;
 
+    #[inline]
     fn neg(self) -> ProjectivePoint {
         ProjectivePoint::neg(&self)
     }
 }
 
-impl<'a> Neg for &'a ProjectivePoint {
+impl Neg for &ProjectivePoint {
     type Output = ProjectivePoint;
 
+    #[inline]
     fn neg(self) -> ProjectivePoint {
         ProjectivePoint::neg(self)
     }
@@ -652,6 +826,15 @@ impl From<PublicKey> for ProjectivePoint {
 impl From<&PublicKey> for ProjectivePoint {
     fn from(public_key: &PublicKey) -> ProjectivePoint {
         AffinePoint::from(public_key).into()
+    }
+}
+
+/// The constant-time alternative is available at [`NonIdentity::new()`].
+impl TryFrom<ProjectivePoint> for NonIdentity<ProjectivePoint> {
+    type Error = Error;
+
+    fn try_from(point: ProjectivePoint) -> Result<Self> {
+        NonIdentity::new(point).into_option().ok_or(Error)
     }
 }
 
@@ -675,17 +858,15 @@ impl TryFrom<&ProjectivePoint> for PublicKey {
 mod tests {
     use super::{AffinePoint, ProjectivePoint};
     use crate::{
-        test_vectors::group::{ADD_TEST_VECTORS, MUL_TEST_VECTORS},
         Scalar,
+        test_vectors::group::{ADD_TEST_VECTORS, MUL_TEST_VECTORS},
     };
-    use elliptic_curve::group::{ff::PrimeField, prime::PrimeCurveAffine};
-    use elliptic_curve::ops::MulByGenerator;
-    use elliptic_curve::Field;
-    use elliptic_curve::{group, BatchNormalize};
-    use rand_core::OsRng;
+    use elliptic_curve::group::{CurveAffine, ff::PrimeField};
 
-    #[cfg(feature = "alloc")]
+    #[cfg(all(feature = "alloc", feature = "getrandom"))]
     use alloc::vec::Vec;
+    #[cfg(feature = "getrandom")]
+    use elliptic_curve::{BatchNormalize, CurveGroup, Generate};
 
     #[test]
     fn affine_to_projective() {
@@ -705,9 +886,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "getrandom")]
     fn batch_normalize_array() {
-        let k: Scalar = Scalar::random(&mut OsRng);
-        let l: Scalar = Scalar::random(&mut OsRng);
+        let k = Scalar::generate();
+        let l = Scalar::generate();
         let g = ProjectivePoint::mul_by_generator(&k);
         let h = ProjectivePoint::mul_by_generator(&l);
 
@@ -718,30 +900,33 @@ mod tests {
             expected
         );
 
-        <ProjectivePoint as group::Curve>::batch_normalize(&[g, h], &mut res);
+        <ProjectivePoint as CurveGroup>::batch_normalize(&[g, h], &mut res);
         assert_eq!(res, expected);
 
-        let expected = [g.to_affine(), AffinePoint::IDENTITY];
+        let mut res = [AffinePoint::IDENTITY; 3];
+        let non_normalized_identity = ProjectivePoint::IDENTITY * Scalar::generate();
+        let expected = [g.to_affine(), AffinePoint::IDENTITY, AffinePoint::IDENTITY];
         assert_eq!(
             <ProjectivePoint as BatchNormalize<_>>::batch_normalize(&[
                 g,
-                ProjectivePoint::IDENTITY
+                ProjectivePoint::IDENTITY,
+                non_normalized_identity,
             ]),
             expected
         );
 
-        <ProjectivePoint as group::Curve>::batch_normalize(
-            &[g, ProjectivePoint::IDENTITY],
+        <ProjectivePoint as CurveGroup>::batch_normalize(
+            &[g, ProjectivePoint::IDENTITY, non_normalized_identity],
             &mut res,
         );
         assert_eq!(res, expected);
     }
 
     #[test]
-    #[cfg(feature = "alloc")]
+    #[cfg(all(feature = "alloc", feature = "getrandom"))]
     fn batch_normalize_slice() {
-        let k: Scalar = Scalar::random(&mut OsRng);
-        let l: Scalar = Scalar::random(&mut OsRng);
+        let k: Scalar = Scalar::generate();
+        let l: Scalar = Scalar::generate();
         let g = ProjectivePoint::mul_by_generator(&k);
         let h = ProjectivePoint::mul_by_generator(&l);
 
@@ -751,7 +936,7 @@ mod tests {
             <ProjectivePoint as BatchNormalize<_>>::batch_normalize(scalars.as_slice());
         assert_eq!(res, expected);
 
-        <ProjectivePoint as group::Curve>::batch_normalize(&[g, h], res.as_mut());
+        <ProjectivePoint as CurveGroup>::batch_normalize(&[g, h], res.as_mut());
         assert_eq!(res.to_vec(), expected);
 
         let expected = vec![g.to_affine(), AffinePoint::IDENTITY];
@@ -760,7 +945,7 @@ mod tests {
 
         assert_eq!(res, expected);
 
-        <ProjectivePoint as group::Curve>::batch_normalize(
+        <ProjectivePoint as CurveGroup>::batch_normalize(
             &[g, ProjectivePoint::IDENTITY],
             res.as_mut(),
         );
@@ -798,8 +983,8 @@ mod tests {
             let affine = p.to_affine();
 
             let (expected_x, expected_y) = ADD_TEST_VECTORS[i];
-            assert_eq!(affine.x.to_bytes(), expected_x.into());
-            assert_eq!(affine.y.to_bytes(), expected_y.into());
+            assert_eq!(affine.x.to_bytes(), expected_x);
+            assert_eq!(affine.y.to_bytes(), expected_y);
 
             p += &generator;
         }
@@ -814,8 +999,8 @@ mod tests {
             let affine = p.to_affine();
 
             let (expected_x, expected_y) = ADD_TEST_VECTORS[i];
-            assert_eq!(affine.x.to_bytes(), expected_x.into());
-            assert_eq!(affine.y.to_bytes(), expected_y.into());
+            assert_eq!(affine.x.to_bytes(), expected_x);
+            assert_eq!(affine.y.to_bytes(), expected_y);
 
             p += &generator;
         }
@@ -838,8 +1023,8 @@ mod tests {
             let affine = p.to_affine();
 
             let (expected_x, expected_y) = ADD_TEST_VECTORS[i];
-            assert_eq!(affine.x.to_bytes(), expected_x.into());
-            assert_eq!(affine.y.to_bytes(), expected_y.into());
+            assert_eq!(affine.x.to_bytes(), expected_x);
+            assert_eq!(affine.y.to_bytes(), expected_y);
 
             p = p.double();
         }
@@ -880,6 +1065,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cast_possible_truncation, reason = "test")]
     fn test_vector_scalar_mult() {
         let generator = ProjectivePoint::GENERATOR;
 
@@ -895,8 +1081,8 @@ mod tests {
             )
         {
             let res = (generator * &k).to_affine();
-            assert_eq!(res.x.to_bytes(), coords.0.into());
-            assert_eq!(res.y.to_bytes(), coords.1.into());
+            assert_eq!(res.x.to_bytes(), coords.0);
+            assert_eq!(res.y.to_bytes(), coords.1);
         }
     }
 

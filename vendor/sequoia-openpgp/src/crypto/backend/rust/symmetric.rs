@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::slice;
 
 use cipher::BlockDecryptMut;
@@ -7,10 +8,70 @@ use cipher::KeyIvInit;
 use cipher::generic_array::{ArrayLength, GenericArray};
 
 use crate::{Error, Result};
-use crate::crypto::symmetric::Mode;
-use crate::types::SymmetricAlgorithm;
+
+use crate::crypto::{
+    SymmetricAlgorithm,
+    self,
+    mem::Protected,
+    symmetric::{BlockCipherMode, Context},
+};
 
 use super::GenericArrayExt;
+
+impl crypto::backend::interface::Symmetric for super::Backend {
+    fn supports_algo(algo: SymmetricAlgorithm) -> bool {
+        use SymmetricAlgorithm::*;
+        #[allow(deprecated)]
+        match algo {
+            IDEA => true,
+            TripleDES => true,
+            CAST5 => true,
+            Blowfish => true,
+            AES128 => true,
+            AES192 => true,
+            AES256 => true,
+            Twofish => true,
+            Camellia128 => true,
+            Camellia192 => true,
+            Camellia256 => true,
+            Private(_) => false,
+            Unknown(_) => false,
+            Unencrypted => false,
+        }
+    }
+
+    fn encryptor_impl(algo: SymmetricAlgorithm, mode: BlockCipherMode,
+		      key: &Protected, iv: Cow<'_, [u8]>)
+                      -> Result<Box<dyn Context>>
+    {
+        match mode {
+            BlockCipherMode::CFB =>
+                algo.make_encrypt_cfb(key, iv.into_owned()),
+
+            BlockCipherMode::CBC =>
+                algo.make_encrypt_cbc(key, iv.into_owned()),
+
+            BlockCipherMode::ECB =>
+                algo.make_encrypt_ecb(key),
+        }
+    }
+
+    fn decryptor_impl(algo: SymmetricAlgorithm, mode: BlockCipherMode,
+		      key: &Protected, iv: Cow<'_, [u8]>)
+                      -> Result<Box<dyn Context>>
+    {
+        match mode {
+            BlockCipherMode::CFB =>
+                algo.make_decrypt_cfb(key, iv.into_owned()),
+
+            BlockCipherMode::CBC =>
+                algo.make_decrypt_cbc(key, iv.into_owned()),
+
+            BlockCipherMode::ECB =>
+                algo.make_decrypt_ecb(key),
+        }
+    }
+}
 
 enum CfbEncrypt {
     Idea(cfb_mode::Encryptor<idea::Idea>),
@@ -38,6 +99,34 @@ enum CfbDecrypt {
     Camellia128(cfb_mode::Decryptor<camellia::Camellia128>),
     Camellia192(cfb_mode::Decryptor<camellia::Camellia192>),
     Camellia256(cfb_mode::Decryptor<camellia::Camellia256>),
+}
+
+enum CbcEncrypt {
+    Idea(cbc::Encryptor<idea::Idea>),
+    TripleDES(cbc::Encryptor<des::TdesEde3>),
+    Cast5(cbc::Encryptor<cast5::Cast5>),
+    Blowfish(cbc::Encryptor<blowfish::Blowfish>),
+    Aes128(cbc::Encryptor<aes::Aes128>),
+    Aes192(cbc::Encryptor<aes::Aes192>),
+    Aes256(cbc::Encryptor<aes::Aes256>),
+    Twofish(cbc::Encryptor<twofish::Twofish>),
+    Camellia128(cbc::Encryptor<camellia::Camellia128>),
+    Camellia192(cbc::Encryptor<camellia::Camellia192>),
+    Camellia256(cbc::Encryptor<camellia::Camellia256>),
+}
+
+enum CbcDecrypt {
+    Idea(cbc::Decryptor<idea::Idea>),
+    TripleDES(cbc::Decryptor<des::TdesEde3>),
+    Cast5(cbc::Decryptor<cast5::Cast5>),
+    Blowfish(cbc::Decryptor<blowfish::Blowfish>),
+    Aes128(cbc::Decryptor<aes::Aes128>),
+    Aes192(cbc::Decryptor<aes::Aes192>),
+    Aes256(cbc::Decryptor<aes::Aes256>),
+    Twofish(cbc::Decryptor<twofish::Twofish>),
+    Camellia128(cbc::Decryptor<camellia::Camellia128>),
+    Camellia192(cbc::Decryptor<camellia::Camellia192>),
+    Camellia256(cbc::Decryptor<camellia::Camellia256>),
 }
 
 enum EcbEncrypt {
@@ -71,6 +160,7 @@ enum EcbDecrypt {
 macro_rules! impl_block_size {
     ($mode:ident) => {
         fn block_size(&self) -> usize {
+            #[allow(deprecated)]
             match self {
                 $mode::Idea(_) =>
                     <idea::Idea as cipher::BlockSizeUser>::block_size(),
@@ -101,10 +191,12 @@ macro_rules! impl_block_size {
 
 macro_rules! impl_enc_mode {
     ($mode:ident) => {
-        impl Mode for $mode
-        {
+        impl $mode {
             impl_block_size!($mode);
+        }
 
+        impl Context for $mode
+        {
             fn encrypt(
                 &mut self,
                 dst: &mut [u8],
@@ -117,6 +209,7 @@ macro_rules! impl_enc_mode {
                 if missing > 0 {
                     let mut buf = vec![0u8; src.len() + missing];
                     buf[..src.len()].copy_from_slice(src);
+                    #[allow(deprecated)]
                     match self {
                         $mode::Idea(m) => {
                             let blocks = to_blocks(&mut buf);
@@ -166,6 +259,7 @@ macro_rules! impl_enc_mode {
                     dst.copy_from_slice(&buf[..dst.len()]);
                 } else {
                     dst.copy_from_slice(src);
+                    #[allow(deprecated)]
                     match self {
                         $mode::Idea(m) => {
                             let blocks = to_blocks(dst);
@@ -232,10 +326,12 @@ macro_rules! impl_enc_mode {
 
 macro_rules! impl_dec_mode {
     ($mode:ident) => {
-        impl Mode for $mode
-        {
+        impl $mode {
             impl_block_size!($mode);
+        }
 
+        impl Context for $mode
+        {
             fn encrypt(
                 &mut self,
                 _dst: &mut [u8],
@@ -256,8 +352,9 @@ macro_rules! impl_dec_mode {
                 let bs = self.block_size();
                 let missing = (bs - (dst.len() % bs)) % bs;
                 if missing > 0 {
-                    let mut buf = vec![0u8; src.len() + missing];
+                    let mut buf = Protected::new(src.len() + missing);
                     buf[..src.len()].copy_from_slice(src);
+                    #[allow(deprecated)]
                     match self {
                         $mode::Idea(m) => {
                             let blocks = to_blocks(&mut buf);
@@ -307,6 +404,7 @@ macro_rules! impl_dec_mode {
                     dst.copy_from_slice(&buf[..dst.len()]);
                 } else {
                     dst.copy_from_slice(src);
+                    #[allow(deprecated)]
                     match self {
                         $mode::Idea(m) => {
                             let blocks = to_blocks(dst);
@@ -363,6 +461,8 @@ macro_rules! impl_dec_mode {
 
 impl_enc_mode!(CfbEncrypt);
 impl_dec_mode!(CfbDecrypt);
+impl_enc_mode!(CbcEncrypt);
+impl_dec_mode!(CbcDecrypt);
 impl_enc_mode!(EcbEncrypt);
 impl_dec_mode!(EcbDecrypt);
 
@@ -380,12 +480,13 @@ where
 /// Creates a context for encrypting/decrypting in CFB/ECB mode.
 macro_rules! make_mode {
     ($fn:ident, $enum:ident, $mode:ident::$mode2:ident $(, $iv:ident:$ivt:ty)?) => {
-        pub(crate) fn $fn(self, key: &[u8], $($iv: $ivt)?) -> Result<Box<dyn Mode>> {
-          zero_stack!(8192 bytes after running || -> Result<Box<dyn Mode>> {
+        fn $fn(self, key: &[u8], $($iv: $ivt)?) -> Result<Box<dyn Context>> {
+          zero_stack!(8192 bytes after running || -> Result<Box<dyn Context>> {
             use cipher::generic_array::GenericArray as GA;
 
             use SymmetricAlgorithm::*;
 
+            #[allow(deprecated)]
             match self {
                 IDEA => {
                     let key = GA::try_from_slice(&key)?;
@@ -410,11 +511,9 @@ macro_rules! make_mode {
                     // byte key, but in OpenPGP the key is only 16
                     // bytes.
                     assert_eq!(key.len(), 16);
-                    let mut key = key.to_vec();
-                    while key.len() < 56 {
-                        key.push(0);
-                    }
-                    let key = GA::try_from_slice(&key)?;
+                    let mut key_expanded = [0; 56];
+                    key_expanded[..16].copy_from_slice(&key);
+                    let key = GA::try_from_slice(&key_expanded)?;
                     $( let $iv = &GA::try_from_slice(&$iv)?; )?
                     Ok(Box::new($enum::Blowfish(
                         $mode::$mode2::<blowfish::Blowfish>::new(key $(, $iv)?))))
@@ -472,34 +571,16 @@ macro_rules! make_mode {
 }
 
 impl SymmetricAlgorithm {
-    /// Returns whether this algorithm is supported by the crypto backend.
-    pub(crate) fn is_supported_by_backend(&self) -> bool {
-        use SymmetricAlgorithm::*;
-        match self {
-            IDEA => true,
-            TripleDES => true,
-            CAST5 => true,
-            Blowfish => true,
-            AES128 => true,
-            AES192 => true,
-            AES256 => true,
-            Twofish => true,
-            Camellia128 => true,
-            Camellia192 => true,
-            Camellia256 => true,
-            Private(_) => false,
-            Unknown(_) => false,
-            Unencrypted => false,
-        }
-    }
-
     make_mode!(make_encrypt_cfb, CfbEncrypt, cfb_mode::Encryptor, iv: Vec<u8>);
     make_mode!(make_decrypt_cfb, CfbDecrypt, cfb_mode::Decryptor, iv: Vec<u8>);
+    make_mode!(make_encrypt_cbc, CbcEncrypt, cbc::Encryptor, iv: Vec<u8>);
+    make_mode!(make_decrypt_cbc, CbcDecrypt, cbc::Decryptor, iv: Vec<u8>);
     make_mode!(make_encrypt_ecb, EcbEncrypt, ecb::Encryptor);
     make_mode!(make_decrypt_ecb, EcbDecrypt, ecb::Decryptor);
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
 

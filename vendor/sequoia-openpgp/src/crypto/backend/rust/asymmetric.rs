@@ -8,6 +8,7 @@ use std::convert::TryFrom;
 use std::time::SystemTime;
 
 use num_bigint_dig::{traits::ModInverse, BigUint};
+use num_integer::Integer;
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use rsa::{Pkcs1v15Encrypt, RsaPublicKey, RsaPrivateKey, Pkcs1v15Sign};
 
@@ -50,15 +51,32 @@ impl TryFrom<&Protected> for Box<ed25519_dalek::SigningKey> {
     }
 }
 
+impl TryFrom<&Protected> for Box<cx448::SigningKey> {
+    type Error = anyhow::Error;
+
+    fn try_from(value: &Protected) -> Result<Self> {
+        if value.len() != cx448::SECRET_KEY_LENGTH {
+            return Err(crate::Error::InvalidArgument(
+                "Bad Ed448 secret length".into()).into());
+        }
+        Ok(Box::new(cx448::SigningKey::from(
+            cx448::SecretKey::from_slice(value.as_ref()))))
+    }
+}
+
 impl Asymmetric for super::Backend {
     fn supports_algo(algo: PublicKeyAlgorithm) -> bool {
         use PublicKeyAlgorithm::*;
         #[allow(deprecated)]
         match algo {
+            X25519 | Ed25519 | X448 | Ed448 |
             RSAEncryptSign | RSAEncrypt | RSASign | ECDH | EdDSA | ECDSA
                 => true,
             DSA
                 => true,
+            MLDSA65_Ed25519 | MLDSA87_Ed448 => true,
+            SLHDSA128s | SLHDSA128f | SLHDSA256s => true,
+            MLKEM768_X25519 | MLKEM1024_X448 => true,
             ElGamalEncrypt | ElGamalEncryptSign | Private(_) | Unknown(_)
                 => false,
         }
@@ -71,27 +89,17 @@ impl Asymmetric for super::Backend {
                 => true,
             Ed25519 | Cv25519
                 => true,
-            BrainpoolP256 | BrainpoolP512 | Unknown(_)
+            BrainpoolP256 | BrainpoolP384 | BrainpoolP512 | Unknown(_)
                 => false,
         }
     }
 
     fn x25519_generate_key() -> Result<(Protected, [u8; 32])> {
-        use x25519_dalek::{StaticSecret, PublicKey};
+        let mut secret = Protected::new(32);
+        crate::crypto::random(&mut secret)?;
 
-        // x25519_dalek v1.1 doesn't reexport OsRng.  It
-        // depends on rand 0.8.
-        use rand::rngs::OsRng;
-
-        let secret = StaticSecret::random_from_rng(&mut OsRng);
-        let public = PublicKey::from(&secret);
-        let mut secret_bytes = secret.to_bytes();
-        let secret: Protected = secret_bytes.as_ref().into();
-        unsafe {
-            memsec::memzero(secret_bytes.as_mut_ptr(), secret_bytes.len());
-        }
-
-        Ok((secret, public.to_bytes()))
+        let public = Self::x25519_derive_public(&secret)?;
+        Ok((secret, public))
     }
 
     fn x25519_derive_public(secret: &Protected) -> Result<[u8; 32]> {
@@ -111,9 +119,11 @@ impl Asymmetric for super::Backend {
     }
 
     fn ed25519_generate_key() -> Result<(Protected, [u8; 32])> {
-        use rand::rngs::OsRng as OsRng;
-        let pair = ed25519_dalek::SigningKey::generate(&mut OsRng);
-        Ok((pair.to_bytes().into(), pair.verifying_key().to_bytes()))
+        let mut secret = Protected::new(ed25519_dalek::SECRET_KEY_LENGTH);
+        crate::crypto::random(&mut secret)?;
+
+        let public = Self::ed25519_derive_public(&secret)?;
+        Ok((secret, public))
     }
 
     fn ed25519_derive_public(secret: &Protected) -> Result<[u8; 32]> {
@@ -127,7 +137,7 @@ impl Asymmetric for super::Backend {
                     -> Result<[u8; 64]> {
         use ed25519_dalek::{SigningKey, Signer};
         let pair: Box<SigningKey> = secret.try_into()?;
-        Ok(pair.sign(digest).to_bytes().try_into()?)
+        Ok(pair.sign(digest).to_bytes())
     }
 
     fn ed25519_verify(public: &[u8; 32], digest: &[u8], signature: &[u8; 64])
@@ -137,12 +147,72 @@ impl Asymmetric for super::Backend {
         let public = VerifyingKey::from_bytes(public).map_err(|e| {
             Error::InvalidKey(e.to_string())
         })?;
-        let signature = signature.as_ref().try_into().map_err(|e: std::array::TryFromSliceError| {
-            Error::InvalidArgument(e.to_string())
-        })?;
-
         let signature = Signature::from_bytes(signature);
         Ok(public.verify(digest, &signature).is_ok())
+    }
+
+    fn x448_generate_key() -> Result<(Protected, [u8; 56])> {
+        use cx448::x448::{Secret, PublicKey};
+        use cx448::rand_core::OsRng;
+
+        let secret = Secret::new(&mut OsRng);
+        let public = PublicKey::from(&secret);
+
+        Ok(((&secret.as_bytes()[..]).into(), *public.as_bytes()))
+    }
+
+    fn x448_derive_public(secret: &Protected) -> Result<[u8; 56]> {
+        use cx448::x448::{PublicKey, Secret};
+
+        let secret = Secret::from(<[u8; 56]>::try_from(&secret[..])?);
+        Ok(*PublicKey::from(&secret).as_bytes())
+    }
+
+    fn x448_shared_point(secret: &Protected, public: &[u8; 56])
+                         -> Result<Protected> {
+        use cx448::x448::{Secret, PublicKey};
+
+        let secret = Secret::from(<[u8; 56]>::try_from(&secret[..])?);
+        let public = PublicKey::from_bytes(public)
+            .ok_or_else(|| Error::InvalidKey(
+                "Invalid X448 public key".into()))?;
+        let shared = secret.as_diffie_hellman(&public)
+            .ok_or_else(|| Error::InvalidKey(
+                "X448 DH failed: low-order point".into()))?;
+        Ok((&shared.as_bytes()[..]).into())
+    }
+
+    fn ed448_generate_key() -> Result<(Protected, [u8; 57])> {
+        use cx448::rand_core::OsRng;
+        let pair = cx448::SigningKey::generate(OsRng);
+        Ok(((&pair.as_bytes()[..]).into(), pair.verifying_key().to_bytes()))
+    }
+
+    fn ed448_derive_public(secret: &Protected) -> Result<[u8; 57]> {
+        use cx448::SigningKey;
+        let secret: Box<SigningKey> = secret.try_into()?;
+        let public = secret.verifying_key();
+        Ok(public.to_bytes())
+    }
+
+    fn ed448_sign(secret: &Protected, _public: &[u8; 57], digest: &[u8])
+                  -> Result<[u8; 114]> {
+        use cx448::SigningKey;
+        let secret: Box<SigningKey> = secret.try_into()?;
+        Ok(secret.sign_raw(digest).to_bytes())
+    }
+
+    fn ed448_verify(public: &[u8; 57], digest: &[u8], signature: &[u8; 114])
+                    -> Result<bool> {
+        use cx448::{VerifyingKey, Signature};
+
+        let public = VerifyingKey::from_bytes(public).map_err(|e| {
+            Error::InvalidKey(e.to_string())
+        })?;
+        let signature = Signature::from_bytes(signature).map_err(|e| {
+            Error::BadSignature(e.to_string())
+        })?;
+        Ok(public.verify_raw(&signature, digest).is_ok())
     }
 
     fn dsa_generate_key(p_bits: usize)
@@ -157,7 +227,7 @@ impl Asymmetric for super::Backend {
                 format!("Key size {} is not supported", n)).into()),
         };
 
-        let mut rng = rand_core::OsRng;
+        let mut rng = dsa::signature::rand_core::OsRng;
         let components = dsa::Components::generate(&mut rng, size);
         let p = components.p().into();
         let q = components.q().into();
@@ -166,6 +236,356 @@ impl Asymmetric for super::Backend {
         let public = secret.verifying_key();
 
         Ok((p, q, g, public.y().into(), secret.x().into()))
+    }
+
+    fn dsa_sign(x: &ProtectedMPI,
+                p: &MPI, q: &MPI, g: &MPI, y: &MPI,
+                digest: &[u8])
+                -> Result<(MPI, MPI)>
+    {
+        use dsa::signature::hazmat::PrehashSigner;
+        let c = dsa::Components::from_components(
+            p.into(), q.into(), g.into())?;
+        let public =
+            dsa::VerifyingKey::from_components(c, y.into())?;
+        let secret =
+            dsa::SigningKey::from_components(public, x.into())?;
+        let sig = secret.sign_prehash(digest)?;
+        Ok((sig.r().into(), sig.s().into()))
+    }
+
+    fn dsa_verify(p: &MPI, q: &MPI, g: &MPI, y: &MPI,
+                  digest: &[u8],
+                  r: &MPI, s: &MPI)
+                  -> Result<bool>
+    {
+        use dsa::signature::hazmat::PrehashVerifier;
+        let c = dsa::Components::from_components(
+            p.into(), q.into(), g.into())?;
+        let public = dsa::VerifyingKey::from_components(c, y.into())?;
+        let sig = dsa::Signature::from_components(r.into(), s.into())?;
+        public.verify_prehash(digest, &sig)?;
+        Ok(true)
+    }
+
+    fn mldsa65_generate_key() -> Result<(Protected, Box<[u8; 1952]>)> {
+        use ml_dsa::{Keypair, MlDsa65, SigningKey};
+
+        let mut seed = Protected::new(32);
+        crate::crypto::random(&mut seed)?;
+
+        let seed_array = (&seed[..]).try_into().expect("correct length");
+        let keypair = SigningKey::<MlDsa65>::from_seed(&seed_array);
+
+        let public = Box::new(keypair.verifying_key().encode().into());
+        Ok((seed, public))
+    }
+
+    fn mldsa65_sign(secret: &Protected, digest: &[u8])
+                    -> Result<Box<[u8; 3309]>>
+    {
+        use ml_dsa::{MlDsa65, SigningKey};
+        use ml_dsa::signature::Signer;
+
+        if secret.len() != 32 {
+            return Err(Error::InvalidKey(format!(
+                "expected 32-byte ML-DSA-65 seed, got {} bytes",
+                secret.len())).into());
+        }
+
+        let seed_array = (&secret[..]).try_into().expect("length checked");
+        let keypair = SigningKey::<MlDsa65>::from_seed(&seed_array);
+        let sig = keypair.sign(digest);
+        Ok(Box::new(sig.encode().into()))
+    }
+
+    fn mldsa65_verify(public: &[u8; 1952], digest: &[u8],
+                      signature: &[u8; 3309])
+                      -> Result<bool>
+    {
+        use ml_dsa::{MlDsa65, Signature, VerifyingKey};
+        use ml_dsa::signature::Verifier;
+
+        let vk = VerifyingKey::<MlDsa65>::decode(public.into());
+        let sig = Signature::<MlDsa65>::decode(signature.into())
+            .ok_or_else(|| Error::BadSignature(
+                "Malformed ML-DSA-65 signature".into()))?;
+        Ok(vk.verify(digest, &sig).is_ok())
+    }
+
+    fn mldsa87_generate_key() -> Result<(Protected, Box<[u8; 2592]>)> {
+        use ml_dsa::{Keypair, MlDsa87, SigningKey};
+
+        let mut seed = Protected::new(32);
+        crate::crypto::random(&mut seed)?;
+
+        let seed_array = (&seed[..]).try_into().expect("correct length");
+        let keypair = SigningKey::<MlDsa87>::from_seed(&seed_array);
+
+        let public = Box::new(keypair.verifying_key().encode().into());
+        Ok((seed, public))
+    }
+
+    fn mldsa87_sign(secret: &Protected, digest: &[u8])
+                    -> Result<Box<[u8; 4627]>>
+    {
+        use ml_dsa::{MlDsa87, SigningKey};
+        use ml_dsa::signature::Signer;
+
+        if secret.len() != 32 {
+            return Err(Error::InvalidKey(format!(
+                "expected 32-byte ML-DSA-87 seed, got {} bytes",
+                secret.len())).into());
+        }
+
+        let seed_array = (&secret[..]).try_into().expect("length checked");
+        let keypair = SigningKey::<MlDsa87>::from_seed(&seed_array);
+        let sig = keypair.sign(digest);
+        Ok(Box::new(sig.encode().into()))
+    }
+
+    fn mldsa87_verify(public: &[u8; 2592], digest: &[u8],
+                      signature: &[u8; 4627])
+                      -> Result<bool>
+    {
+        use ml_dsa::{MlDsa87, Signature, VerifyingKey};
+        use ml_dsa::signature::Verifier;
+
+        let vk = VerifyingKey::<MlDsa87>::decode(public.into());
+        let sig = Signature::<MlDsa87>::decode(signature.into())
+            .ok_or_else(|| Error::BadSignature(
+                "Malformed ML-DSA-87 signature".into()))?;
+        Ok(vk.verify(digest, &sig).is_ok())
+    }
+
+    fn slhdsa128s_generate_key() -> Result<(Protected, [u8; 32])> {
+        use slh_dsa::{Shake128s, SigningKey};
+        use slh_dsa::signature::rand_core::OsRng;
+
+        let signing_key = SigningKey::<Shake128s>::new(&mut OsRng);
+        let public = signing_key.as_ref().to_bytes().into();
+        let secret: [u8; 64] = signing_key.to_bytes().into();
+        Ok((secret.into(), public))
+    }
+
+    fn slhdsa128s_sign(secret: &Protected, digest: &[u8])
+                       -> Result<Box<[u8; 7856]>>
+    {
+        use slh_dsa::{Shake128s, SigningKey};
+        use slh_dsa::signature::Signer;
+
+        if secret.len() != 64 {
+            return Err(Error::InvalidKey(format!(
+                "expected 64-byte SLH-DSA-128s key, got {} bytes",
+                secret.len())).into());
+        }
+
+        let signing_key = SigningKey::<Shake128s>::try_from(&secret[..])
+            .expect("length checked");
+        let sig = signing_key.sign(digest);
+        Ok(Box::new(sig.to_bytes().into()))
+    }
+
+    fn slhdsa128s_verify(public: &[u8; 32], digest: &[u8],
+                         signature: &[u8; 7856])
+                         -> Result<bool>
+    {
+        use slh_dsa::{Shake128s, Signature, VerifyingKey};
+        use slh_dsa::signature::Verifier;
+
+        let vk = VerifyingKey::<Shake128s>::try_from(&public[..])
+            .expect("correct length");
+        let sig = Signature::<Shake128s>::try_from(&signature[..])
+            .expect("correct length");
+        Ok(vk.verify(digest, &sig).is_ok())
+    }
+
+    fn slhdsa128f_generate_key() -> Result<(Protected, [u8; 32])> {
+        use slh_dsa::{Shake128f, SigningKey};
+        use slh_dsa::signature::rand_core::OsRng;
+
+        let signing_key = SigningKey::<Shake128f>::new(&mut OsRng);
+        let public = signing_key.as_ref().to_bytes().into();
+        let secret: [u8; 64] = signing_key.to_bytes().into();
+        Ok((secret.into(), public))
+    }
+
+    fn slhdsa128f_sign(secret: &Protected, digest: &[u8])
+                       -> Result<Box<[u8; 17088]>>
+    {
+        use slh_dsa::{Shake128f, SigningKey};
+        use slh_dsa::signature::Signer;
+
+        if secret.len() != 64 {
+            return Err(Error::InvalidKey(format!(
+                "expected 64-byte SLH-DSA-128f key, got {} bytes",
+                secret.len())).into());
+        }
+
+        let signing_key = SigningKey::<Shake128f>::try_from(&secret[..])
+            .expect("length checked");
+        let sig = signing_key.sign(digest);
+        Ok(Box::new(sig.to_bytes().into()))
+    }
+
+    fn slhdsa128f_verify(public: &[u8; 32], digest: &[u8],
+                         signature: &[u8; 17088])
+                         -> Result<bool>
+    {
+        use slh_dsa::{Shake128f, Signature, VerifyingKey};
+        use slh_dsa::signature::Verifier;
+
+        let vk = VerifyingKey::<Shake128f>::try_from(&public[..])
+            .expect("correct length");
+        let sig = Signature::<Shake128f>::try_from(&signature[..])
+            .expect("correct length");
+        Ok(vk.verify(digest, &sig).is_ok())
+    }
+
+    fn slhdsa256s_generate_key() -> Result<(Protected, Box<[u8; 64]>)> {
+        use slh_dsa::{Shake256s, SigningKey};
+        use slh_dsa::signature::rand_core::OsRng;
+
+        let signing_key = SigningKey::<Shake256s>::new(&mut OsRng);
+        let public = Box::new(signing_key.as_ref().to_bytes().into());
+        let secret: [u8; 128] = signing_key.to_bytes().into();
+        Ok((secret.into(), public))
+    }
+
+    fn slhdsa256s_sign(secret: &Protected, digest: &[u8])
+                       -> Result<Box<[u8; 29792]>>
+    {
+        use slh_dsa::{Shake256s, SigningKey};
+        use slh_dsa::signature::Signer;
+
+        if secret.len() != 128 {
+            return Err(Error::InvalidKey(format!(
+                "expected 128-byte SLH-DSA-256s key, got {} bytes",
+                secret.len())).into());
+        }
+
+        let signing_key = SigningKey::<Shake256s>::try_from(&secret[..])
+            .expect("length checked");
+        let sig = signing_key.sign(digest);
+        Ok(Box::new(sig.to_bytes().into()))
+    }
+
+    fn slhdsa256s_verify(public: &[u8; 64], digest: &[u8],
+                         signature: &[u8; 29792])
+                         -> Result<bool>
+    {
+        use slh_dsa::{Shake256s, Signature, VerifyingKey};
+        use slh_dsa::signature::Verifier;
+
+        let vk = VerifyingKey::<Shake256s>::try_from(&public[..])
+            .expect("correct length");
+        let sig = Signature::<Shake256s>::try_from(&signature[..])
+            .expect("correct length");
+        Ok(vk.verify(digest, &sig).is_ok())
+    }
+
+    fn mlkem768_generate_key() -> Result<(Protected, Box<[u8; 1184]>)> {
+        use ml_kem::{kem::KeyExport, DecapsulationKey, MlKem768};
+
+        let mut seed = Protected::new(64);
+        crate::crypto::random(&mut seed)?;
+
+        let decaps = DecapsulationKey::<MlKem768>::from_seed(
+            (&seed[..]).try_into().expect("correct length"));
+
+        let public = Box::new(decaps.encapsulation_key().to_bytes().into());
+        Ok((seed, public))
+    }
+
+    fn mlkem768_encapsulate(public: &[u8; 1184])
+                            -> Result<(Box<[u8; 1088]>, Protected)>
+    {
+        use ml_kem::{B32, EncapsulationKey, MlKem768};
+
+        let mut m = Protected::new(32);
+        crate::crypto::random(&mut m)?;
+
+        let encaps = EncapsulationKey::<MlKem768>::new(public.into())
+            .map_err(|_| Error::InvalidKey(
+                "Invalid ML-KEM-768 public key".into()))?;
+        let m: B32 = (&m[..]).try_into().expect("correct length");
+        let (ciphertext, shared) = encaps.encapsulate_deterministic(&m);
+
+        let ciphertext = Box::new(ciphertext.into());
+        let shared: [u8; 32] = shared.into();
+        Ok((ciphertext, shared.into()))
+    }
+
+    fn mlkem768_decapsulate(secret: &Protected,
+                            ciphertext: &[u8; 1088])
+                            -> Result<Protected>
+    {
+        use ml_kem::{kem::Decapsulate, DecapsulationKey, MlKem768};
+
+        if secret.len() != 64 {
+            return Err(Error::InvalidKey(format!(
+                "expected 64-byte ML-KEM-768 seed, got {} bytes",
+                secret.len())).into());
+        }
+
+        let decaps = DecapsulationKey::<MlKem768>::from_seed(
+            (&secret[..]).try_into().expect("length checked"));
+        let shared = decaps.decapsulate(ciphertext.into());
+
+        let shared: [u8; 32] = shared.into();
+        Ok(shared.into())
+    }
+
+    fn mlkem1024_generate_key() -> Result<(Protected, Box<[u8; 1568]>)> {
+        use ml_kem::{kem::KeyExport, DecapsulationKey, MlKem1024};
+
+        let mut seed = Protected::new(64);
+        crate::crypto::random(&mut seed)?;
+
+        let decaps = DecapsulationKey::<MlKem1024>::from_seed(
+            (&seed[..]).try_into().expect("correct length"));
+
+        let public = Box::new(decaps.encapsulation_key().to_bytes().into());
+        Ok((seed, public))
+    }
+
+    fn mlkem1024_encapsulate(public: &[u8; 1568])
+                             -> Result<(Box<[u8; 1568]>, Protected)>
+    {
+        use ml_kem::{B32, EncapsulationKey, MlKem1024};
+
+        let mut m = Protected::new(32);
+        crate::crypto::random(&mut m)?;
+
+        let encaps = EncapsulationKey::<MlKem1024>::new(public.into())
+            .map_err(|_| Error::InvalidKey(
+                "Invalid ML-KEM-1024 public key".into()))?;
+        let m: B32 = (&m[..]).try_into().expect("correct length");
+        let (ciphertext, shared) = encaps.encapsulate_deterministic(&m);
+
+        let ciphertext = Box::new(ciphertext.into());
+        let shared: [u8; 32] = shared.into();
+        Ok((ciphertext, shared.into()))
+    }
+
+    fn mlkem1024_decapsulate(secret: &Protected,
+                             ciphertext: &[u8; 1568])
+                             -> Result<Protected>
+    {
+        use ml_kem::{kem::Decapsulate, DecapsulationKey, MlKem1024};
+
+        if secret.len() != 64 {
+            return Err(Error::InvalidKey(format!(
+                "expected 64-byte ML-KEM-1024 seed, got {} bytes",
+                secret.len())).into());
+        }
+
+        let decaps = DecapsulationKey::<MlKem1024>::from_seed(
+            (&secret[..]).try_into().expect("length checked"));
+        let shared = decaps.decapsulate(ciphertext.into());
+
+        let shared: [u8; 32] = shared.into();
+        Ok(shared.into())
     }
 }
 
@@ -208,13 +628,15 @@ fn pkcs1_padding(hash_algo: HashAlgorithm) -> Result<Pkcs1v15Sign> {
     Ok(hash)
 }
 
+/// Largest RSA modulus we accept, as `OPENSSL_RSA_MAX_MODULUS_BITS`.
+const RSA_MAX_MODULUS_BITS: usize = 16384;
+
 fn rsa_public_key(e: &MPI, n: &MPI) -> Result<RsaPublicKey> {
     let n = BigUint::from_bytes_be(n.value());
     let e = BigUint::from_bytes_be(e.value());
-    Ok(RsaPublicKey::new(n, e)?)
+    Ok(RsaPublicKey::new_with_max_size(n, e, RSA_MAX_MODULUS_BITS)?)
 }
 
-#[allow(clippy::many_single_char_names)]
 fn rsa_private_key(e: &MPI, n: &MPI, p: &ProtectedMPI, q: &ProtectedMPI, d: &ProtectedMPI)
     -> Result<RsaPrivateKey>
 {
@@ -250,23 +672,6 @@ impl KeyPair {
                 })
             },
 
-            (PublicKeyAlgorithm::DSA,
-             mpi::PublicKey::DSA { p, q, g, y },
-             mpi::SecretKeyMaterial::DSA { x }) => {
-                use dsa::signature::hazmat::PrehashSigner;
-                let c = dsa::Components::from_components(
-                    p.into(), q.into(), g.into())?;
-                let public =
-                    dsa::VerifyingKey::from_components(c, y.into())?;
-                let secret =
-                    dsa::SigningKey::from_components(public, x.into())?;
-                let sig = secret.sign_prehash(digest)?;
-                Ok(mpi::Signature::DSA {
-                    r: sig.r().into(),
-                    s: sig.s().into(),
-                })
-            },
-
             (PublicKeyAlgorithm::ECDSA,
              mpi::PublicKey::ECDSA { curve, .. },
              mpi::SecretKeyMaterial::ECDSA { scalar }) => match curve
@@ -282,7 +687,7 @@ impl KeyPair {
 
                     let sig = loop {
                         let mut k: Protected = vec![0; LEN].into();
-                        crate::crypto::random(&mut k);
+                        crate::crypto::random(&mut k)?;
                         let k = Scalar::reduce_bytes(
                             GA::try_from_slice(&k)?);
                         if let Ok(s) = key.try_sign_prehashed(k, &dig) {
@@ -307,7 +712,7 @@ impl KeyPair {
 
                     let sig = loop {
                         let mut k: Protected = vec![0; LEN].into();
-                        crate::crypto::random(&mut k);
+                        crate::crypto::random(&mut k)?;
                         let k = Scalar::reduce_bytes(
                             GA::try_from_slice(&k)?);
                         if let Ok(s) = key.try_sign_prehashed(k, &dig) {
@@ -332,7 +737,7 @@ impl KeyPair {
 
                     let sig = loop {
                         let mut k: Protected = vec![0; LEN].into();
-                        crate::crypto::random(&mut k);
+                        crate::crypto::random(&mut k)?;
                         let k = Scalar::reduce_bytes(
                             GA::try_from_slice(&k)?);
                         if let Ok(s) = key.try_sign_prehashed(k, &dig) {
@@ -368,6 +773,7 @@ impl KeyPair {
                -> Result<SessionKey>
     {
         use crate::PublicKeyAlgorithm::*;
+        #[allow(deprecated)]
         match (self.public().mpis(), secret, ciphertext) {
             (mpi::PublicKey::RSA { e, n },
              mpi::SecretKeyMaterial::RSA { p, q, d, .. },
@@ -426,12 +832,18 @@ impl<P: key::KeyParts, R: key::KeyRole> Key<P, R> {
 
             ECDH => crate::crypto::ecdh::encrypt(self.parts_as_public(), data),
 
-            RSASign | DSA | ECDSA | EdDSA =>
+            RSASign | DSA | ECDSA | EdDSA | Ed25519 | Ed448
+                | MLDSA65_Ed25519 | MLDSA87_Ed448
+                | SLHDSA128s | SLHDSA128f | SLHDSA256s =>
                 Err(Error::InvalidOperation(
                     format!("{} is not an encryption algorithm", self.pk_algo())
                 ).into()),
 
+            X25519 | // Handled in common code.
+            X448 | // Handled in common code.
             ElGamalEncrypt | ElGamalEncryptSign |
+            MLKEM768_X25519 | // Handled in common code.
+            MLKEM1024_X448 | // Handled in common code.
             Private(_) | Unknown(_) =>
                 Err(Error::UnsupportedPublicKeyAlgorithm(self.pk_algo()).into()),
         }
@@ -466,16 +878,7 @@ impl<P: key::KeyParts, R: key::KeyRole> Key<P, R> {
                 key.verify(padding, digest, &s.value_padded(key.size())?)?;
                 Ok(())
             }
-            (mpi::PublicKey::DSA { p, q, g, y },
-             mpi::Signature::DSA { r, s }) => {
-                use dsa::signature::hazmat::PrehashVerifier;
-                let c = dsa::Components::from_components(
-                    p.into(), q.into(), g.into())?;
-                let public = dsa::VerifyingKey::from_components(c, y.into())?;
-                let sig = dsa::Signature::from_components(r.into(), s.into())?;
-                public.verify_prehash(digest, &sig)?;
-                Ok(())
-            },
+
             (mpi::PublicKey::ECDSA { curve, q },
              mpi::Signature::ECDSA { r, s }) => match curve
             {
@@ -563,12 +966,11 @@ impl<P: key::KeyParts, R: key::KeyRole> Key<P, R> {
 impl<R> Key4<SecretParts, R>
     where R: key::KeyRole,
 {
-    /// Creates a new OpenPGP public key packet for an existing RSA key.
+    /// Creates a new OpenPGP secret key packet for an existing RSA key.
     ///
-    /// The RSA key will use public exponent `e` and modulo `n`. The key will
-    /// have it's creation date set to `ctime` or the current time if `None`
-    /// is given.
-    #[allow(clippy::many_single_char_names)]
+    /// The RSA key will use the secret exponent `d`, derived from the
+    /// secret primes `p` and `q`.  The key will have its creation
+    /// date set to `ctime` or the current time if `None` is given.
     pub fn import_secret_rsa<T>(d: &[u8], p: &[u8], q: &[u8], ctime: T)
         -> Result<Self> where T: Into<Option<SystemTime>>
     {
@@ -581,8 +983,18 @@ impl<R> Key4<SecretParts, R>
         let n = big_p.clone() * big_q.clone();
 
         let big_d = BigUint::from_bytes_be(d);
-        let big_phi = (big_p.clone() - 1u32) * (big_q.clone() - 1u32);
-        let e = big_d.mod_inverse(big_phi) // e ≡ d⁻¹ (mod 𝜙)
+
+        // Compute e ≡ d⁻¹ (lcm(p-1, q-1))
+        let big_p_minus_1 = big_p.clone() - 1u32;
+        let big_q_minus_1 = big_q.clone() - 1u32;
+
+        let big_phi = big_p_minus_1.clone() * big_q_minus_1.clone();
+
+        let gcd = big_p_minus_1.gcd(&big_q_minus_1);
+
+        let m = big_phi / gcd;
+
+        let e = big_d.mod_inverse(m)
             .and_then(|x| x.to_biguint())
             .ok_or_else(|| Error::MalformedMPI("RSA: `d` and `(p-1)(q-1)` aren't coprime".into()))?;
 
@@ -799,5 +1211,25 @@ fn rsa_sort_pq<'a>(p: &'a BigUint, q: &'a BigUint)
         (p, q)
     } else {
         (q, p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rsa_max_modulus_bits() {
+        // An odd modulus of exactly `bits` bits.
+        let n = |bits: usize| {
+            let mut n = vec![0xff; (bits + 7) / 8];
+            n[0] = 0xff >> (8 * n.len() - bits);
+            MPI::new(&n)
+        };
+        let e = MPI::new(&[1, 0, 1]);
+
+        assert!(rsa_public_key(&e, &n(4096)).is_ok());
+        assert!(rsa_public_key(&e, &n(RSA_MAX_MODULUS_BITS)).is_ok());
+        assert!(rsa_public_key(&e, &n(RSA_MAX_MODULUS_BITS + 1)).is_err());
     }
 }

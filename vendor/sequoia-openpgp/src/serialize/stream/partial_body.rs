@@ -52,7 +52,6 @@ const PARTIAL_BODY_FILTER_MAX_CHUNK_SIZE : usize = 1 << 30;
 // lots of small partial body packets, which is annoying.
 const PARTIAL_BODY_FILTER_BUFFER_THRESHOLD : usize = 4 * 1024 * 1024;
 
-#[allow(clippy::new_ret_no_self)]
 impl<'a> PartialBodyFilter<'a, Cookie> {
     /// Returns a new partial body encoder.
     pub fn new(inner: Message<'a>, cookie: Cookie)
@@ -114,7 +113,7 @@ impl<'a, C: 'a> PartialBodyFilter<'a, C> {
 
             // Write the header.
             let l = self.buffer.len() + other.len();
-            if l > std::u32::MAX as usize {
+            if l > u32::MAX as usize {
                 unimplemented!();
             }
             BodyLength::Full(l as u32).serialize(inner).map_err(

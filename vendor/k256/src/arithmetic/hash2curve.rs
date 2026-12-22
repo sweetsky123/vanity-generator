@@ -1,25 +1,26 @@
-use elliptic_curve::bigint::{ArrayEncoding, U256};
-use elliptic_curve::consts::{U4, U48};
-use elliptic_curve::generic_array::GenericArray;
-use elliptic_curve::group::cofactor::CofactorGroup;
-use elliptic_curve::hash2curve::{
-    FromOkm, GroupDigest, Isogeny, IsogenyCoefficients, MapToCurve, OsswuMap, OsswuMapParams, Sgn0,
-};
-use elliptic_curve::subtle::{Choice, ConditionallySelectable, ConstantTimeEq, CtOption};
 use elliptic_curve::Field;
+use elliptic_curve::array::Array;
+use elliptic_curve::bigint::{ArrayEncoding, U256};
+use elliptic_curve::consts::{U4, U16, U48};
+use elliptic_curve::ops::Reduce;
+use elliptic_curve::subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
+use hash2curve::MapToCurve;
+use primeorder::osswu::{OsswuMap, OsswuMapParams, Sgn0};
 
 use crate::{AffinePoint, ProjectivePoint, Scalar, Secp256k1};
 
 use super::FieldElement;
 
-impl GroupDigest for Secp256k1 {
-    type FieldElement = FieldElement;
+#[cfg(feature = "group-digest")]
+impl hash2curve::GroupDigest for Secp256k1 {
+    const HASH_TO_CURVE_ID: &[u8] = b"secp256k1_XMD:SHA-256_SSWU_RO_";
+    const ENCODE_TO_CURVE_ID: &[u8] = b"secp256k1_XMD:SHA-256_SSWU_NU_";
+
+    type ExpandMsg = hash2curve::ExpandMsgXmd<sha2::Sha256>;
 }
 
-impl FromOkm for FieldElement {
-    type Length = U48;
-
-    fn from_okm(data: &GenericArray<u8, Self::Length>) -> Self {
+impl Reduce<Array<u8, U48>> for FieldElement {
+    fn reduce(value: &Array<u8, U48>) -> Self {
         // 0x0000000000000001000000000000000000000000000000000000000000000000
         const F_2_192: FieldElement = FieldElement::from_bytes_unchecked(&[
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -27,15 +28,16 @@ impl FromOkm for FieldElement {
             0x00, 0x00, 0x00, 0x00,
         ]);
         let d0 = FieldElement::from_bytes_unchecked(&[
-            0, 0, 0, 0, 0, 0, 0, 0, data[0], data[1], data[2], data[3], data[4], data[5], data[6],
-            data[7], data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
-            data[16], data[17], data[18], data[19], data[20], data[21], data[22], data[23],
+            0, 0, 0, 0, 0, 0, 0, 0, value[0], value[1], value[2], value[3], value[4], value[5],
+            value[6], value[7], value[8], value[9], value[10], value[11], value[12], value[13],
+            value[14], value[15], value[16], value[17], value[18], value[19], value[20], value[21],
+            value[22], value[23],
         ]);
         let d1 = FieldElement::from_bytes_unchecked(&[
-            0, 0, 0, 0, 0, 0, 0, 0, data[24], data[25], data[26], data[27], data[28], data[29],
-            data[30], data[31], data[32], data[33], data[34], data[35], data[36], data[37],
-            data[38], data[39], data[40], data[41], data[42], data[43], data[44], data[45],
-            data[46], data[47],
+            0, 0, 0, 0, 0, 0, 0, 0, value[24], value[25], value[26], value[27], value[28],
+            value[29], value[30], value[31], value[32], value[33], value[34], value[35], value[36],
+            value[37], value[38], value[39], value[40], value[41], value[42], value[43], value[44],
+            value[45], value[46], value[47],
         ]);
         d0 * F_2_192 + d1
     }
@@ -128,12 +130,14 @@ impl OsswuMap for FieldElement {
     }
 }
 
-impl MapToCurve for FieldElement {
-    type Output = ProjectivePoint;
+impl MapToCurve for Secp256k1 {
+    type SecurityLevel = U16;
+    type FieldElement = FieldElement;
+    type Length = U48;
 
-    fn map_to_curve(&self) -> Self::Output {
-        let (rx, ry) = self.osswu();
-        let (qx, qy) = FieldElement::isogeny(rx, ry);
+    fn map_to_curve(element: FieldElement) -> ProjectivePoint {
+        let (rx, ry) = element.osswu();
+        let (qx, qy) = isogeny(rx, ry);
 
         AffinePoint {
             x: qx,
@@ -144,152 +148,150 @@ impl MapToCurve for FieldElement {
     }
 }
 
-impl FromOkm for Scalar {
-    type Length = U48;
-
-    fn from_okm(data: &GenericArray<u8, Self::Length>) -> Self {
+impl Reduce<Array<u8, U48>> for Scalar {
+    fn reduce(value: &Array<u8, U48>) -> Self {
         const F_2_192: Scalar = Scalar(U256::from_be_hex(
             "0000000000000001000000000000000000000000000000000000000000000000",
         ));
 
-        let mut d0 = GenericArray::default();
-        d0[8..].copy_from_slice(&data[0..24]);
+        let mut d0 = Array::default();
+        d0[8..].copy_from_slice(&value[0..24]);
         let d0 = Scalar(U256::from_be_byte_array(d0));
 
-        let mut d1 = GenericArray::default();
-        d1[8..].copy_from_slice(&data[24..]);
+        let mut d1 = Array::default();
+        d1[8..].copy_from_slice(&value[24..]);
         let d1 = Scalar(U256::from_be_byte_array(d1));
 
         d0 * F_2_192 + d1
     }
 }
 
-impl Isogeny for FieldElement {
-    type Degree = U4;
+// See section E.1 in
+// <https://datatracker.ietf.org/doc/draft-irtf-cfrg-hash-to-curve/>
+fn isogeny(x: FieldElement, y: FieldElement) -> (FieldElement, FieldElement) {
+    const XNUM: [FieldElement; 4] = [
+        FieldElement::from_bytes_unchecked(&[
+            0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38,
+            0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8d,
+            0xaa, 0xaa, 0xa8, 0xc7,
+        ]),
+        FieldElement::from_bytes_unchecked(&[
+            0x07, 0xd3, 0xd4, 0xc8, 0x0b, 0xc3, 0x21, 0xd5, 0xb9, 0xf3, 0x15, 0xce, 0xa7, 0xfd,
+            0x44, 0xc5, 0xd5, 0x95, 0xd2, 0xfc, 0x0b, 0xf6, 0x3b, 0x92, 0xdf, 0xff, 0x10, 0x44,
+            0xf1, 0x7c, 0x65, 0x81,
+        ]),
+        FieldElement::from_bytes_unchecked(&[
+            0x53, 0x4c, 0x32, 0x8d, 0x23, 0xf2, 0x34, 0xe6, 0xe2, 0xa4, 0x13, 0xde, 0xca, 0x25,
+            0xca, 0xec, 0xe4, 0x50, 0x61, 0x44, 0x03, 0x7c, 0x40, 0x31, 0x4e, 0xcb, 0xd0, 0xb5,
+            0x3d, 0x9d, 0xd2, 0x62,
+        ]),
+        FieldElement::from_bytes_unchecked(&[
+            0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38,
+            0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8d,
+            0xaa, 0xaa, 0xa8, 0x8c,
+        ]),
+    ];
+    const XDEN: [FieldElement; 3] = [
+        FieldElement::from_bytes_unchecked(&[
+            0xd3, 0x57, 0x71, 0x19, 0x3d, 0x94, 0x91, 0x8a, 0x9c, 0xa3, 0x4c, 0xcb, 0xb7, 0xb6,
+            0x40, 0xdd, 0x86, 0xcd, 0x40, 0x95, 0x42, 0xf8, 0x48, 0x7d, 0x9f, 0xe6, 0xb7, 0x45,
+            0x78, 0x1e, 0xb4, 0x9b,
+        ]),
+        FieldElement::from_bytes_unchecked(&[
+            0xed, 0xad, 0xc6, 0xf6, 0x43, 0x83, 0xdc, 0x1d, 0xf7, 0xc4, 0xb2, 0xd5, 0x1b, 0x54,
+            0x22, 0x54, 0x06, 0xd3, 0x6b, 0x64, 0x1f, 0x5e, 0x41, 0xbb, 0xc5, 0x2a, 0x56, 0x61,
+            0x2a, 0x8c, 0x6d, 0x14,
+        ]),
+        FieldElement::from_bytes_unchecked(&[
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01,
+        ]),
+    ];
+    const YNUM: [FieldElement; 4] = [
+        FieldElement::from_bytes_unchecked(&[
+            0x4b, 0xda, 0x12, 0xf6, 0x84, 0xbd, 0xa1, 0x2f, 0x68, 0x4b, 0xda, 0x12, 0xf6, 0x84,
+            0xbd, 0xa1, 0x2f, 0x68, 0x4b, 0xda, 0x12, 0xf6, 0x84, 0xbd, 0xa1, 0x2f, 0x68, 0x4b,
+            0x8e, 0x38, 0xe2, 0x3c,
+        ]),
+        FieldElement::from_bytes_unchecked(&[
+            0xc7, 0x5e, 0x0c, 0x32, 0xd5, 0xcb, 0x7c, 0x0f, 0xa9, 0xd0, 0xa5, 0x4b, 0x12, 0xa0,
+            0xa6, 0xd5, 0x64, 0x7a, 0xb0, 0x46, 0xd6, 0x86, 0xda, 0x6f, 0xdf, 0xfc, 0x90, 0xfc,
+            0x20, 0x1d, 0x71, 0xa3,
+        ]),
+        FieldElement::from_bytes_unchecked(&[
+            0x29, 0xa6, 0x19, 0x46, 0x91, 0xf9, 0x1a, 0x73, 0x71, 0x52, 0x09, 0xef, 0x65, 0x12,
+            0xe5, 0x76, 0x72, 0x28, 0x30, 0xa2, 0x01, 0xbe, 0x20, 0x18, 0xa7, 0x65, 0xe8, 0x5a,
+            0x9e, 0xce, 0xe9, 0x31,
+        ]),
+        FieldElement::from_bytes_unchecked(&[
+            0x2f, 0x68, 0x4b, 0xda, 0x12, 0xf6, 0x84, 0xbd, 0xa1, 0x2f, 0x68, 0x4b, 0xda, 0x12,
+            0xf6, 0x84, 0xbd, 0xa1, 0x2f, 0x68, 0x4b, 0xda, 0x12, 0xf6, 0x84, 0xbd, 0xa1, 0x2f,
+            0x38, 0xe3, 0x8d, 0x84,
+        ]),
+    ];
+    const YDEN: [FieldElement; 4] = [
+        FieldElement::from_bytes_unchecked(&[
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+            0xff, 0xff, 0xf9, 0x3b,
+        ]),
+        FieldElement::from_bytes_unchecked(&[
+            0x7a, 0x06, 0x53, 0x4b, 0xb8, 0xbd, 0xb4, 0x9f, 0xd5, 0xe9, 0xe6, 0x63, 0x27, 0x22,
+            0xc2, 0x98, 0x94, 0x67, 0xc1, 0xbf, 0xc8, 0xe8, 0xd9, 0x78, 0xdf, 0xb4, 0x25, 0xd2,
+            0x68, 0x5c, 0x25, 0x73,
+        ]),
+        FieldElement::from_bytes_unchecked(&[
+            0x64, 0x84, 0xaa, 0x71, 0x65, 0x45, 0xca, 0x2c, 0xf3, 0xa7, 0x0c, 0x3f, 0xa8, 0xfe,
+            0x33, 0x7e, 0x0a, 0x3d, 0x21, 0x16, 0x2f, 0x0d, 0x62, 0x99, 0xa7, 0xbf, 0x81, 0x92,
+            0xbf, 0xd2, 0xa7, 0x6f,
+        ]),
+        FieldElement::from_bytes_unchecked(&[
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01,
+        ]),
+    ];
 
-    // See section E.1 in
-    // <https://datatracker.ietf.org/doc/draft-irtf-cfrg-hash-to-curve/>
-    const COEFFICIENTS: IsogenyCoefficients<Self> = IsogenyCoefficients {
-        xnum: &[
-            FieldElement::from_bytes_unchecked(&[
-                0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38,
-                0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8d,
-                0xaa, 0xaa, 0xa8, 0xc7,
-            ]),
-            FieldElement::from_bytes_unchecked(&[
-                0x07, 0xd3, 0xd4, 0xc8, 0x0b, 0xc3, 0x21, 0xd5, 0xb9, 0xf3, 0x15, 0xce, 0xa7, 0xfd,
-                0x44, 0xc5, 0xd5, 0x95, 0xd2, 0xfc, 0x0b, 0xf6, 0x3b, 0x92, 0xdf, 0xff, 0x10, 0x44,
-                0xf1, 0x7c, 0x65, 0x81,
-            ]),
-            FieldElement::from_bytes_unchecked(&[
-                0x53, 0x4c, 0x32, 0x8d, 0x23, 0xf2, 0x34, 0xe6, 0xe2, 0xa4, 0x13, 0xde, 0xca, 0x25,
-                0xca, 0xec, 0xe4, 0x50, 0x61, 0x44, 0x03, 0x7c, 0x40, 0x31, 0x4e, 0xcb, 0xd0, 0xb5,
-                0x3d, 0x9d, 0xd2, 0x62,
-            ]),
-            FieldElement::from_bytes_unchecked(&[
-                0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38,
-                0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3, 0x8d,
-                0xaa, 0xaa, 0xa8, 0x8c,
-            ]),
-        ],
-        xden: &[
-            FieldElement::from_bytes_unchecked(&[
-                0xd3, 0x57, 0x71, 0x19, 0x3d, 0x94, 0x91, 0x8a, 0x9c, 0xa3, 0x4c, 0xcb, 0xb7, 0xb6,
-                0x40, 0xdd, 0x86, 0xcd, 0x40, 0x95, 0x42, 0xf8, 0x48, 0x7d, 0x9f, 0xe6, 0xb7, 0x45,
-                0x78, 0x1e, 0xb4, 0x9b,
-            ]),
-            FieldElement::from_bytes_unchecked(&[
-                0xed, 0xad, 0xc6, 0xf6, 0x43, 0x83, 0xdc, 0x1d, 0xf7, 0xc4, 0xb2, 0xd5, 0x1b, 0x54,
-                0x22, 0x54, 0x06, 0xd3, 0x6b, 0x64, 0x1f, 0x5e, 0x41, 0xbb, 0xc5, 0x2a, 0x56, 0x61,
-                0x2a, 0x8c, 0x6d, 0x14,
-            ]),
-            FieldElement::from_bytes_unchecked(&[
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x01,
-            ]),
-        ],
-        ynum: &[
-            FieldElement::from_bytes_unchecked(&[
-                0x4b, 0xda, 0x12, 0xf6, 0x84, 0xbd, 0xa1, 0x2f, 0x68, 0x4b, 0xda, 0x12, 0xf6, 0x84,
-                0xbd, 0xa1, 0x2f, 0x68, 0x4b, 0xda, 0x12, 0xf6, 0x84, 0xbd, 0xa1, 0x2f, 0x68, 0x4b,
-                0x8e, 0x38, 0xe2, 0x3c,
-            ]),
-            FieldElement::from_bytes_unchecked(&[
-                0xc7, 0x5e, 0x0c, 0x32, 0xd5, 0xcb, 0x7c, 0x0f, 0xa9, 0xd0, 0xa5, 0x4b, 0x12, 0xa0,
-                0xa6, 0xd5, 0x64, 0x7a, 0xb0, 0x46, 0xd6, 0x86, 0xda, 0x6f, 0xdf, 0xfc, 0x90, 0xfc,
-                0x20, 0x1d, 0x71, 0xa3,
-            ]),
-            FieldElement::from_bytes_unchecked(&[
-                0x29, 0xa6, 0x19, 0x46, 0x91, 0xf9, 0x1a, 0x73, 0x71, 0x52, 0x09, 0xef, 0x65, 0x12,
-                0xe5, 0x76, 0x72, 0x28, 0x30, 0xa2, 0x01, 0xbe, 0x20, 0x18, 0xa7, 0x65, 0xe8, 0x5a,
-                0x9e, 0xce, 0xe9, 0x31,
-            ]),
-            FieldElement::from_bytes_unchecked(&[
-                0x2f, 0x68, 0x4b, 0xda, 0x12, 0xf6, 0x84, 0xbd, 0xa1, 0x2f, 0x68, 0x4b, 0xda, 0x12,
-                0xf6, 0x84, 0xbd, 0xa1, 0x2f, 0x68, 0x4b, 0xda, 0x12, 0xf6, 0x84, 0xbd, 0xa1, 0x2f,
-                0x38, 0xe3, 0x8d, 0x84,
-            ]),
-        ],
-        yden: &[
-            FieldElement::from_bytes_unchecked(&[
-                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
-                0xff, 0xff, 0xf9, 0x3b,
-            ]),
-            FieldElement::from_bytes_unchecked(&[
-                0x7a, 0x06, 0x53, 0x4b, 0xb8, 0xbd, 0xb4, 0x9f, 0xd5, 0xe9, 0xe6, 0x63, 0x27, 0x22,
-                0xc2, 0x98, 0x94, 0x67, 0xc1, 0xbf, 0xc8, 0xe8, 0xd9, 0x78, 0xdf, 0xb4, 0x25, 0xd2,
-                0x68, 0x5c, 0x25, 0x73,
-            ]),
-            FieldElement::from_bytes_unchecked(&[
-                0x64, 0x84, 0xaa, 0x71, 0x65, 0x45, 0xca, 0x2c, 0xf3, 0xa7, 0x0c, 0x3f, 0xa8, 0xfe,
-                0x33, 0x7e, 0x0a, 0x3d, 0x21, 0x16, 0x2f, 0x0d, 0x62, 0x99, 0xa7, 0xbf, 0x81, 0x92,
-                0xbf, 0xd2, 0xa7, 0x6f,
-            ]),
-            FieldElement::from_bytes_unchecked(&[
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x01,
-            ]),
-        ],
-    };
+    let mut xs = Array::<FieldElement, U4>::default();
+    xs[0] = FieldElement::ONE;
+    xs[1] = x;
+    xs[2] = x.square();
+    xs[3] = xs[2] * x;
+    let x_num = compute_iso(&xs, &XNUM);
+    let x_den = compute_iso(&xs, &XDEN).invert().unwrap();
+    let y_num = compute_iso(&xs, &YNUM) * y;
+    let y_den = compute_iso(&xs, &YDEN).invert().unwrap();
+
+    (x_num * x_den, y_num * y_den)
 }
 
-impl CofactorGroup for ProjectivePoint {
-    type Subgroup = ProjectivePoint;
-
-    fn clear_cofactor(&self) -> Self::Subgroup {
-        *self
+fn compute_iso(xxs: &[FieldElement], k: &[FieldElement]) -> FieldElement {
+    let mut xx = FieldElement::ZERO;
+    for (xi, ki) in xxs.iter().zip(k.iter()) {
+        xx += *xi * ki;
     }
-
-    fn into_subgroup(self) -> CtOption<Self::Subgroup> {
-        CtOption::new(self, 1.into())
-    }
-
-    fn is_torsion_free(&self) -> Choice {
-        1.into()
-    }
+    xx
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{FieldElement, Scalar, Secp256k1, U256};
+    use crate::{Scalar, Secp256k1, U256, arithmetic::field::FieldElement};
     use elliptic_curve::{
+        Curve,
+        array::Array,
         bigint::{ArrayEncoding, NonZero, U384},
         consts::U48,
-        generic_array::GenericArray,
         group::cofactor::CofactorGroup,
-        hash2curve::{FromOkm, GroupDigest, MapToCurve},
-        Curve,
+        ops::Reduce,
     };
+    use hash2curve::MapToCurve;
     use hex_literal::hex;
     use proptest::{num::u64::ANY, prelude::ProptestConfig, proptest};
 
     #[test]
     fn hash_to_curve() {
-        use elliptic_curve::hash2curve::{self, ExpandMsgXmd};
-        use hex_literal::hex;
+        use hash2curve::{self, ExpandMsgXmd};
         use sha2::Sha256;
 
         struct TestVector {
@@ -366,34 +368,38 @@ mod tests {
 
         for test_vector in TEST_VECTORS {
             // in parts
-            let mut u = [FieldElement::default(), FieldElement::default()];
-            hash2curve::hash_to_field::<ExpandMsgXmd<Sha256>, FieldElement>(
-                &[test_vector.msg],
-                &[DST],
-                &mut u,
-            )
+            let u = hash2curve::hash_to_field::<
+                2,
+                ExpandMsgXmd<Sha256>,
+                <Secp256k1 as MapToCurve>::SecurityLevel,
+                FieldElement,
+                <Secp256k1 as MapToCurve>::Length,
+            >(&[test_vector.msg], &[DST])
             .unwrap();
             assert_eq!(u[0].to_bytes().as_slice(), test_vector.u_0);
             assert_eq!(u[1].to_bytes().as_slice(), test_vector.u_1);
 
-            let q0 = u[0].map_to_curve();
+            let q0 = Secp256k1::map_to_curve(u[0]);
             let aq0 = q0.to_affine();
             assert_eq!(aq0.x.to_bytes().as_slice(), test_vector.q0_x);
             assert_eq!(aq0.y.to_bytes().as_slice(), test_vector.q0_y);
 
-            let q1 = u[1].map_to_curve();
+            let q1 = Secp256k1::map_to_curve(u[1]);
             let aq1 = q1.to_affine();
             assert_eq!(aq1.x.to_bytes().as_slice(), test_vector.q1_x);
             assert_eq!(aq1.y.to_bytes().as_slice(), test_vector.q1_y);
 
-            let p = q0.clear_cofactor() + q1.clear_cofactor();
+            let p = (q0 + q1).clear_cofactor();
             let ap = p.to_affine();
             assert_eq!(ap.x.to_bytes().as_slice(), test_vector.p_x);
             assert_eq!(ap.y.to_bytes().as_slice(), test_vector.p_y);
 
             // complete run
-            let pt = Secp256k1::hash_from_bytes::<ExpandMsgXmd<Sha256>>(&[test_vector.msg], &[DST])
-                .unwrap();
+            let pt = hash2curve::hash_from_bytes::<Secp256k1, ExpandMsgXmd<Sha256>>(
+                &[test_vector.msg],
+                &[DST],
+            )
+            .unwrap();
             let apt = pt.to_affine();
             assert_eq!(apt.x.to_bytes().as_slice(), test_vector.p_x);
             assert_eq!(apt.y.to_bytes().as_slice(), test_vector.p_y);
@@ -402,11 +408,11 @@ mod tests {
 
     #[test]
     fn from_okm_fuzz() {
-        let mut wide_order = GenericArray::default();
+        let mut wide_order = Array::default();
         wide_order[16..].copy_from_slice(&Secp256k1::ORDER.to_be_byte_array());
-        let wide_order = NonZero::new(U384::from_be_byte_array(wide_order)).unwrap();
+        let wide_order = NonZero::<U384>::from_be_byte_array(wide_order).unwrap();
 
-        let simple_from_okm = move |data: GenericArray<u8, U48>| -> Scalar {
+        let simple_from_okm = move |data: Array<u8, U48>| -> Scalar {
             let data = U384::from_be_slice(&data);
 
             let scalar = data % wide_order;
@@ -416,7 +422,7 @@ mod tests {
         };
 
         proptest!(ProptestConfig::with_cases(1000), |(b0 in ANY, b1 in ANY, b2 in ANY, b3 in ANY, b4 in ANY, b5 in ANY)| {
-            let mut data = GenericArray::default();
+            let mut data = Array::default();
             data[..8].copy_from_slice(&b0.to_be_bytes());
             data[8..16].copy_from_slice(&b1.to_be_bytes());
             data[16..24].copy_from_slice(&b2.to_be_bytes());
@@ -424,7 +430,7 @@ mod tests {
             data[32..40].copy_from_slice(&b4.to_be_bytes());
             data[40..].copy_from_slice(&b5.to_be_bytes());
 
-            let from_okm = Scalar::from_okm(&data);
+            let from_okm = Scalar::reduce(&data);
             let simple_from_okm = simple_from_okm(data);
             assert_eq!(from_okm, simple_from_okm);
         });

@@ -10,10 +10,10 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2021"
-rust-version = "1.65"
+edition = "2024"
+rust-version = "1.85"
 name = "bip32"
-version = "0.5.3"
+version = "0.6.0"
 authors = ["Tony Arcieri <tony@iqlusion.io>"]
 build = false
 autolib = false
@@ -41,13 +41,18 @@ categories = [
 ]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/iqlusioninc/crates/tree/main/bip32"
+resolver = "2"
 
 [package.metadata.docs.rs]
 all-features = true
-rustdoc-args = [
-    "--cfg",
-    "docsrs",
+
+[features]
+alloc = [
+    "secp256k1-ffi?/alloc",
+    "zeroize/alloc",
 ]
+default = ["secp256k1"]
+secp256k1 = ["k256"]
 
 [lib]
 name = "bip32"
@@ -61,21 +66,17 @@ path = "tests/bip32_vectors.rs"
 name = "bip39_vectors"
 path = "tests/bip39_vectors.rs"
 
-[dependencies.bitcoin_hashes]
-version = "0.11"
-default-features = false
-
 [dependencies.bs58]
 version = "0.5"
 features = ["check"]
 default-features = false
 
 [dependencies.hmac]
-version = "0.12"
+version = "0.13"
 default-features = false
 
 [dependencies.k256]
-version = "0.13"
+version = "0.14"
 features = [
     "ecdsa",
     "sha256",
@@ -83,32 +84,18 @@ features = [
 optional = true
 default-features = false
 
-[dependencies.once_cell]
-version = "1"
-optional = true
-
-[dependencies.pbkdf2]
-version = "0.12"
-features = ["hmac"]
-optional = true
-default-features = false
-
-[dependencies.rand_core]
-version = "0.6"
-default-features = false
-
 [dependencies.ripemd]
-version = "0.1"
+version = "0.2"
 default-features = false
 
 [dependencies.secp256k1-ffi]
-version = "0.27"
+version = "0.33"
 optional = true
 default-features = false
 package = "secp256k1"
 
 [dependencies.sha2]
-version = "0.10"
+version = "0.11"
 default-features = false
 
 [dependencies.subtle]
@@ -119,31 +106,9 @@ default-features = false
 version = "1"
 default-features = false
 
+[dev-dependencies.bip39]
+version = "2"
+features = ["rand"]
+
 [dev-dependencies.hex-literal]
-version = "0.4"
-
-[dev-dependencies.rand_core]
-version = "0.6"
-features = ["std"]
-
-[features]
-alloc = [
-    "secp256k1-ffi?/alloc",
-    "zeroize/alloc",
-]
-bip39 = [
-    "mnemonic",
-    "pbkdf2",
-    "std",
-]
-default = [
-    "bip39",
-    "secp256k1",
-    "std",
-]
-mnemonic = [
-    "alloc",
-    "once_cell",
-]
-secp256k1 = ["k256"]
-std = ["alloc"]
+version = "1"

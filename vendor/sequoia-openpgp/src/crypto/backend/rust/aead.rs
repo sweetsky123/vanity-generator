@@ -3,14 +3,14 @@
 use std::cmp;
 use std::cmp::Ordering;
 
-use cipher::{BlockCipher, BlockEncrypt, BlockSizeUser, KeyInit, Unsigned};
-use cipher::consts::{U12, U16};
+use cipher::{BlockCipher, BlockDecrypt, BlockEncrypt, BlockSizeUser, KeyInit, Unsigned};
+use cipher::consts::{U12, U15, U16};
 use eax::online::{Eax, Encrypt, Decrypt};
 use cipher::generic_array::GenericArray;
 
 use crate::{Error, Result};
-use crate::crypto::aead::{Aead, CipherOp};
-use crate::crypto::mem::secure_cmp;
+use crate::crypto::aead::{Context, CipherOp};
+use crate::crypto::mem::{Protected, secure_cmp};
 use crate::seal;
 use crate::types::{AEADAlgorithm, SymmetricAlgorithm};
 
@@ -24,7 +24,7 @@ const DANGER_DISABLE_AUTHENTICATION: bool = false;
 
 type TagLen = U16;
 
-impl<Cipher> Aead for Eax<Cipher, Encrypt, TagLen>
+impl<Cipher> Context for Eax<Cipher, Encrypt, TagLen>
 where
     Cipher: BlockCipher<BlockSize = U16> + BlockEncrypt + Clone + KeyInit,
 {
@@ -47,7 +47,7 @@ where
     }
 }
 
-impl<Cipher> Aead for Eax<Cipher, Decrypt, TagLen>
+impl<Cipher> Context for Eax<Cipher, Decrypt, TagLen>
 where
     Cipher: BlockCipher<BlockSize = U16> + BlockEncrypt + Clone + KeyInit,
 {
@@ -93,7 +93,7 @@ struct Gcm<Cipher: BlockCipher + BlockSizeUser<BlockSize = U16> + BlockEncrypt> 
     aad: Vec<u8>,
 }
 
-impl<Cipher> Aead for Gcm<Cipher>
+impl<Cipher> Context for Gcm<Cipher>
 where
     Cipher: BlockCipher + BlockSizeUser<BlockSize = U16> + BlockEncrypt,
 {
@@ -139,16 +139,140 @@ where
     Cipher: BlockCipher + BlockSizeUser<BlockSize = U16> + BlockEncrypt,
 {}
 
-impl AEADAlgorithm {
-    pub(crate) fn context(
-        &self,
+// We can't be generic over the nonce size as Ocb3 requires the nonce
+// parameter to implement NonceSizes, which is sealed.
+macro_rules! ocb_impl {
+    ($Ocb:ident, $nonce_size:ty) => {
+        struct $Ocb<Cipher: BlockCipher + BlockSizeUser<BlockSize = U16> + BlockDecrypt + BlockEncrypt> {
+            cipher: ocb3::Ocb3<Cipher, $nonce_size>,
+            nonce: GenericArray<u8, $nonce_size>,
+            aad: Vec<u8>,
+        }
+
+        impl<Cipher> Context for $Ocb<Cipher>
+        where
+            Cipher: BlockCipher + BlockSizeUser<BlockSize = U16> + BlockDecrypt + BlockEncrypt,
+        {
+            fn digest_size(&self) -> usize {
+                TagLen::USIZE
+            }
+
+            fn encrypt_seal(&mut self, dst: &mut [u8], src: &[u8]) -> Result<()> {
+                debug_assert_eq!(dst.len(), src.len() + self.digest_size());
+                use ocb3::AeadInPlace;
+
+                let len = cmp::min(dst.len(), src.len());
+                dst[..len].copy_from_slice(&src[..len]);
+                let tag =
+                    self.cipher.encrypt_in_place_detached(&self.nonce, &self.aad,
+                                                          &mut dst[..len])?;
+                debug_assert_eq!(dst[len..].len(), tag.len());
+                let tag_len = cmp::min(dst[len..].len(), tag.len());
+                dst[len..len + tag_len].copy_from_slice(&tag[..tag_len]);
+                Ok(())
+            }
+
+            fn decrypt_verify(&mut self, dst: &mut [u8], src: &[u8]) -> Result<()> {
+                debug_assert_eq!(dst.len() + self.digest_size(), src.len());
+                use ocb3::AeadInPlace;
+
+                // Split src into ciphertext and digest.
+                let len = src.len().saturating_sub(self.digest_size());
+                let digest = &src[len..];
+                let src = &src[..len];
+
+                debug_assert_eq!(dst.len(), src.len());
+                let len = core::cmp::min(dst.len(), src.len());
+                dst[..len].copy_from_slice(&src[..len]);
+                self.cipher.decrypt_in_place_detached(&self.nonce, &self.aad, dst,
+                                                      digest.try_into()?)?;
+                Ok(())
+            }
+        }
+
+        impl<'a, Cipher> seal::Sealed for $Ocb<Cipher>
+        where
+            Cipher: BlockCipher + BlockSizeUser<BlockSize = U16> + BlockDecrypt + BlockEncrypt,
+        {}
+    }
+}
+
+// OCB with 15-byte nonces.
+//
+// RFC 9580 specifies the use of OCB with 15-byte nonces.
+ocb_impl!(Ocb, U15);
+
+// OCB with 12 byte nonces.
+//
+// We need this to decrypt password-protected keys encrypted using
+// GnuPG's `openpgp-s2k3-ocb-aes` scheme.  These are not normally
+// transferred over the wire, but are stored by GnuPG in the
+// `$GNUPGHOME/private-keys-v1.d` directory.  See:
+//
+// https://raw.githubusercontent.com/gpg/gnupg/refs/heads/master/doc/keyformat.txt
+ocb_impl!(Ocb12, U12);
+
+impl crate::crypto::backend::interface::Aead for super::Backend {
+    fn supports_algo(algo: AEADAlgorithm) -> bool {
+        use self::AEADAlgorithm::*;
+        match algo {
+            EAX => true,
+            OCB => true,
+            GCM => true,
+            Private(_) | Unknown(_)
+                => false,
+        }
+    }
+
+    fn supports_algo_with_symmetric(algo: AEADAlgorithm,
+                                    symm: SymmetricAlgorithm)
+                                    -> bool
+    {
+        match algo {
+            AEADAlgorithm::EAX => match symm {
+                SymmetricAlgorithm::AES128 |
+                SymmetricAlgorithm::AES192 |
+                SymmetricAlgorithm::AES256 |
+                SymmetricAlgorithm::Twofish |
+                SymmetricAlgorithm::Camellia128 |
+                SymmetricAlgorithm::Camellia192 |
+                SymmetricAlgorithm::Camellia256 => true,
+                _ => false,
+            },
+
+            AEADAlgorithm::OCB => match symm {
+                SymmetricAlgorithm::AES128 |
+                SymmetricAlgorithm::AES192 |
+                SymmetricAlgorithm::AES256 |
+                SymmetricAlgorithm::Twofish |
+                SymmetricAlgorithm::Camellia128 |
+                SymmetricAlgorithm::Camellia192 |
+                SymmetricAlgorithm::Camellia256 => true,
+                _ => false,
+            },
+
+            AEADAlgorithm::GCM => match symm {
+                SymmetricAlgorithm::AES128 |
+                SymmetricAlgorithm::AES192 |
+                SymmetricAlgorithm::AES256 => true,
+                _ => false,
+            },
+
+            AEADAlgorithm::Private(_) |
+            AEADAlgorithm::Unknown(_) => false,
+        }
+    }
+
+    fn context(
+        algo: AEADAlgorithm,
         sym_algo: SymmetricAlgorithm,
-        key: &[u8],
+        key: &Protected,
         aad: &[u8],
         nonce: &[u8],
         op: CipherOp,
-    ) -> Result<Box<dyn Aead>> {
-        match self {
+    ) -> Result<Box<dyn Context>> {
+        #[allow(deprecated)]
+        match algo {
             AEADAlgorithm::EAX => match sym_algo {
                 SymmetricAlgorithm::AES128 => match op {
                     CipherOp::Encrypt => {
@@ -198,6 +322,24 @@ impl AEADAlgorithm {
                     CipherOp::Decrypt => {
                         let mut ctx =
                             Eax::<aes::Aes256, Decrypt>::with_key_and_nonce(
+                                GenericArray::try_from_slice(key)?,
+                                GenericArray::try_from_slice(nonce)?);
+                        ctx.update_assoc(aad);
+                        Ok(Box::new(ctx))
+                    },
+                },
+                SymmetricAlgorithm::Twofish => match op {
+                    CipherOp::Encrypt => {
+                        let mut ctx =
+                            Eax::<twofish::Twofish, Encrypt>::with_key_and_nonce(
+                                GenericArray::try_from_slice(key)?,
+                                GenericArray::try_from_slice(nonce)?);
+                        ctx.update_assoc(aad);
+                        Ok(Box::new(ctx))
+                    },
+                    CipherOp::Decrypt => {
+                        let mut ctx =
+                            Eax::<twofish::Twofish, Decrypt>::with_key_and_nonce(
                                 GenericArray::try_from_slice(key)?,
                                 GenericArray::try_from_slice(nonce)?);
                         ctx.update_assoc(aad);
@@ -262,15 +404,78 @@ impl AEADAlgorithm {
                 | SymmetricAlgorithm::TripleDES
                 | SymmetricAlgorithm::CAST5
                 | SymmetricAlgorithm::Blowfish
-                | SymmetricAlgorithm::Twofish
                 | SymmetricAlgorithm::Private(_)
                 | SymmetricAlgorithm::Unknown(_)
                 | SymmetricAlgorithm::Unencrypted =>
                     Err(Error::UnsupportedSymmetricAlgorithm(sym_algo).into()),
             },
 
-            AEADAlgorithm::OCB =>
-                Err(Error::UnsupportedAEADAlgorithm(*self).into()),
+            AEADAlgorithm::OCB => {
+                use ocb3::{Ocb3, Nonce};
+                match sym_algo {
+                    SymmetricAlgorithm::AES128 => {
+                        match nonce.len() {
+                            12 => {
+                                let nonce = Nonce::try_from_slice(nonce)?;
+                                let cipher = Ocb3::<aes::Aes128, U12>::new_from_slice(key)?;
+                                Ok(Box::new(Ocb12 { cipher, nonce: *nonce, aad: aad.to_vec() }))
+                            }
+                            _ => {
+                                // The default is a 15 byte nonce.  If
+                                // `nonce` is not 15 bytes, this will
+                                // return an error.
+                                let nonce = Nonce::try_from_slice(nonce)?;
+                                let cipher = Ocb3::<aes::Aes128, U15>::new_from_slice(key)?;
+                                Ok(Box::new(Ocb { cipher, nonce: *nonce, aad: aad.to_vec() }))
+                            }
+                        }
+                    },
+                    SymmetricAlgorithm::AES192 => {
+                        let nonce = Nonce::try_from_slice(nonce)?;
+                        let cipher =
+                            Ocb3::<aes::Aes192, U15>::new_from_slice(key)?;
+                        Ok(Box::new(Ocb { cipher, nonce: *nonce, aad: aad.to_vec() }))
+                    },
+                    SymmetricAlgorithm::AES256 => {
+                        let nonce = Nonce::try_from_slice(nonce)?;
+                        let cipher =
+                            Ocb3::<aes::Aes256, U15>::new_from_slice(key)?;
+                        Ok(Box::new(Ocb { cipher, nonce: *nonce, aad: aad.to_vec() }))
+                    },
+                    SymmetricAlgorithm::Twofish => {
+                        let nonce = Nonce::try_from_slice(nonce)?;
+                        let cipher =
+                            Ocb3::<twofish::Twofish, U15>::new_from_slice(key)?;
+                        Ok(Box::new(Ocb { cipher, nonce: *nonce, aad: aad.to_vec() }))
+                    },
+                    SymmetricAlgorithm::Camellia128 => {
+                        let nonce = Nonce::try_from_slice(nonce)?;
+                        let cipher =
+                            Ocb3::<camellia::Camellia128, U15>::new_from_slice(key)?;
+                        Ok(Box::new(Ocb { cipher, nonce: *nonce, aad: aad.to_vec() }))
+                    },
+                    SymmetricAlgorithm::Camellia192 => {
+                        let nonce = Nonce::try_from_slice(nonce)?;
+                        let cipher =
+                            Ocb3::<camellia::Camellia192, U15>::new_from_slice(key)?;
+                        Ok(Box::new(Ocb { cipher, nonce: *nonce, aad: aad.to_vec() }))
+                    },
+                    SymmetricAlgorithm::Camellia256 => {
+                        let nonce = Nonce::try_from_slice(nonce)?;
+                        let cipher =
+                            Ocb3::<camellia::Camellia256, U15>::new_from_slice(key)?;
+                        Ok(Box::new(Ocb { cipher, nonce: *nonce, aad: aad.to_vec() }))
+                    },
+                    | SymmetricAlgorithm::IDEA
+                    | SymmetricAlgorithm::TripleDES
+                    | SymmetricAlgorithm::CAST5
+                    | SymmetricAlgorithm::Blowfish
+                    | SymmetricAlgorithm::Private(_)
+                    | SymmetricAlgorithm::Unknown(_)
+                    | SymmetricAlgorithm::Unencrypted =>
+                        Err(Error::UnsupportedSymmetricAlgorithm(sym_algo).into()),
+                }
+            },
 
             AEADAlgorithm::GCM => {
                 use aes_gcm::{AesGcm, Nonce};
@@ -309,7 +514,7 @@ impl AEADAlgorithm {
             },
 
             AEADAlgorithm::Private(_) | AEADAlgorithm::Unknown(_) =>
-                Err(Error::UnsupportedAEADAlgorithm(*self).into()),
+                Err(Error::UnsupportedAEADAlgorithm(algo).into()),
         }
     }
 }

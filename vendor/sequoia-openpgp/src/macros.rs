@@ -63,7 +63,7 @@ macro_rules! tracer {
 /// execution time between it and debug mode!
 ///
 /// This macro measures the wall time it takes to execute the block.
-/// If the time is at least $ms_threshold (in milli-seconds), then it
+/// If the time is at least $ms_threshold (in milliseconds), then it
 /// displays the output on stderr.  The output is prefixed with label,
 /// if it is provided.
 ///
@@ -87,22 +87,23 @@ macro_rules! time_it {
         // using break 'label) still works.
         struct Timer {
             start: SystemTime,
+            label: String,
         }
         impl Drop for Timer {
             fn drop(&mut self) {
-                let elapsed = self.start.elapsed();
+                let elapsed = crate::now().duration_since(self.start);
                 if elapsed.clone().unwrap_or(Duration::from_millis($ms_threshold))
                     >= Duration::from_millis($ms_threshold)
                 {
-                    if $label.len() > 0 {
-                        eprint!("{}:", $label);
+                    if self.label.len() > 0 {
+                        eprint!("{}:", self.label);
                     }
                     eprintln!("{}:{}: {:?}", file!(), line!(), elapsed);
                 }
             }
         }
 
-        let _start = Timer { start: SystemTime::now() };
+        let _start = Timer { start: crate::now(), label: String::from($label), };
         $body
     }};
     ( $label:expr, $body:expr ) => {
@@ -120,7 +121,7 @@ macro_rules! time_it {
 mod test_time_it {
     /// This macro measures the wall time it takes to execute the
     /// block.  If the time is at least $ms_threshold (in
-    /// milli-seconds), then it displays the output on stderr.  The
+    /// milliseconds), then it displays the output on stderr.  The
     /// output is prefixed with label, if it is provided.
     #[test]
     fn time_it() {
@@ -207,6 +208,7 @@ macro_rules! assert_send_and_sync {
 /// public.  We test the cases here, instead.  If you change the
 /// examples here, propagate the changes to the docstring above.
 #[cfg(test)]
+#[allow(dead_code)]
 mod test_assert_send_and_sync {
     /// For most types just call it after defining the type:
     pub struct MyStruct {}
@@ -266,4 +268,15 @@ macro_rules! zero_stack {
         crate::crypto::mem::zero_stack_after::<$n, _>(
             #[inline(never)] || $code)
     };
+}
+
+/// Skips a test unless the given algorithm is supported.
+#[allow(unused_macros)]
+macro_rules! skip_unless_supported {
+    ( $algo: expr ) => {
+        if ! $algo.is_supported() {
+            eprintln!("Skipping test because {} is not supported.", $algo);
+            return Ok(());
+        }
+    }
 }

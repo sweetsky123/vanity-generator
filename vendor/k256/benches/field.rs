@@ -1,9 +1,15 @@
 //! secp256k1 field element benchmarks
 
+#![allow(missing_docs, reason = "benchmark")]
+
+use core::hint::black_box;
 use criterion::{
-    black_box, criterion_group, criterion_main, measurement::Measurement, BenchmarkGroup, Criterion,
+    BenchmarkGroup, Criterion, criterion_group, criterion_main, measurement::Measurement,
 };
-use k256::FieldElement;
+use elliptic_curve::{hazmat::FieldArithmetic, ops::BatchInvert};
+use k256::Secp256k1;
+
+type FieldElement = <Secp256k1 as FieldArithmetic>::FieldElement;
 
 fn test_field_element_x() -> FieldElement {
     FieldElement::from_bytes(
@@ -32,7 +38,7 @@ fn test_field_element_y() -> FieldElement {
 fn bench_field_element_normalize_weak<'a, M: Measurement>(group: &mut BenchmarkGroup<'a, M>) {
     let x = test_field_element_x();
     group.bench_function("normalize_weak", |b| {
-        b.iter(|| black_box(x).normalize_weak())
+        b.iter(|| black_box(x).normalize_weak());
     });
 }
 
@@ -44,7 +50,7 @@ fn bench_field_element_normalize<'a, M: Measurement>(group: &mut BenchmarkGroup<
 fn bench_field_element_mul<'a, M: Measurement>(group: &mut BenchmarkGroup<'a, M>) {
     let x = test_field_element_x();
     let y = test_field_element_y();
-    group.bench_function("mul", |b| b.iter(|| &black_box(x) * &black_box(y)));
+    group.bench_function("mul", |b| b.iter(|| black_box(x) * black_box(y)));
 }
 
 fn bench_field_element_square<'a, M: Measurement>(group: &mut BenchmarkGroup<'a, M>) {
@@ -60,6 +66,39 @@ fn bench_field_element_sqrt<'a, M: Measurement>(group: &mut BenchmarkGroup<'a, M
 fn bench_field_element_invert<'a, M: Measurement>(group: &mut BenchmarkGroup<'a, M>) {
     let x = test_field_element_x();
     group.bench_function("invert", |b| b.iter(|| black_box(x).invert()));
+    group.bench_function("invert_vartime", |b| {
+        b.iter(|| black_box(x).invert_vartime());
+    });
+    group.bench_function("batch_invert_in_place (2p)", |b| {
+        let points = [test_field_element_x(), test_field_element_y()];
+        let scratch = [FieldElement::ZERO; 2];
+        b.iter(|| {
+            FieldElement::batch_invert_in_place(&mut black_box(points), &mut black_box(scratch))
+        });
+    });
+    group.bench_function("batch_invert_in_place_vartime (2p)", |b| {
+        let points = [test_field_element_x(), test_field_element_y()];
+        let scratch = [FieldElement::ZERO; 2];
+        b.iter(|| {
+            FieldElement::batch_invert_in_place_vartime(
+                &mut black_box(points),
+                &mut black_box(scratch),
+            )
+        });
+    });
+}
+
+fn bench_field_element_to_bytes<'a, M: Measurement>(group: &mut BenchmarkGroup<'a, M>) {
+    let x = test_field_element_x();
+    group.bench_function("to_bytes", |b| b.iter(|| black_box(x).to_bytes()));
+}
+
+fn bench_field_element_from_bytes<'a, M: Measurement>(group: &mut BenchmarkGroup<'a, M>) {
+    let x = test_field_element_x();
+    let bytes = x.to_bytes();
+    group.bench_function("from_bytes", |b| {
+        b.iter(|| FieldElement::from_bytes(black_box(&bytes)));
+    });
 }
 
 fn bench_field_element(c: &mut Criterion) {
@@ -70,6 +109,8 @@ fn bench_field_element(c: &mut Criterion) {
     bench_field_element_square(&mut group);
     bench_field_element_invert(&mut group);
     bench_field_element_sqrt(&mut group);
+    bench_field_element_to_bytes(&mut group);
+    bench_field_element_from_bytes(&mut group);
     group.finish();
 }
 

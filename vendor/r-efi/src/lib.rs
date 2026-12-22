@@ -1,31 +1,51 @@
 //! UEFI Reference Specification Protocol Constants and Definitions
 //!
-//! This project provides protocol constants and definitions as defined in the UEFI Reference
-//! Specification. The aim is to provide all these constants as C-ABI compatible imports to rust.
-//! Safe rust abstractions over the UEFI API are out of scope of this project. That is, the
-//! purpose is really just to extract all the bits and pieces from the specification and provide
-//! them as rust types and constants.
+//! This project provides protocol constants and definitions as defined in the
+//! UEFI Reference Specification. The aim is to provide all these constants as
+//! C-ABI compatible imports to rust. Safe rust abstractions over the UEFI API
+//! are out of scope of this project. That is, the purpose is really just to
+//! extract all the bits and pieces from the specification and provide them as
+//! rust types and constants.
 //!
-//! While we strongly recommend using safe abstractions to interact with UEFI systems, this
-//! project serves both as base to write those abstractions, but also as last resort if you have
-//! to deal with quirks and peculiarities of UEFI systems directly. Therefore, several examples
-//! are included, which show how to interact with UEFI systems from rust. These serve both as
-//! documentation for anyone interested in how the system works, but also as base for anyone
-//! implementing safe abstractions on top.
+//! While we strongly recommend using safe abstractions to interact with UEFI
+//! systems, this project serves both as base to write those abstractions, but
+//! also as last resort if you have to deal with quirks and peculiarities of
+//! UEFI systems directly. Therefore, several examples are included, which show
+//! how to interact with UEFI systems from rust. These serve both as
+//! documentation for anyone interested in how the system works, but also as
+//! base for anyone implementing safe abstractions on top.
 //!
 //! # Target Configuration
 //!
-//! Rust code can be compiled natively for UEFI systems. However, you are quite unlikely to have a
-//! rust compiler running in an UEFI environment. Therefore, you will most likely want to cross
-//! compile your rust code for UEFI systems. To do this, you need a target-configuration for UEFI
-//! systems. As of rust-1.61, upstream rust includes the following UEFI targets:
+//! Rust code can be compiled natively for UEFI systems. However, you are quite
+//! unlikely to have a rust compiler running in an UEFI environment. Therefore,
+//! you will most likely want to cross compile your rust code for UEFI systems.
+//! To do this, you need a target-configuration for UEFI systems. As of
+//! rust-1.61, upstream rust includes the following UEFI targets:
 //!
-//!  * `aarch64-unknown-uefi`: A native UEFI target for aarch64 systems (64bit ARM).
-//!  * `i686-unknown-uefi`: A native UEFI target for i686 systems (32bit Intel x86).
-//!  * `x86_64-unknown-uefi`: A native UEFI target for x86-64 systems (64bit Intel x86).
+//!  * `aarch64-unknown-uefi`: native target for aarch64 systems (64bit ARM).
+//!  * `i686-unknown-uefi`: native target for i686 systems (32bit Intel x86).
+//!  * `x86_64-unknown-uefi`: native target for x86-64 systems (64bit Intel x86).
 //!
-//! If none of these targets match your architecture, you have to create the target specification
-//! yourself. Feel free to contact the `r-efi` project for help.
+//! If none of these targets match your architecture, you have to create the
+//! target specification yourself. Feel free to contact the `r-efi` project for
+//! help.
+//!
+//! # Versioning
+//!
+//! This project always targets the latest UEFI specification. Whenever the
+//! specification is updated with breaking changes, this project will also bump
+//! its major version. UEFI guarantees backwards compatibility of its ABI, but
+//! its API can change in a limited scope (e.g., adding fields to versioned
+//! structures).
+//!
+//! Furthermore, this project might bump its major version when changing
+//! transpose guidelines in an incompatible way.
+//!
+//! Consumers are strongly recommended to never expose types of this project in
+//! their public API, but always erase type-information first. This guarantees
+//! that different r-efi versions can be combined together, without requiring
+//! ecosystem-wide synchronization (thus only relying on UEFI ABI stability).
 //!
 //! # Transpose Guidelines
 //!
@@ -34,7 +54,7 @@
 //! and UEFI programming is often tightly coupled with the C language. For
 //! better compatibility to existing UEFI documentation, all the rust symbols
 //! are transposed from C following strict rules, aiming for close similarity
-//! to specification. This section gives a rationale on some of the less
+//! to the specification. This section gives a rationale on some of the less
 //! obvious choices and tries to describe as many of those rules as possible.
 //!
 //!  * `no enums`: Rust enums do not allow random discriminant values. However,
@@ -71,21 +91,41 @@
 //!    pointers, we use `Option<fn ...>`.
 //!
 //!  * `prefer *mut over *const`: Whenever we transpose pointers from the
-//!    specification into Rust, we prefer `*mut` in almost all cases. `*const`
-//!    should only be used if the underlying value is known not to be accessible
-//!    via any other mutable pointer type. Since this is rarely the case in
-//!    UEFI, we avoid it.
+//!    specification into Rust, we default to `*mut`. So far, there is no
+//!    reason to use `*const`. We prefer `*mut T`, because:
 //!
-//!    The reasoning is that Rust allows coercing immutable types into `*const`
-//!    pointers, without any explicit casting required. However, immutable Rust
-//!    references require that no other mutable reference exists simultaneously.
-//!    This is not a guarantee of `const`-pointers in C / UEFI, hence this
-//!    coercion is usually ill-advised or even wrong.
+//!    * it is invariant over `T`, unlike `*const T`, which is covariant over
+//!      `T`. This variance is useful when treating the raw pointer like a
+//!      shared reference (which is also covariant over `T`). However, if the
+//!      raw pointer can be aliases by mutable pointers somewhere in the UEFI
+//!      stack, the variance might no longer apply. Using `*mut T` avoids this
+//!      default covariance, and requires callers to introduce manually if
+//!      desired.
+//!    * it cannot be automatically coerced from shared references. This
+//!      coercion is not necessarily correct, given that `const T *` pointers
+//!      in C do not share the immutability guarantee of Rust shared
+//!      references. By using `*mut T` an explicit pointer cast is required,
+//!      which we definitely want.
+//!    * it correctly conveys mutability to Miri Stacked Borrows. While Tree
+//!      Borrows do not distinguish raw pointers, Stacked Borrows do, and they
+//!      require a pointer to originate from a mutable reference if mutability
+//!      is desired.
 //!
-//!    Lastly, note that `*mut` and `*const` and be `as`-casted in both
+//!    Lastly, note that `*mut` and `*const` can be `as`-casted in both
 //!    directions without violating any Rust guarantees. Any UB concerns always
 //!    stem from the safety guarantees of the surrounding code, not of the
 //!    raw-pointer handling.
+//!
+//!  * `default to unsafe fn`: Always use `unsafe fn` for function prototypes.
+//!    UEFI makes no guarantees about global state, as such any implementation
+//!    of any UEFI prototype might introduce unsafety. Use `unsafe fn`
+//!    unconditionally, so the prototypes can be used for externally provided
+//!    code.
+//!
+//!  * `derive Clone+Copy`: All transposed types derive `Clone` and `Copy`.
+//!    While we possibly would like to move away from `Copy`, Rust requires
+//!    types used in unions to be `Copy` to ensure they have no `Drop`
+//!    handlers. Until this is fixed, this rule will apply.
 //!
 //! # Specification Details
 //!
@@ -131,6 +171,21 @@
 //! }
 //! ```
 
+// MSRV(unknown): This is a wishlist for Rust features that either have no
+//     clear path to stabilization, or simply don't exist. Only issues relevant
+//     to this project are listed.
+//
+// - MSRV(aligned-and-packed): Builtin-aligned types can be embedded in packed
+//     structures, but custom-aligned types cannot. The reason is that MSVC
+//     propagates the alignment of members in a packed structure if, and only
+//     if, it uses custom alignment.
+//     No other compiler behaves like this, nor does it affect inherent
+//     alignment. It is really just regarding `__declspec(align(N))` on custom
+//     types in MSVC.
+//     To get the standard behavior of all other compilers, and to work around
+//     the explicit restriction in Rust, you can use private generics for any
+//     embedded type (even with the desired default).
+
 // Mark this crate as `no_std`. We have no std::* dependencies (and we better don't have them),
 // so no reason to require it. This does not mean that you cannot use std::* with UEFI. You have
 // to port it to UEFI first, though.
@@ -145,20 +200,32 @@
 // implementation, which uses a flat namespace due to its origins in the C language. For
 // compatibility, we provide this flat namespace as well. See the `efi` submodule.
 #[macro_use]
+#[rustfmt::skip]
 pub mod base;
 #[macro_use]
+#[rustfmt::skip]
+pub mod gpt;
+#[macro_use]
+#[rustfmt::skip]
 pub mod hii;
 #[macro_use]
+#[rustfmt::skip]
 pub mod system;
+
+// Import definitions from industry standards that are used by UEFI protocols.
+#[rustfmt::skip]
+pub mod industry;
 
 // Import the protocols. Each protocol is separated into its own module, readily imported by the
 // meta `protocols` module. Note that this puts all symbols into their respective protocol
 // namespace, thus clearly separating them (unlike the UEFI Specification, which more often than
 // not violates its own namespacing).
+#[rustfmt::skip]
 pub mod protocols;
 
 // Import vendor protocols. They are just like protocols in `protocols`, but
 // separated for better namespacing.
+#[rustfmt::skip]
 pub mod vendor;
 
 /// Flat EFI Namespace
@@ -176,7 +243,9 @@ pub mod efi {
     pub use crate::base::*;
     pub use crate::system::*;
 
+    pub use crate::gpt;
     pub use crate::hii;
+    pub use crate::industry;
     pub use crate::protocols;
     pub use crate::vendor;
 }

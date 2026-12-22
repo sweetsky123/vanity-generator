@@ -1,7 +1,11 @@
 This crate aims to provide a complete implementation of OpenPGP as
-defined by [RFC 4880] as well as some extensions (e.g., [RFC
-6637], which describes ECC cryptography for OpenPGP).  This
-includes support for unbuffered message processing.
+defined by [RFC 9580] as well as the deprecated OpenPGP as defined
+by [RFC 4880].  OpenPGP is a standard by the IETF.  It was derived
+from the PGP software, which was created by Phil Zimmermann in
+1991.
+
+This crate also includes support for unbuffered message
+processing.
 
 A few features that the OpenPGP community considers to be
 deprecated (e.g., version 3 compatibility) have been left out.  We
@@ -10,9 +14,9 @@ we selected modern algorithm defaults).  If some functionality is
 missing, please file a bug report.
 
 A non-goal of this crate is support for any sort of high-level,
-bolted-on functionality.  For instance, [RFC 4880] does not define
+bolted-on functionality.  For instance, [RFC 9580] does not define
 trust models, such as the web of trust, direct trust, or TOFU.
-Neither does this crate.  [RFC 4880] does provide some mechanisms
+Neither does this crate.  [RFC 9580] does provide some mechanisms
 for creating trust models (specifically, UserID certifications),
 and this crate does expose those mechanisms.
 
@@ -30,25 +34,57 @@ high-level interface based on these experiences in the future.
 Despite —or maybe because of— its unopinionated nature we found
 it easy to develop opinionated OpenPGP software based on Sequoia.
 
+[RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html
 [RFC 4880]: https://tools.ietf.org/html/rfc4880
-[RFC 6637]: https://tools.ietf.org/html/rfc6637
 
 # Experimental Features
 
-This crate implements functionality from [RFC 4880bis], notably
-AEAD encryption containers.  As of this writing, this RFC is still
-a draft and the syntax or semantic defined in it may change or go
-away.  Therefore, all related functionality may change and
-artifacts created using this functionality may not be usable in
-the future.  Do not use it for things other than experiments.
+This crate may implement extensions where the standardization
+effort is still ongoing.  These experimental features are marked
+as such in the documentation.  We invite you to experiment with
+them, but please do expect the semantics and possibly even the
+wire format to evolve.
 
-[RFC 4880bis]: https://tools.ietf.org/html/draft-ietf-openpgp-rfc4880bis-08
+# Security Notes
 
-This crate aims to provide a complete implementation of OpenPGP as
-defined by RFC 4880 as well as several extensions (e.g., RFC 6637,
-which describes ECC cryptography for OpenPGP, and RFC 4880bis, the
-draft of the next OpenPGP standard).  This includes support for
-unbuffered message processing.
+## Secrets Leaked to the Heap or Stack
+
+Sequoia makes a best effort to ensure that secrets are wiped when they
+are freed.  This is not easy as data is often copied by helper
+functions, the crypto library, or the compiler, and those copies are
+not wiped when freed.
+
+Sequoia includes some tests to detect leaks.  You can run these as
+follows:
+
+```
+cargo test --no-default-features --features sequoia-openpgp/crypto-openssl -- leak_tests
+```
+
+We consider these leaks to be a low severity security issue, because
+they are hard to exploit in practice.  Specifically, they rely on a
+[heartbleed-style attack](https://en.wikipedia.org/wiki/Heartbleed).
+
+Leaks are also time intensive to debug.  And, they are often
+non-deterministic, depend on the version of the Rust compiler that you
+use, the version of the crypto library that you are using, and how it
+was compiled.  As such, we are unlikely to actively fix them.  That
+said, we appreciate reports with a test similar to the ones already
+present in the leak detector to help catalog the leaks.  See
+[`openpgp/tests/secret-leak-dector.rs`] for details.  We are even more
+thankful for fixes.  That file also contains instructions how to get
+started debugging leaks.
+
+  [`openpgp/tests/secret-leak-dector.rs`]: https://gitlab.com/sequoia-pgp/sequoia/-/blob/main/openpgp/tests/secret-leak-detector.rs
+
+If you are worried about secrets being leaks to your process's heap,
+one option is to change your program's architecture.  Instead of
+having a single protection domain, run the sensitive operation in a
+separate process and use RPC mechanism to communicate.  This will
+prevent a heartbleed-style bug in the primary process from reading out
+any secrets.  Further, you can periodically restart the child process
+to force the operating system to wipe any secret's in that process's
+memory.
 
 # Feature flags
 

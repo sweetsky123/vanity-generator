@@ -5,6 +5,7 @@ use quickcheck::{Arbitrary, Gen};
 
 use crate::packet;
 use crate::Packet;
+use crate::Safe;
 
 /// Holds a Trust packet.
 ///
@@ -12,9 +13,9 @@ use crate::Packet;
 /// in an implementation-defined format.  Trust packets are normally
 /// not exported.
 ///
-/// See [Section 5.10 of RFC 4880] for details.
+/// See [Section 5.10 of RFC 9580] for details.
 ///
-///   [Section 5.10 of RFC 4880]: https://tools.ietf.org/html/rfc4880#section-5.10
+///   [Section 5.10 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.10
 // IMPORTANT: If you add fields to this struct, you need to explicitly
 // IMPORTANT: implement PartialEq, Eq, and Hash.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -36,7 +37,7 @@ impl From<Vec<u8>> for Trust {
 
 impl fmt::Display for Trust {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let trust = String::from_utf8_lossy(&self.value[..]);
+        let trust = Safe::from(&self.value[..]);
         write!(f, "{}", trust)
     }
 }

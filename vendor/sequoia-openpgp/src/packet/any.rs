@@ -17,7 +17,7 @@ use crate::packet::{
     SKESK,
     SEIP,
     MDC,
-    AED,
+    Padding,
 };
 
 /// Convenient downcasting from Packets to Packet Bodies.
@@ -42,6 +42,7 @@ pub trait Any<T>: crate::seal::Sealed {
     /// let m: Marker = p.downcast().unwrap();
     /// # let _ = m;
     /// ```
+    #[expect(clippy::result_large_err, reason = "returning the value on error is intentional")]
     fn downcast(self) -> std::result::Result<T, Packet>;
 
     /// Attempts to downcast to `&T`, returning `None` if it fails.
@@ -136,7 +137,7 @@ impl_downcasts!(
     SKESK,
     SEIP,
     MDC,
-    AED,
+    Padding,
 );
 
 // We ow selectively implement downcasts for the key types that alias

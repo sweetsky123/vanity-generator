@@ -281,18 +281,16 @@ pub(crate) fn from_hex(hex: &str, pretty: bool) -> Result<Vec<u8>> {
 
 /// Formats the given time using ISO 8601.
 ///
-/// This is a no-dependency, best-effort mechanism.  If the given time
-/// is not representable using unsigned UNIX time, we return the debug
-/// formatting.
+/// If the given time cannot be represented, we return its debug formatting.
 pub(crate) fn time(t: &std::time::SystemTime) -> String {
-    // Actually use a chrono dependency for WASM since there's no strftime
-    // (except for WASI).
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))] {
-        chrono::DateTime::<chrono::Utc>::from(t.clone())
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string()
+    // Bare WASM has no libc strftime.
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))] {
+        match jiff::Timestamp::try_from(*t) {
+            Ok(timestamp) => format!("{timestamp:.0}"),
+            Err(_) => format!("{t:?}"),
+        }
     }
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))] {
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))] {
         extern "C" {
             fn strftime(
                 s: *mut libc::c_char,
@@ -313,7 +311,7 @@ pub(crate) fn time(t: &std::time::SystemTime) -> String {
         unsafe {
             let mut tm: libc::tm = std::mem::zeroed();
 
-            #[cfg(unix)]
+            #[cfg(not(windows))]
             libc::gmtime_r(&t, &mut tm);
             #[cfg(windows)]
             libc::gmtime_s(&mut tm, &t);
@@ -332,6 +330,8 @@ pub(crate) fn time(t: &std::time::SystemTime) -> String {
 
 #[cfg(test)]
 mod test {
+    use crate::fmt::hex;
+
     #[test]
     fn from_hex() {
         use super::from_hex as fh;
@@ -392,6 +392,22 @@ mod test {
             let hex = super::to_hex(&data, true);
             data == super::from_hex(&hex, true).unwrap()
         }
+    }
+
+    #[test]
+    fn hex_decode_accepts_mixed_case() {
+        assert_eq!(hex::decode("aBcD").unwrap(), vec![0xAB, 0xCD]);
+    }
+
+    #[test]
+    fn hex_decode_odd_nibbles_are_left_padded() {
+        assert_eq!(hex::decode("ABC").unwrap(), vec![0x0A, 0xBC]);
+    }
+
+    #[test]
+    fn hex_decode_rejects_invalid_characters() {
+        assert!(hex::decode("GG").is_err());
+        assert!(hex::decode_pretty("0xGG").is_err());
     }
 
     #[test]
@@ -459,13 +475,71 @@ mod test {
              ");
     }
 
+    quickcheck! {
+        fn hex_encode_decode_roundtrip_qc(data: Vec<u8>) -> bool {
+            hex::decode(hex::encode(&data)).unwrap() == data
+        }
+    }
+
+    #[test]
+    fn hex_encode_formats_uppercase() {
+        assert_eq!(hex::encode(&[0xAB, 0xCD, 0xEF]), "ABCDEF");
+    }
+
+    quickcheck! {
+        fn hex_pretty_accepts_0x_prefix_qc(data: Vec<u8>) -> bool {
+            let s = format!("0x{}", hex::encode(&data));
+            hex::decode_pretty(&s).unwrap() == data
+        }
+    }
+
+    #[test]
+    fn hex_pretty_accepts_bare_0x_as_empty() {
+        assert_eq!(hex::decode_pretty("0x").unwrap(), Vec::<u8>::new());
+    }
+
+    quickcheck! {
+        fn hex_pretty_encode_decode_roundtrip_qc(data: Vec<u8>) -> bool {
+            hex::decode_pretty(hex::encode_pretty(&data)).unwrap() == data
+        }
+    }
+
+    #[test]
+    fn hex_pretty_accepts_prefix_and_spaces() {
+        assert_eq!(hex::decode_pretty("  0xAB CD \n").unwrap(),
+                   vec![0xAB, 0xCD]);
+    }
+
+    #[test]
+    fn hex_pretty_rejects_input_with_several_0x() {
+        assert!(hex::decode_pretty("0x0x0x").is_err());
+    }
+    #[test]
+    fn hex_pretty_rejects_stray_x() {
+        assert!(hex::decode_pretty("ABxC").is_err());
+    }
+
+    #[test]
+    fn hex_pretty_rejects_x_when_not_part_of_leading_prefix() {
+        assert!(hex::decode_pretty("1x").is_err());
+    }
+
+    #[test]
+    fn hex_pretty_whitespace_invariant() {
+        let data = vec![0x01, 0x23, 0x45, 0x67, 0x89];
+        let base = hex::encode_pretty(&data);
+        let noisy = format!(" \n{}\t\n", base.replace(" ", " \t "));
+        assert_eq!(hex::decode_pretty(&noisy).unwrap(), data);
+    }
+
     #[test]
     fn time() {
         use super::time;
-        use crate::types::Timestamp;
-        let t = |epoch| -> std::time::SystemTime {
-            Timestamp::from(epoch).into()
-        };
-        assert_eq!(&time(&t(1585217290)), "2020-03-26T10:08:10Z");
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let t = UNIX_EPOCH + Duration::from_secs(1585217290);
+        assert_eq!(time(&t), "2020-03-26T10:08:10Z");
+        assert_eq!(time(&(t + Duration::from_millis(999))),
+                   "2020-03-26T10:08:10Z");
     }
 }

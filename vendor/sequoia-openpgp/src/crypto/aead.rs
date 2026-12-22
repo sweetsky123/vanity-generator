@@ -1,3 +1,90 @@
+//! Authenticated encryption with additional data.
+//!
+//! This module provides both a uniform streaming (chunked) and a
+//! non-streaming (non-chunked) interface to authenticated symmetric
+//! encryption and decryption using different block ciphers and AEAD
+//! modes.
+//!
+//! Note: this is a very low-level interface.  It is not about OpenPGP
+//! encryption or decryption.  If you are looking for that, see
+//! [`crate::serialize::stream::Encryptor`] and
+//! [`crate::parse::stream::Decryptor`] instead.
+//!
+//! # Examples
+//!
+//! This example demonstrates streaming (chunked) encryption and
+//! decryption.
+//!
+//! ```rust
+//! # use std::io::{Read, Write};
+//! # use sequoia_openpgp::crypto::SessionKey;
+//! # use sequoia_openpgp::crypto::{AEADAlgorithm, SymmetricAlgorithm};
+//! # use sequoia_openpgp::crypto::aead::*;
+//! # use sequoia_openpgp::parse::buffered_reader::{self, BufferedReader};
+//! # fn main() -> sequoia_openpgp::Result<()> {
+//! let text = b"Hello World :)";
+//! let algo = SymmetricAlgorithm::default();
+//! let aead = AEADAlgorithm::default();
+//! let key = SessionKey::new(algo.key_size()?)?;
+//! let chunk_size = 4096;
+//! let schedule = SEIPv2Schedule::new(&key, algo, aead, chunk_size, b"salt")?;
+//!
+//! // Encrypt the `text`.
+//! let mut ciphertext = Vec::new();
+//! let mut encryptor = Encryptor::new(
+//!     algo, aead, chunk_size, schedule.clone(), &mut ciphertext)?;
+//! encryptor.write_all(text)?;
+//! encryptor.finalize()?;
+//!
+//! // Decrypt the `ciphertext`.
+//! let mut plaintext = Vec::new();
+//! let reader = buffered_reader::Memory::with_cookie(
+//!     &ciphertext, Default::default());
+//!
+//! let mut decryptor = Decryptor::new(
+//!     algo, aead, chunk_size, schedule.clone(), reader.into_boxed())?;
+//!
+//! decryptor.read_to_end(&mut plaintext)?;
+//!
+//! // Check that we recovered it.
+//! assert_eq!(&plaintext[..], text);
+//! # Ok(()) }
+//! ```
+//!
+//! This example demonstrates non-streaming (non-chunked) encryption
+//! and decryption.
+//!
+//! ```rust
+//! # use std::io::{Read, Write};
+//! # use sequoia_openpgp::crypto::{self, SessionKey};
+//! # use sequoia_openpgp::crypto::{AEADAlgorithm, SymmetricAlgorithm};
+//! # use sequoia_openpgp::crypto::aead::*;
+//! # fn main() -> sequoia_openpgp::Result<()> {
+//! let text = b"Hello World :)";
+//! let aad = b"Not secret, but authenticated";
+//! let algo = SymmetricAlgorithm::default();
+//! let aead = AEADAlgorithm::default();
+//! let key = SessionKey::new(algo.key_size()?)?;
+//! let mut nonce = vec![0; aead.nonce_size()?];
+//! crypto::random(&mut nonce)?;
+//!
+//! // Encrypt the `text`.
+//! let mut ciphertext = vec![0; text.len() + aead.digest_size()?];
+//! aead.context(algo, &key, aad, &nonce)?
+//!     .for_encryption()?
+//!     .encrypt_seal(&mut ciphertext, text)?;
+//!
+//! // Decrypt the `ciphertext`.
+//! let mut plaintext = vec![0; ciphertext.len() - aead.digest_size()?];
+//! aead.context(algo, &key, aad, &nonce)?
+//!     .for_decryption()?
+//!     .decrypt_verify(&mut plaintext, &ciphertext)?;
+//!
+//! // Check that we recovered it.
+//! assert_eq!(&plaintext[..], text);
+//! # Ok(()) }
+//! ```
+
 use std::cmp;
 use std::convert::TryInto;
 use std::fmt;
@@ -17,16 +104,7 @@ use crate::Result;
 use crate::crypto::SessionKey;
 use crate::seal;
 use crate::parse::Cookie;
-
-/// Minimum AEAD chunk size.
-///
-/// Implementations MUST support chunk sizes down to 64B.
-const MIN_CHUNK_SIZE: usize = 1 << 6; // 64B
-
-/// Maximum AEAD chunk size.
-///
-/// Implementations MUST support chunk sizes up to 4MiB.
-const MAX_CHUNK_SIZE: usize = 1 << 22; // 4MiB
+use crate::crypto::backend::{Backend, interface::Kdf};
 
 /// Maximum size of any Nonce used by an AEAD mode.
 pub const MAX_NONCE_LEN: usize = 16;
@@ -39,7 +117,123 @@ pub(crate) fn chunk_size_usize(chunk_size: u64) -> Result<usize> {
                      virtual memory: {}", chunk_size)).into())
 }
 
-/// An AEAD mode of operation.
+/// Builds AEAD contexts.
+pub struct Builder<'a> {
+    symm: SymmetricAlgorithm,
+    aead: AEADAlgorithm,
+    key: &'a SessionKey,
+    aad: &'a [u8],
+    nonce: &'a [u8],
+}
+
+impl AEADAlgorithm {
+    /// Creates a new AEAD context builder for this algorithm.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::UnsupportedSymmetricAlgorithm`] if Sequoia
+    /// does not support the given symmetric algorithm, and
+    /// [`Error::UnsupportedAEADAlgorithm`] if Sequoia does not
+    /// support the given AEAD algorithm, or combination of symmetric
+    /// algorithm and AEAD algorithm.
+    pub fn context<'s>(self,
+                       symm: SymmetricAlgorithm,
+                       key: &'s SessionKey,
+                       aad: &'s [u8],
+                       nonce: &'s [u8])
+                       -> Result<Builder<'s>>
+    {
+        if ! symm.is_supported() {
+            return Err(Error::UnsupportedSymmetricAlgorithm(symm).into());
+        }
+
+        use crate::crypto::backend::{Backend, interface::Aead};
+        if ! Backend::supports_algo_with_symmetric(self, symm) {
+            return Err(Error::UnsupportedAEADAlgorithm(self).into());
+        }
+
+        Ok(Builder {
+            symm,
+            aead: self,
+            key,
+            aad,
+            nonce,
+        })
+    }
+}
+
+impl Builder<'_> {
+    /// Returns an AEAD context for encryption.
+    pub fn for_encryption(self) -> Result<EncryptionContext> {
+        use crate::crypto::backend::{Backend, interface::Aead};
+        Ok(EncryptionContext(
+            Backend::context(self.aead, self.symm, self.key.as_protected(),
+                             self.aad, self.nonce, CipherOp::Encrypt)?))
+    }
+
+    /// Returns an AEAD context for decryption.
+    pub fn for_decryption(self) -> Result<DecryptionContext> {
+        use crate::crypto::backend::{Backend, interface::Aead};
+        Ok(DecryptionContext(
+            Backend::context(self.aead, self.symm, self.key.as_protected(),
+                             self.aad, self.nonce, CipherOp::Decrypt)?))
+    }
+}
+
+/// A block cipher state and AEAD mode for encryption.
+pub struct EncryptionContext(Box<dyn Context>);
+
+impl EncryptionContext {
+    /// Encrypts `src` to `dst`.
+    ///
+    /// Encrypts the given plaintext, and adds an authentication tag.
+    ///
+    /// `dst` must be exactly large enough to accommodate both the
+    /// ciphertext and the digest, i.e. its length must be exactly
+    /// `src.len() + self.digest_size()`.
+    pub fn encrypt_seal(&mut self, dst: &mut [u8], src: &[u8]) -> Result<()> {
+        if dst.len() != src.len() + self.digest_size() {
+            return Err(Error::InvalidOperation(
+                "invalid buffer length".into()).into());
+        }
+
+        self.0.encrypt_seal(dst, src)
+    }
+
+    /// Length of the digest in bytes.
+    pub fn digest_size(&self) -> usize {
+        self.0.digest_size()
+    }
+}
+
+/// A block cipher state and AEAD mode for decryption.
+pub struct DecryptionContext(Box<dyn Context>);
+
+impl DecryptionContext {
+    /// Decrypts `src` to `dst`.
+    ///
+    /// Decrypts the given plaintext, and checks the authentication
+    /// tag.  If the authentication tag is not correct, an error is
+    /// returned.
+    ///
+    /// `src` contains both the ciphertext and the digest, i.e. its
+    /// length must be exactly `dst.len() + self.digest_size()`.
+    pub fn decrypt_verify(&mut self, dst: &mut [u8], src: &[u8]) -> Result<()> {
+        if dst.len() + self.digest_size() != src.len() {
+            return Err(Error::InvalidOperation(
+                "invalid buffer length".into()).into());
+        }
+
+        self.0.decrypt_verify(dst, src)
+    }
+
+    /// Length of the digest in bytes.
+    pub fn digest_size(&self) -> usize {
+        self.0.digest_size()
+    }
+}
+
+/// A block cipher state and AEAD mode of operation.
 ///
 /// # Sealed trait
 ///
@@ -49,14 +243,15 @@ pub(crate) fn chunk_size_usize(chunk_size: u64) -> Result<usize> {
 /// you also need to implement the `seal::Sealed` marker trait.
 ///
 /// [sealed]: https://rust-lang.github.io/api-guidelines/future-proofing.html#sealed-traits-protect-against-downstream-implementations-c-sealed
-pub trait Aead : seal::Sealed {
+pub(crate) trait Context: seal::Sealed {
     /// Encrypts one chunk `src` to `dst` adding a digest.
     ///
-    /// Note: `dst` must be large enough to accommodate both the
-    /// ciphertext and the digest!
+    /// Note: `dst` must be exactly large enough to accommodate both
+    /// the ciphertext and the digest!
     fn encrypt_seal(&mut self, dst: &mut [u8], src: &[u8]) -> Result<()>;
 
     /// Length of the digest in bytes.
+    #[allow(dead_code)] // Used in debug assertions.
     fn digest_size(&self) -> usize;
 
     /// Decrypt one chunk `src` to `dst` and verify that the digest is
@@ -77,10 +272,11 @@ impl AEADAlgorithm {
     pub fn digest_size(&self) -> Result<usize> {
         use self::AEADAlgorithm::*;
         match self {
-            // According to RFC4880bis, Section 5.16.1.
+            // See https://www.rfc-editor.org/rfc/rfc9580.html#name-eax-mode
             EAX => Ok(16),
-            // According to RFC4880bis, Section 5.16.2.
+            // See https://www.rfc-editor.org/rfc/rfc9580.html#name-ocb-mode
             OCB => Ok(16),
+            // See https://www.rfc-editor.org/rfc/rfc9580.html#name-gcm-mode
             GCM => Ok(16),
             _ => Err(Error::UnsupportedAEADAlgorithm(*self).into()),
         }
@@ -90,157 +286,264 @@ impl AEADAlgorithm {
     pub fn nonce_size(&self) -> Result<usize> {
         use self::AEADAlgorithm::*;
         match self {
-            // According to RFC4880bis, Section 5.16.1.
+            // See https://www.rfc-editor.org/rfc/rfc9580.html#name-eax-mode
             EAX => Ok(16),
-            // According to RFC4880bis, Section 5.16.2, the IV is "at
-            // least 15 octets long".  GnuPG hardcodes 15 in
-            // openpgp_aead_algo_info.
+            // See https://www.rfc-editor.org/rfc/rfc9580.html#name-ocb-mode
             OCB => Ok(15),
+            // See https://www.rfc-editor.org/rfc/rfc9580.html#name-gcm-mode
             GCM => Ok(12),
             _ => Err(Error::UnsupportedAEADAlgorithm(*self).into()),
         }
     }
-
-    /// Returns the initialization vector size of the AEAD algorithm.
-    ///
-    /// This function is deprecated. Please use
-    /// [`AEADAlgorithm::nonce_size`].
-    #[deprecated = "Use nonce_size"]
-    pub fn iv_size(&self) -> Result<usize> {
-        self.nonce_size()
-    }
 }
 
-/// Schedules nonce and additional authenticated data for use with
-/// each AEAD chunk.
-pub trait Schedule: Send + Sync {
-    /// Calls `fun` with the appropriate nonce and additional
-    /// authenticated data.
+/// Schedules key, nonce, and additional authenticated data (AAD) for
+/// use with chunked AEAD encryption.
+pub trait Schedule<T>: Send + Sync {
+    /// Computes key, nonce, and AAD for a chunk.
     ///
-    /// This is appropriate for all but the last chunk.
+    /// For every chunk, implementations must produce a key, a nonce,
+    /// and the additional authenticated data (AAD), then invoke `fun`
+    /// with key, nonce, and AAD.
     ///
     /// `index` is the current chunk index.
-    fn next_chunk<F, R>(&self, index: u64, fun: F) -> R
-    where
-        F: FnMut(&[u8], &[u8]) -> R;
+    ///
+    /// If the chunk size is 0 bytes, then the data is not chunked.
+    /// In this case, this function is called exactly once with
+    /// `index` equal to `0`.
+    fn chunk(&self,
+             index: u64,
+             fun: &mut dyn FnMut(&SessionKey, &[u8], &[u8]) -> Result<T>)
+             -> Result<T>;
 
-    /// Calls `fun` with the appropriate nonce and additional
-    /// authenticated data for the last chunk.
+    /// Computes key, nonce, and AAD for the final authentication tag.
     ///
-    /// This is appropriate for the last chunk.
+    /// When doing chunked AEAD, we need to protect against truncation
+    /// of the chunked stream.  In OpenPGP this is done by adding a
+    /// final empty chunk that includes the length of the stream in
+    /// the additional authenticated data (AAD).
     ///
-    /// `index` is the current chunk index.
-    fn final_chunk<F, R>(&self, index: u64, length: u64, fun: F) -> R
-    where
-        F: FnMut(&[u8], &[u8]) -> R;
+    /// Implementations must produce a key, a nonce, and the AAD
+    /// (which SHOULD include the length of the stream), then invoke
+    /// `fun` with key, nonce, and AAD.
+    ///
+    /// `index` is the current chunk index. `length` is the total
+    /// length of the stream.
+    ///
+    /// If the chunk size is 0 bytes, then the data is not chunked.
+    /// In this case, this function is not called.
+    fn finalizer(&self,
+                 index: u64,
+                 length: u64,
+                 fun: &mut dyn FnMut(&SessionKey, &[u8], &[u8]) -> Result<T>)
+                 -> Result<T>;
 }
 
-const AED1AD_PREFIX_LEN: usize = 5;
-pub(crate) struct AEDv1Schedule {
-    iv: Box<[u8]>,
-    ad: [u8; AED1AD_PREFIX_LEN],
+/// The key, nonce, and AAD schedule for the version 2 SEIPD packet.
+///
+/// See [Section 5.13.2 of RFC 9580].
+///
+///   [Section 5.13.2 of RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580.html#section-5.13.2
+#[derive(Clone)]
+pub struct SEIPv2Schedule {
+    key: SessionKey,
+    nonce: Box<[u8]>,
+    ad: [u8; Self::AD_PREFIX_LEN],
+    nonce_len: usize,
 }
 
-impl AEDv1Schedule {
-    pub(crate) fn new(sym_algo: SymmetricAlgorithm,
-                      aead: AEADAlgorithm,
-                      chunk_size: usize,
-                      iv: &[u8]) -> Result<Self>
+impl SEIPv2Schedule {
+    /// Minimum AEAD chunk size.
+    ///
+    /// Implementations MUST support chunk sizes down to 64B.
+    const MIN_CHUNK_SIZE: usize = 1 << 6; // 64B
+
+    /// Maximum AEAD chunk size.
+    ///
+    /// Implementations MUST support chunk sizes up to 4MiB.
+    const MAX_CHUNK_SIZE: usize = 1 << 22; // 4MiB
+
+    /// The length of the additional authenticated data.
+    ///
+    /// For the final tag, the stream length as big-endian u64 is
+    /// appended to this prefix.
+    const AD_PREFIX_LEN: usize = 5;
+
+    /// Creates a new schedule to encrypt or decrypt version 2 SEIPD
+    /// packets.
+    pub fn new(session_key: &SessionKey,
+               sym_algo: SymmetricAlgorithm,
+               aead: AEADAlgorithm,
+               chunk_size: usize,
+               salt: &[u8]) -> Result<Self>
     {
-        if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size) {
+        if !(Self::MIN_CHUNK_SIZE..=Self::MAX_CHUNK_SIZE).contains(&chunk_size)
+        {
             return Err(Error::InvalidArgument(
                 format!("Invalid AEAD chunk size: {}", chunk_size)).into());
         }
 
+        // Derive the message key and initialization vector.
+        let key_size = sym_algo.key_size()?;
+        // The NONCE size is NONCE_LEN - 8 bytes taken from the KDF.
+        let nonce_size = aead.nonce_size()? - 8;
+        let mut key_nonce: SessionKey =
+            vec![0; key_size + nonce_size].into();
+        let ad = [
+            0xd2, // Tag.
+            2,    // Version.
+            sym_algo.into(),
+            aead.into(),
+            chunk_size.trailing_zeros() as u8 - 6,
+        ];
+        Backend::hkdf_sha256(session_key, Some(salt), &ad, &mut key_nonce)?;
+        let key = Vec::from(&key_nonce[..key_size]).into();
+        let nonce = Vec::from(&key_nonce[key_size..]).into();
+
         Ok(Self {
-            iv: iv.into(),
-            ad: [
-                // Prefix.
-                0xd4, // Packet tag.
-                1,    // Version.
-                sym_algo.into(),
-                aead.into(),
-                chunk_size.trailing_zeros() as u8 - 6,
-            ],
+            key,
+            nonce,
+            ad,
+            nonce_len: aead.nonce_size()?,
         })
     }
 }
 
-impl Schedule for AEDv1Schedule {
-    fn next_chunk<F, R>(&self, index: u64, mut fun: F) -> R
-    where
-        F: FnMut(&[u8], &[u8]) -> R,
+impl<T> Schedule<T> for SEIPv2Schedule {
+    fn chunk(&self,
+             index: u64,
+             fun: &mut dyn FnMut(&SessionKey, &[u8], &[u8]) -> Result<T>)
+             -> Result<T>
     {
-        // Prepare the associated data.
-        let mut ad = [0u8; AED1AD_PREFIX_LEN + 8];
-        ad[..AED1AD_PREFIX_LEN].copy_from_slice(&self.ad);
-        write_be_u64(&mut ad[AED1AD_PREFIX_LEN..],
-                     index);
-
-        // The nonce is computed by treating the starting
-        // initialization vector as a 16-octet, big-endian value and
-        // exclusive-oring the low eight octets of it with the chunk
-        // index.
-        let mut nonce_store = [0u8; MAX_NONCE_LEN];
-        let nonce_len = self.iv.len();
-        let nonce = &mut nonce_store[..nonce_len];
-        nonce.copy_from_slice(&self.iv);
+        // The nonce is the NONCE (NONCE_LEN - 8 bytes taken from the
+        // KDF) concatenated with the chunk index.
         let index_be: [u8; 8] = index.to_be_bytes();
-        for (i, o) in &mut nonce[nonce_len.saturating_sub(8)..].iter_mut()
-            .enumerate()
-        {
-            // The lower eight octets of the associated data
-            // are the big endian representation of the chunk
-            // index.
-            *o ^= index_be[i];
-        }
+        let mut nonce_store = [0u8; MAX_NONCE_LEN];
+        let nonce = &mut nonce_store[..self.nonce_len];
+        nonce[..self.nonce.len()].copy_from_slice(&self.nonce);
+        nonce[self.nonce.len()..].copy_from_slice(&index_be);
 
-        fun(nonce, &ad)
+        fun(&self.key, nonce, &self.ad)
     }
 
-    fn final_chunk<F, R>(&self, index: u64, length: u64, mut fun: F) -> R
-    where
-        F: FnMut(&[u8], &[u8]) -> R,
+    fn finalizer(&self,
+                 index: u64,
+                 length: u64,
+                 fun: &mut dyn FnMut(&SessionKey, &[u8], &[u8]) -> Result<T>)
+                 -> Result<T>
     {
         // Prepare the associated data.
-        let mut ad = [0u8; AED1AD_PREFIX_LEN + 8 + 8];
-        ad[..AED1AD_PREFIX_LEN].copy_from_slice(&self.ad);
-        write_be_u64(&mut ad[AED1AD_PREFIX_LEN..AED1AD_PREFIX_LEN + 8],
-                     index);
-        write_be_u64(&mut ad[AED1AD_PREFIX_LEN + 8..],
-                     length);
+        let mut ad = [0u8; Self::AD_PREFIX_LEN + 8];
+        ad[..Self::AD_PREFIX_LEN].copy_from_slice(&self.ad);
+        write_be_u64(&mut ad[Self::AD_PREFIX_LEN..], length);
 
-        // The nonce is computed by treating the starting
-        // initialization vector as a 16-octet, big-endian value and
-        // exclusive-oring the low eight octets of it with the chunk
-        // index.
-        let mut nonce_store = [0u8; MAX_NONCE_LEN];
-        let nonce_len = self.iv.len();
-        let nonce = &mut nonce_store[..nonce_len];
-        nonce.copy_from_slice(&self.iv);
+        // The nonce is the NONCE (NONCE_LEN - 8 bytes taken from the
+        // KDF) concatenated with the chunk index.
         let index_be: [u8; 8] = index.to_be_bytes();
-        for (i, o) in &mut nonce[nonce_len.saturating_sub(8)..].iter_mut()
-            .enumerate()
-        {
-            // The lower eight octets of the associated data
-            // are the big endian representation of the chunk
-            // index.
-            *o ^= index_be[i];
+        let mut nonce_store = [0u8; MAX_NONCE_LEN];
+        let nonce = &mut nonce_store[..self.nonce_len];
+        nonce[..self.nonce.len()].copy_from_slice(&self.nonce);
+        nonce[self.nonce.len()..].copy_from_slice(&index_be);
+
+        fun(&self.key, nonce, &ad)
+    }
+}
+
+/// An AEAD scheduler for unchunked data.
+///
+/// OpenPGP only specifies the use of chunked AEAD data.  However,
+/// support for unchunked encryption and decryption may be useful to
+/// applications that deal with non-OpenPGP data.
+///
+/// To disable the use of chunking, set `chunk_size` parameter of
+/// [`Decryptor::new`] or [`Encryptor::new`], as appropriate, to `0`.
+#[derive(Clone)]
+pub struct UnchunkedSchedule {
+    sk: SessionKey,
+    nonce: Vec<u8>,
+    aad: Vec<u8>,
+}
+
+impl UnchunkedSchedule {
+    /// Creates a new schedule to encrypt or decrypt unchunked data.
+    pub fn new(sk: SessionKey,
+               nonce: Vec<u8>,
+               aad: Vec<u8>) -> Self
+    {
+        Self {
+            sk,
+            nonce,
+            aad,
+        }
+    }
+}
+
+impl Schedule<EncryptionContext> for UnchunkedSchedule {
+    fn chunk(
+        &self,
+        index: u64,
+        fun: &mut dyn FnMut(&SessionKey, &[u8], &[u8])
+                            -> Result<EncryptionContext>,
+    ) -> Result<EncryptionContext> {
+        if index != 0 {
+            return Err(Error::InvalidArgument(
+                "Unchunked AEAD scheduler used in a chunked context".into())
+                       .into());
         }
 
-        fun(nonce, &ad)
+        fun(&self.sk, &self.nonce, &self.aad)
+    }
+
+    fn finalizer(
+        &self,
+        _index: u64,
+        _length: u64,
+        _fun: &mut dyn FnMut(&SessionKey, &[u8], &[u8])
+                             -> Result<EncryptionContext>,
+    ) -> Result<EncryptionContext> {
+        return Err(Error::InvalidArgument(
+            "Unchunked AEAD scheduler used in a chunked context".into())
+                   .into());
+    }
+}
+
+impl Schedule<DecryptionContext> for UnchunkedSchedule {
+    fn chunk(
+        &self,
+        index: u64,
+        fun: &mut dyn FnMut(&SessionKey, &[u8], &[u8])
+                            -> Result<DecryptionContext>,
+    ) -> Result<DecryptionContext> {
+        if index != 0 {
+            return Err(Error::InvalidArgument(
+                "Unchunked AEAD scheduler used in a chunked context".into())
+                       .into());
+        }
+
+        fun(&self.sk, &self.nonce, &self.aad)
+    }
+
+    fn finalizer(
+        &self,
+        _index: u64,
+        _length: u64,
+        _fun: &mut dyn FnMut(&SessionKey, &[u8], &[u8])
+                             -> Result<DecryptionContext>,
+    ) -> Result<DecryptionContext> {
+        return Err(Error::InvalidArgument(
+            "Unchunked AEAD scheduler used in a chunked context".into())
+                   .into());
     }
 }
 
 /// A `Read`er for decrypting AEAD-encrypted data.
-pub struct Decryptor<'a, S: Schedule> {
+pub(crate) struct InternalDecryptor<'a, 's> {
     // The encrypted data.
     source: Box<dyn BufferedReader<Cookie> + 'a>,
 
     sym_algo: SymmetricAlgorithm,
     aead: AEADAlgorithm,
-    key: SessionKey,
-    schedule: S,
+    schedule: Box<dyn Schedule<DecryptionContext> + 's>,
 
     digest_size: usize,
     chunk_size: usize,
@@ -249,37 +552,26 @@ pub struct Decryptor<'a, S: Schedule> {
     // Up to a chunk of unread data.
     buffer: Vec<u8>,
 }
-assert_send_and_sync!(Decryptor<'_, S> where S: Schedule);
+assert_send_and_sync!(InternalDecryptor<'_, '_>);
 
 
-impl<'a, S: Schedule> Decryptor<'a, S> {
+impl<'a, 's> InternalDecryptor<'a, 's> {
     /// Instantiate a new AEAD decryptor.
     ///
     /// `source` is the source to wrap.
-    pub fn new<R>(sym_algo: SymmetricAlgorithm,
-                  aead: AEADAlgorithm, chunk_size: usize,
-                  schedule: S, key: SessionKey, source: R)
+    pub fn new<R, S>(sym_algo: SymmetricAlgorithm,
+                     aead: AEADAlgorithm, chunk_size: usize,
+                     schedule: S, source: R)
         -> Result<Self>
-        where R: io::Read + Send + Sync + 'a
+    where
+        R: BufferedReader<Cookie> + 'a,
+        S: Schedule<DecryptionContext> + 's,
     {
-        Self::from_cookie_reader(
-            sym_algo, aead, chunk_size, schedule, key,
-            Box::new(buffered_reader::Generic::with_cookie(
-                source, None, Default::default())))
-    }
-
-    pub fn from_cookie_reader(sym_algo: SymmetricAlgorithm,
-                            aead: AEADAlgorithm, chunk_size: usize,
-                            schedule: S, key: SessionKey,
-                            source: Box<dyn 'a + BufferedReader<Cookie>>)
-        -> Result<Self>
-    {
-        Ok(Decryptor {
-            source,
+        Ok(InternalDecryptor {
+            source: source.into_boxed(),
             sym_algo,
             aead,
-            key,
-            schedule,
+            schedule: Box::new(schedule),
             digest_size: aead.digest_size()?,
             chunk_size,
             chunk_index: 0,
@@ -307,7 +599,13 @@ impl<'a, S: Schedule> Decryptor<'a, S> {
             }
         }
 
-        // 2. Decrypt the data a chunk at a time until we've filled
+        // 2. Decryption.
+        //
+        // If chunk_size is 0, then chunking is disabled and we just
+        // read the whole input at once and verify a single tag.
+        //
+        // If chuck_size is not 0, then chunking is enabled and we
+        // decrypt the data a chunk at a time until we've filled
         // `plaintext`.
         //
         // Unfortunately, framing is hard.
@@ -338,25 +636,41 @@ impl<'a, S: Schedule> Decryptor<'a, S> {
         // there are at least a tag worth of bytes left over when we
         // read a chunk and a tag.
 
-        let n_chunks
-            = (plaintext.len() - pos + self.chunk_size - 1) / self.chunk_size;
-        let chunk_digest_size = self.chunk_size + self.digest_size;
-        let final_digest_size = self.digest_size;
+        // Whether we are chunking.
+        let chunking = self.chunk_size > 0;
+
+        let n_chunks;
+        let chunk_digest_size;
+        let final_digest_size;
+        if chunking {
+            n_chunks = (plaintext.len() - pos + self.chunk_size - 1) / self.chunk_size;
+            chunk_digest_size = self.chunk_size + self.digest_size;
+            final_digest_size = self.digest_size;
+        } else {
+            // Chunking is disabled.
+            n_chunks = 1;
+            chunk_digest_size = 0;
+            final_digest_size = 0;
+        }
 
         for _ in 0..n_chunks {
-            // Do a little dance to avoid exclusively locking
-            // `self.source`.
-            let to_read = chunk_digest_size + final_digest_size;
-            let result = {
+            let result = if chunking {
+                // Do a little dance to avoid exclusively locking
+                // `self.source`.
+                let to_read = chunk_digest_size + final_digest_size;
                 match self.source.data(to_read) {
-                    Ok(_) => Ok(self.source.buffer()),
+                    Ok(_) => Ok((to_read, self.source.buffer())),
                     Err(err) => Err(err),
                 }
+            } else {
+                // Chunk is disabled.  Read everything.
+                self.source.data_eof()
+                    .map(|input| (input.len(), input))
             };
 
             let check_final_tag;
             let chunk = match result {
-                Ok(chunk) => {
+                Ok((to_read, chunk)) => {
                     if chunk.is_empty() {
                         // Exhausted source.
                         return Ok(pos);
@@ -374,7 +688,9 @@ impl<'a, S: Schedule> Decryptor<'a, S> {
                 Err(e) => return Err(e.into()),
             };
 
-            assert!(chunk.len() <= chunk_digest_size);
+            if chunking {
+                assert!(chunk.len() <= chunk_digest_size);
+            }
 
             if chunk.is_empty() {
                 // There is nothing to decrypt: all that is left is
@@ -383,11 +699,11 @@ impl<'a, S: Schedule> Decryptor<'a, S> {
                 // A chunk has to include at least one byte and a tag.
                 return Err(Error::ManipulatedMessage.into());
             } else {
-                let mut aead = self.schedule.next_chunk(
+                let mut aead = self.schedule.chunk(
                     self.chunk_index,
-                    |iv, ad| {
-                        self.aead.context(self.sym_algo, &self.key, ad, iv,
-                                          CipherOp::Decrypt)
+                    &mut |key, iv, ad| {
+                        self.aead.context(self.sym_algo, key, ad, iv)?
+                            .for_decryption()
                     })?;
 
                 // Decrypt the chunk and check the tag.
@@ -408,7 +724,10 @@ impl<'a, S: Schedule> Decryptor<'a, S> {
                 if double_buffer {
                     let to_copy = plaintext.len() - pos;
                     assert!(0 < to_copy);
-                    assert!(to_copy < self.chunk_size);
+                    if chunking {
+                        // Chunking is enabled.
+                        assert!(to_copy < self.chunk_size);
+                    }
 
                     plaintext[pos..pos + to_copy]
                         .copy_from_slice(&self.buffer[..to_copy]);
@@ -428,13 +747,13 @@ impl<'a, S: Schedule> Decryptor<'a, S> {
                 self.source.consume(chunk_len);
             }
 
-            if check_final_tag {
+            if chunking && check_final_tag {
                 // We read the whole ciphertext, now check the final digest.
-                let mut aead = self.schedule.final_chunk(
+                let mut aead = self.schedule.finalizer(
                     self.chunk_index, self.bytes_decrypted,
-                    |iv, ad| {
-                        self.aead.context(self.sym_algo, &self.key, ad, iv,
-                                          CipherOp::Decrypt)
+                    &mut |key, iv, ad| {
+                        self.aead.context(self.sym_algo, key, ad, iv)?
+                            .for_decryption()
                     })?;
 
                 let final_digest = self.source.data(final_digest_size)?;
@@ -456,7 +775,7 @@ impl<'a, S: Schedule> Decryptor<'a, S> {
 // gratuitiously do a short read.  Specifically, if the return value
 // is less than `plaintext.len()`, then it is either because we
 // reached the end of the input or an error occurred.
-impl<'a, S: Schedule> io::Read for Decryptor<'a, S> {
+impl io::Read for InternalDecryptor<'_, '_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self.read_helper(buf) {
             Ok(n) => Ok(n),
@@ -472,50 +791,68 @@ impl<'a, S: Schedule> io::Read for Decryptor<'a, S> {
 
 /// A `BufferedReader` that decrypts AEAD-encrypted data as it is
 /// read.
-pub(crate) struct BufferedReaderDecryptor<'a, S: Schedule> {
-    reader: buffered_reader::Generic<Decryptor<'a, S>, Cookie>,
+pub struct Decryptor<'a, 's> {
+    reader: buffered_reader::Generic<InternalDecryptor<'a, 's>, Cookie>,
 }
 
-impl<'a, S: Schedule> BufferedReaderDecryptor<'a, S> {
-    /// Like `new()`, but sets a cookie, which can be retrieved using
-    /// the `cookie_ref` and `cookie_mut` methods, and set using
-    /// the `cookie_set` method.
-    pub fn with_cookie(sym_algo: SymmetricAlgorithm,
-                       aead: AEADAlgorithm, chunk_size: usize, schedule: S,
-                       key: SessionKey, source: Box<dyn BufferedReader<Cookie> + 'a>,
-                       cookie: Cookie)
-        -> Result<Self>
+impl<'a, 's> Decryptor<'a, 's> {
+    /// Instantiate a new AEAD decryptor.
+    ///
+    /// `source` is the ciphertext to decrypt.
+    pub fn new<S>(symm: SymmetricAlgorithm,
+                  aead: AEADAlgorithm,
+                  chunk_size: usize,
+                  schedule: S,
+                  source: Box<dyn BufferedReader<Cookie> + 'a>)
+                  -> Result<Self>
+    where
+        S: Schedule<DecryptionContext> + 's,
     {
-        Ok(BufferedReaderDecryptor {
+        Self::with_cookie(symm, aead, chunk_size, schedule, source,
+                          Default::default())
+    }
+
+    /// Like [`Decryptor::new`], but sets a cookie.
+    pub fn with_cookie<S>(symm: SymmetricAlgorithm,
+                          aead: AEADAlgorithm,
+                          chunk_size: usize,
+                          schedule: S,
+                          source: Box<dyn BufferedReader<Cookie> + 'a>,
+                          cookie: Cookie)
+                          -> Result<Self>
+    where
+        S: Schedule<DecryptionContext> + 's,
+    {
+        Ok(Decryptor {
             reader: buffered_reader::Generic::with_cookie(
-                Decryptor::from_cookie_reader(
-                    sym_algo, aead, chunk_size, schedule, key, source)?,
+                InternalDecryptor::new(
+                    symm, aead, chunk_size, schedule, source)?,
                 None, cookie),
         })
     }
 }
 
-impl<'a, S: Schedule> io::Read for BufferedReaderDecryptor<'a, S> {
+impl io::Read for Decryptor<'_, '_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.reader.read(buf)
     }
 }
 
-impl<'a, S: Schedule> fmt::Display for BufferedReaderDecryptor<'a, S> {
+impl fmt::Display for Decryptor<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "BufferedReaderDecryptor")
+        write!(f, "Decryptor")
     }
 }
 
-impl<'a, S: Schedule> fmt::Debug for BufferedReaderDecryptor<'a, S> {
+impl fmt::Debug for Decryptor<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("BufferedReaderDecryptor")
+        f.debug_struct("Decryptor")
             .field("reader", &self.get_ref().unwrap())
             .finish()
     }
 }
 
-impl<'a, S: Schedule> BufferedReader<Cookie> for BufferedReaderDecryptor<'a, S> {
+impl BufferedReader<Cookie> for Decryptor<'_, '_> {
     fn buffer(&self) -> &[u8] {
         self.reader.buffer()
     }
@@ -588,13 +925,12 @@ impl<'a, S: Schedule> BufferedReader<Cookie> for BufferedReaderDecryptor<'a, S> 
 }
 
 /// A `Write`r for AEAD encrypting data.
-pub struct Encryptor<W: io::Write, S: Schedule> {
+pub struct Encryptor<'s, W: io::Write> {
     inner: Option<W>,
 
     sym_algo: SymmetricAlgorithm,
     aead: AEADAlgorithm,
-    key: SessionKey,
-    schedule: S,
+    schedule: Box<dyn Schedule<EncryptionContext> + 's>,
 
     digest_size: usize,
     chunk_size: usize,
@@ -606,25 +942,31 @@ pub struct Encryptor<W: io::Write, S: Schedule> {
     // A place to write encrypted data into.
     scratch: Vec<u8>,
 }
-assert_send_and_sync!(Encryptor<W, S> where W: io::Write, S: Schedule);
+assert_send_and_sync!(Encryptor<'_, W> where W: io::Write);
 
-impl<W: io::Write, S: Schedule> Encryptor<W, S> {
+impl<'s, W: io::Write> Encryptor<'s, W> {
     /// Instantiate a new AEAD encryptor.
-    pub fn new(sym_algo: SymmetricAlgorithm, aead: AEADAlgorithm,
-               chunk_size: usize, schedule: S, key: SessionKey, sink: W)
-               -> Result<Self> {
+    pub fn new<S>(sym_algo: SymmetricAlgorithm, aead: AEADAlgorithm,
+                  chunk_size: usize, schedule: S, sink: W)
+                  -> Result<Self>
+    where
+        S: Schedule<EncryptionContext> + 's,
+    {
         Ok(Encryptor {
             inner: Some(sink),
             sym_algo,
             aead,
-            key,
-            schedule,
+            schedule: Box::new(schedule),
             digest_size: aead.digest_size()?,
             chunk_size,
             chunk_index: 0,
             bytes_encrypted: 0,
             buffer: Vec::with_capacity(chunk_size),
-            scratch: vec![0; chunk_size + aead.digest_size()?],
+            scratch: if chunk_size == 0 {
+                Vec::new()
+            } else {
+                vec![0; chunk_size + aead.digest_size()?]
+            },
         })
     }
 
@@ -636,77 +978,99 @@ impl<W: io::Write, S: Schedule> Encryptor<W, S> {
         }
         let amount = buf.len();
 
-        // First, fill the buffer if there is something in it.
-        if !self.buffer.is_empty() {
-            let n = cmp::min(buf.len(), self.chunk_size - self.buffer.len());
-            self.buffer.extend_from_slice(&buf[..n]);
-            assert!(self.buffer.len() <= self.chunk_size);
-            buf = &buf[n..];
+        if self.chunk_size == 0 {
+            // Chunking is disabled.  Just buffer everything.
+            self.buffer.extend_from_slice(buf);
+        } else {
+            // First, fill the buffer if there is something in it.
+            if !self.buffer.is_empty() {
+                let n = cmp::min(buf.len(), self.chunk_size - self.buffer.len());
+                self.buffer.extend_from_slice(&buf[..n]);
+                if self.chunk_size > 0 {
+                    assert!(self.buffer.len() <= self.chunk_size);
+                }
+                buf = &buf[n..];
 
-            // And possibly encrypt the chunk.
-            if self.buffer.len() == self.chunk_size {
-                let mut aead =
-                    self.schedule.next_chunk(self.chunk_index, |iv, ad| {
-                        self.aead.context(self.sym_algo, &self.key, ad, iv,
-                                          CipherOp::Encrypt)
-                    })?;
+                // And possibly encrypt the chunk.
+                if self.chunk_size > 0 && self.buffer.len() == self.chunk_size {
+                    let mut aead =
+                        self.schedule.chunk(self.chunk_index, &mut |key, iv, ad| {
+                            self.aead.context(self.sym_algo, key, ad, iv)?
+                                .for_encryption()
+                        })?;
 
-                let inner = self.inner.as_mut().unwrap();
+                    let inner = self.inner.as_mut().unwrap();
 
-                // Encrypt the chunk.
-                aead.encrypt_seal(&mut self.scratch, &self.buffer)?;
-                self.bytes_encrypted += self.chunk_size as u64;
-                self.chunk_index += 1;
-                // XXX: clear plaintext buffer.
-                crate::vec_truncate(&mut self.buffer, 0);
-                inner.write_all(&self.scratch)?;
+                    // Encrypt the chunk.
+                    aead.encrypt_seal(&mut self.scratch, &self.buffer)?;
+                    self.bytes_encrypted += self.chunk_size as u64;
+                    self.chunk_index += 1;
+                    // XXX: clear plaintext buffer.
+                    crate::vec_truncate(&mut self.buffer, 0);
+                    inner.write_all(&self.scratch)?;
+                }
             }
-        }
 
-        // Then, encrypt all whole chunks.
-        for chunk in buf.chunks(self.chunk_size) {
-            if chunk.len() == self.chunk_size {
-                // Complete chunk.
-                let mut aead =
-                    self.schedule.next_chunk(self.chunk_index, |iv, ad| {
-                        self.aead.context(self.sym_algo, &self.key, ad, iv,
-                                          CipherOp::Encrypt)
-                    })?;
+            // Then, encrypt all whole chunks.
+            for chunk in buf.chunks(self.chunk_size) {
+                if chunk.len() == self.chunk_size {
+                    // Complete chunk.
+                    let mut aead =
+                        self.schedule.chunk(self.chunk_index, &mut |key, iv, ad| {
+                            self.aead.context(self.sym_algo, key, ad, iv)?
+                                .for_encryption()
+                        })?;
 
-                let inner = self.inner.as_mut().unwrap();
+                    let inner = self.inner.as_mut().unwrap();
 
-                // Encrypt the chunk.
-                aead.encrypt_seal(&mut self.scratch, chunk)?;
-                self.bytes_encrypted += self.chunk_size as u64;
-                self.chunk_index += 1;
-                inner.write_all(&self.scratch)?;
-            } else {
-                // Stash for later.
-                assert!(self.buffer.is_empty());
-                self.buffer.extend_from_slice(chunk);
+                    // Encrypt the chunk.
+                    aead.encrypt_seal(&mut self.scratch, chunk)?;
+                    self.bytes_encrypted += self.chunk_size as u64;
+                    self.chunk_index += 1;
+                    inner.write_all(&self.scratch)?;
+                } else {
+                    // Stash for later.
+                    assert!(self.buffer.is_empty());
+                    self.buffer.extend_from_slice(chunk);
+                }
             }
         }
 
         Ok(amount)
     }
 
-    /// Finish encryption and write last partial chunk.
-    pub fn finish(&mut self) -> Result<W> {
+    /// Finish encryption and write last partial block.
+    pub fn finalize(mut self) -> Result<W> {
+        self.finalize_intern()
+    }
+
+    /// Like [`Self::finalize`], but with a mutable reference.
+    ///
+    /// This can be used in [`Self::drop`], whereas [`Self::finalize`]
+    /// consumes self, and is convenient for callers because consuming
+    /// self makes Rust understand that any borrow on the writer
+    /// terminates.
+    fn finalize_intern(&mut self) -> Result<W> {
         if let Some(mut inner) = self.inner.take() {
             if !self.buffer.is_empty() {
                 let mut aead =
-                    self.schedule.next_chunk(self.chunk_index, |iv, ad| {
-                        self.aead.context(self.sym_algo, &self.key, ad, iv,
-                                          CipherOp::Encrypt)
+                    self.schedule.chunk(self.chunk_index, &mut |key, iv, ad| {
+                        self.aead.context(self.sym_algo, key, ad, iv)?
+                            .for_encryption()
                     })?;
 
                 // Encrypt the chunk.
                 unsafe {
-                    // Safety: remaining data is less than the chunk
-                    // size.  The vector has capacity chunk size plus
-                    // digest size.
-                    debug_assert!(self.buffer.len() < self.chunk_size);
-                    self.scratch.set_len(self.buffer.len() + self.digest_size)
+                    if self.chunk_size > 0 {
+                        // Safety: remaining data is less than the chunk
+                        // size.  The vector has capacity chunk size plus
+                        // digest size.
+                        debug_assert!(self.buffer.len() < self.chunk_size);
+                        self.scratch.set_len(self.buffer.len() + self.digest_size);
+                    } else {
+                        self.scratch
+                            = vec![0; self.buffer.len() + self.digest_size];
+                    }
                 }
                 aead.encrypt_seal(&mut self.scratch, &self.buffer)?;
                 self.bytes_encrypted += self.buffer.len() as u64;
@@ -716,16 +1080,18 @@ impl<W: io::Write, S: Schedule> Encryptor<W, S> {
                 inner.write_all(&self.scratch)?;
             }
 
-            // Write final digest.
-            let mut aead = self.schedule.final_chunk(
-                self.chunk_index, self.bytes_encrypted,
-                |iv, ad| {
-                    self.aead.context(self.sym_algo, &self.key, ad, iv,
-                                      CipherOp::Encrypt)
-                })?;
-            debug_assert!(self.digest_size <= self.scratch.len());
-            aead.encrypt_seal(&mut self.scratch[..self.digest_size], b"")?;
-            inner.write_all(&self.scratch[..self.digest_size])?;
+            if self.chunk_size > 0 {
+                // Write final digest.
+                let mut aead = self.schedule.finalizer(
+                    self.chunk_index, self.bytes_encrypted,
+                    &mut |key, iv, ad| {
+                        self.aead.context(self.sym_algo, key, ad, iv)?
+                            .for_encryption()
+                    })?;
+                debug_assert!(self.digest_size <= self.scratch.len());
+                aead.encrypt_seal(&mut self.scratch[..self.digest_size], b"")?;
+                inner.write_all(&self.scratch[..self.digest_size])?;
+            }
 
             Ok(inner)
         } else {
@@ -735,18 +1101,18 @@ impl<W: io::Write, S: Schedule> Encryptor<W, S> {
     }
 
     /// Acquires a reference to the underlying writer.
-    pub fn get_ref(&self) -> Option<&W> {
+    pub(crate) fn get_ref(&self) -> Option<&W> {
         self.inner.as_ref()
     }
 
     /// Acquires a mutable reference to the underlying writer.
     #[allow(dead_code)]
-    pub fn get_mut(&mut self) -> Option<&mut W> {
+    pub(crate) fn get_mut(&mut self) -> Option<&mut W> {
         self.inner.as_mut()
     }
 }
 
-impl<W: io::Write, S: Schedule> io::Write for Encryptor<W, S> {
+impl<W: io::Write> io::Write for Encryptor<'_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self.write_helper(buf) {
             Ok(n) => Ok(n),
@@ -772,12 +1138,12 @@ impl<W: io::Write, S: Schedule> io::Write for Encryptor<W, S> {
     }
 }
 
-impl<W: io::Write, S: Schedule> Drop for Encryptor<W, S> {
+impl<W: io::Write> Drop for Encryptor<'_, W> {
     fn drop(&mut self) {
         // Unfortunately, we cannot handle errors here.  If error
-        // handling is a concern, call finish() and properly handle
+        // handling is a concern, call finalize() and properly handle
         // errors there.
-        let _ = self.finish();
+        let _ = self.finalize_intern();
     }
 }
 
@@ -789,8 +1155,6 @@ mod tests {
     /// This test tries to encrypt, then decrypt some data.
     #[test]
     fn roundtrip() {
-        use std::io::Cursor;
-
         // EAX and OCB can be used with all symmetric algorithms using
         // a 16-byte block size.
         for sym_algo in [SymmetricAlgorithm::AES128,
@@ -806,17 +1170,22 @@ mod tests {
             for aead in [
                 AEADAlgorithm::EAX,
                 AEADAlgorithm::OCB,
-            ].iter().filter(|algo| algo.is_supported() && algo.supports_symmetric_algo(sym_algo)) {
+                AEADAlgorithm::GCM,
+            ].iter().filter(|algo| {
+                use crate::crypto::backend::{Backend, interface::Aead};
+                Backend::supports_algo_with_symmetric(**algo, *sym_algo)
+            }) {
                 let chunk_size = 64;
                 let mut key = vec![0; sym_algo.key_size().unwrap()];
-                crate::crypto::random(&mut key);
+                crate::crypto::random(&mut key).unwrap();
                 let key: SessionKey = key.into();
                 let mut iv = vec![0; aead.nonce_size().unwrap()];
-                crate::crypto::random(&mut iv);
+                crate::crypto::random(&mut iv).unwrap();
 
                 let mut ciphertext = Vec::new();
                 {
-                    let schedule = AEDv1Schedule::new(
+                    let schedule = SEIPv2Schedule::new(
+                        &key,
                         *sym_algo,
                         *aead,
                         chunk_size,
@@ -825,7 +1194,6 @@ mod tests {
                                                        *aead,
                                                        chunk_size,
                                                        schedule,
-                                                       key.clone(),
                                                        &mut ciphertext)
                         .unwrap();
 
@@ -834,7 +1202,10 @@ mod tests {
 
                 let mut plaintext = Vec::new();
                 {
-                    let schedule = AEDv1Schedule::new(
+                    let cur = buffered_reader::Memory::with_cookie(
+                        &ciphertext, Default::default());
+                    let schedule = SEIPv2Schedule::new(
+                        &key,
                         *sym_algo,
                         *aead,
                         chunk_size,
@@ -843,14 +1214,141 @@ mod tests {
                                                        *aead,
                                                        chunk_size,
                                                        schedule,
-                                                       key,
-                                                       Cursor::new(&ciphertext))
+                                                       cur.into_boxed())
                         .unwrap();
 
                     decryptor.read_to_end(&mut plaintext).unwrap();
                 }
 
                 assert_eq!(&plaintext[..], crate::tests::manifesto());
+            }
+        }
+    }
+
+    #[test]
+    fn unchunked() {
+        let sym_algo = SymmetricAlgorithm::AES128;
+        let aead = AEADAlgorithm::OCB;
+
+        use crate::crypto::backend::{Backend, interface::Aead};
+        if ! Backend::supports_algo_with_symmetric(aead, sym_algo) {
+            eprintln!("Backend does not support {} with {}",
+                      aead, sym_algo);
+            return;
+        }
+
+        // An AES-128 block is 16 bytes.  Encrypt a few blocks (but
+        // not a multiple of the block size to make this a bit more
+        // interesting).
+        const MESSAGE: &[u8] = b"0123456789012345678901234567890123456789\
+                                 0123456789012345678901234567890123456789";
+
+        let session_key = vec![0; sym_algo.key_size().expect("know key size")];
+        let session_key = SessionKey::from(session_key);
+        let aad = b"foobar";
+
+        for nonce_len in [12, 15] {
+            let nonce = vec![0; nonce_len];
+
+            let schedule = UnchunkedSchedule {
+                sk: session_key.clone(),
+                nonce: nonce.clone(),
+                aad: aad.to_vec(),
+            };
+
+            // Encrypt.
+            let mut ciphertext = Vec::new();
+            {
+                let mut encryptor = Encryptor::new(
+                    sym_algo,
+                    aead,
+                    0,
+                    schedule.clone(),
+                    &mut ciphertext)
+                    .expect("can encrypt");
+
+                encryptor.write_all(MESSAGE)
+                    .expect("can encrypt");
+
+                encryptor.finalize()
+                    .expect("can encrypt");
+            }
+            eprintln!("Ciphertext:\n{}",
+                      crate::fmt::hex::encode(&ciphertext));
+
+            #[cfg(feature = "crypto-rust")]
+            {
+                // Encrypt again using the same parameters, but use
+                // rust-crypto's interface.
+
+                use aes::Aes128;
+
+                use cipher::KeyInit;
+
+                use ocb3::Nonce;
+                use ocb3::Ocb3;
+                use ocb3::aead::Aead;
+                use ocb3::aead::Payload;
+
+                use typenum::U12;
+                use typenum::U15;
+                use typenum::U16;
+
+                let payload = Payload {
+                    msg: MESSAGE,
+                    aad,
+                };
+
+                let ciphertext2 = match nonce_len {
+                    12 => {
+                        type Aes128Ocb3 = Ocb3<Aes128, U12, U16>;
+
+                        let cipher = Aes128Ocb3::new(session_key.as_ref().into());
+                        let nonce = Nonce::<U12>::from_slice(&nonce);
+
+                        cipher.encrypt(nonce, payload)
+                            .expect("can encrypt")
+                    }
+                    15 => {
+                        type Aes128Ocb3 = Ocb3<Aes128, U15, U16>;
+
+                        let cipher = Aes128Ocb3::new(session_key.as_ref().into());
+                        let nonce = Nonce::<U15>::from_slice(&nonce);
+
+                        cipher.encrypt(nonce, payload)
+                            .expect("can encrypt")
+                    }
+                    _ => panic!("Unsupported nonce length ({}).", nonce_len),
+                };
+
+                eprintln!("Ciphertext2:\n{}",
+                          crate::fmt::hex::encode(&ciphertext));
+
+                assert_eq!(ciphertext, ciphertext2,
+                           "ciphertext should match");
+            }
+
+            // Decrypt.
+            {
+                let br = buffered_reader::Memory::with_cookie(
+                    &ciphertext, Default::default());
+
+                let mut decryptor = Decryptor::new(
+                    sym_algo,
+                    aead,
+                    0,
+                    schedule,
+                    Box::new(br))
+                    .expect("Can create decryptor");
+
+                let mut output = Vec::new();
+                decryptor.read_to_end(&mut output)
+                    .expect("Can decrypt");
+
+                assert_eq!(output, MESSAGE,
+                           "Decryption should return original message");
+
+                eprintln!("Plaintext matches!");
             }
         }
     }

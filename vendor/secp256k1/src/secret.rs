@@ -1,16 +1,4 @@
-// Bitcoin secp256k1 bindings
-// Written in 2021 by
-//   Maxim Orlovsky <orlovsky@pandoracore.com>
-//
-// To the extent possible under law, the author(s) have dedicated all
-// copyright and related and neighboring rights to this software to
-// the public domain worldwide. This software is distributed without
-// any warranty.
-//
-// You should have received a copy of the CC0 Public Domain Dedication
-// along with this software.
-// If not, see <http://creativecommons.org/publicdomain/zero/1.0/>.
-//
+// SPDX-License-Identifier: CC0-1.0
 
 //! Helpers for displaying secret values
 
@@ -18,55 +6,53 @@ use core::fmt;
 
 use crate::constants::SECRET_KEY_SIZE;
 use crate::ecdh::SharedSecret;
-use crate::key::{KeyPair, SecretKey};
+use crate::key::{Keypair, SecretKey};
+use crate::musig::SessionSecretRand;
 use crate::to_hex;
+
+/// Compares two byte arrays in constant time to help prevent side channel attacks.
+pub(crate) fn compare_array_eq_const<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
+    let accum = a.iter().zip(b.iter()).fold(0, |accum, (a, b)| accum | a ^ b);
+    unsafe { core::ptr::read_volatile(&accum) == 0 }
+}
+
 macro_rules! impl_display_secret {
     // Default hasher exists only in standard library and not alloc
     ($thing:ident) => {
-        #[cfg(feature = "std")]
-        #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-        impl core::fmt::Debug for $thing {
-            fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-                use core::hash::Hasher;
-                const DEBUG_HASH_TAG: &[u8] = &[
-                    0x66, 0xa6, 0x77, 0x1b, 0x9b, 0x6d, 0xae, 0xa1, 0xb2, 0xee, 0x4e, 0x07, 0x49,
-                    0x4a, 0xac, 0x87, 0xa9, 0xb8, 0x5b, 0x4b, 0x35, 0x02, 0xaa, 0x6d, 0x0f, 0x79,
-                    0xcb, 0x63, 0xe6, 0xf8, 0x66, 0x22,
-                ]; // =SHA256(b"rust-secp256k1DEBUG");
-
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-
-                hasher.write(DEBUG_HASH_TAG);
-                hasher.write(DEBUG_HASH_TAG);
-                hasher.write(&self.secret_bytes());
-                let hash = hasher.finish();
-
-                f.debug_tuple(stringify!($thing)).field(&format_args!("#{:016x}", hash)).finish()
-            }
-        }
-
-        #[cfg(all(not(feature = "std"), feature = "bitcoin_hashes"))]
         impl ::core::fmt::Debug for $thing {
             fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-                use crate::hashes::{sha256, Hash, HashEngine};
+                use core::fmt;
 
-                let tag = "rust-secp256k1DEBUG";
+                use secp256k1_sys::secp256k1_ecdh_hash_function_default;
 
-                let mut engine = sha256::Hash::engine();
-                let tag_hash = sha256::Hash::hash(tag.as_bytes());
-                engine.input(&tag_hash[..]);
-                engine.input(&tag_hash[..]);
-                engine.input(&self.secret_bytes());
-                let hash = sha256::Hash::from_engine(engine);
+                struct Hex16Writer([u8; 32]);
 
-                f.debug_tuple(stringify!($thing)).field(&format_args!("#{:016x}", hash)).finish()
-            }
-        }
+                let mut output = Hex16Writer([0u8; 32]);
+                let secret = self.to_secret_bytes();
+                unsafe {
+                    // SAFETY: this function pointer is an Option<fn> so we need to unwrap it, even
+                    // though we know that the FFI has provided a non-null value for us.
+                    let ecdh_hash = secp256k1_ecdh_hash_function_default.unwrap();
+                    // SAFETY: output points to >= 32 mutable bytes; both inputs are >= 32 bytes
+                    assert!(secret.len() >= 32);
+                    ecdh_hash(
+                        output.0.as_mut_ptr(),
+                        secret.as_ptr(),
+                        "a debug-only byte 'y coordinate'".as_ptr(),
+                        core::ptr::null_mut(),
+                    );
+                }
 
-        #[cfg(all(not(feature = "std"), not(feature = "bitcoin_hashes")))]
-        impl ::core::fmt::Debug for $thing {
-            fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-                write!(f, "<secret requires std or bitcoin_hashes feature to display>")
+                impl fmt::Debug for Hex16Writer {
+                    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                        for byte in self.0.iter().copied().take(8) {
+                            write!(f, "{:02x}", byte)?;
+                        }
+                        Ok(())
+                    }
+                }
+
+                f.debug_tuple(stringify!($thing)).field(&output).finish()
             }
         }
     };
@@ -137,10 +123,12 @@ impl SecretKey {
     /// # }
     /// ```
     #[inline]
-    pub fn display_secret(&self) -> DisplaySecret { DisplaySecret { secret: self.secret_bytes() } }
+    pub fn display_secret(&self) -> DisplaySecret {
+        DisplaySecret { secret: self.to_secret_bytes() }
+    }
 }
 
-impl KeyPair {
+impl Keypair {
     /// Formats the explicit byte value of the secret key kept inside the type as a
     /// little-endian hexadecimal string using the provided formatter.
     ///
@@ -152,11 +140,10 @@ impl KeyPair {
     /// ```
     /// # #[cfg(feature = "std")] {
     /// # use std::str::FromStr;
-    /// use secp256k1::{KeyPair, Secp256k1, SecretKey};
+    /// use secp256k1::{Keypair, SecretKey};
     ///
-    /// let secp = Secp256k1::new();
     /// let key = SecretKey::from_str("0000000000000000000000000000000000000000000000000000000000000001").unwrap();
-    /// let key = KeyPair::from_secret_key(&secp, &key);
+    /// let key = Keypair::from_secret_key(&key);
     /// // Here we explicitly display the secret value:
     /// assert_eq!(
     ///     "0000000000000000000000000000000000000000000000000000000000000001",
@@ -170,7 +157,9 @@ impl KeyPair {
     /// # }
     /// ```
     #[inline]
-    pub fn display_secret(&self) -> DisplaySecret { DisplaySecret { secret: self.secret_bytes() } }
+    pub fn display_secret(&self) -> DisplaySecret {
+        DisplaySecret { secret: self.to_secret_bytes() }
+    }
 }
 
 impl SharedSecret {
@@ -183,7 +172,7 @@ impl SharedSecret {
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(not(fuzzing))]
+    /// # #[cfg(not(secp256k1_fuzz))]
     /// # #[cfg(feature = "std")] {
     /// # use std::str::FromStr;
     /// use secp256k1::{SecretKey, PublicKey};
@@ -206,5 +195,37 @@ impl SharedSecret {
     /// # }
     /// ```
     #[inline]
-    pub fn display_secret(&self) -> DisplaySecret { DisplaySecret { secret: self.secret_bytes() } }
+    pub fn display_secret(&self) -> DisplaySecret {
+        DisplaySecret { secret: self.to_secret_bytes() }
+    }
+}
+
+impl SessionSecretRand {
+    /// Formats the explicit byte value of the session secret randomness kept inside
+    /// the type as a little-endian hexadecimal string using the provided formatter.
+    ///
+    /// This is the only method that outputs the actual secret value, and, thus,
+    /// should be used with extreme caution.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use secp256k1::musig::SessionSecretRand;
+    ///
+    /// let secret = SessionSecretRand::assume_uniformly_random([0x01; 32]);
+    /// // Here we explicitly display the secret value:
+    /// assert_eq!(
+    ///     format!("{}", secret.display_secret()),
+    ///     "0101010101010101010101010101010101010101010101010101010101010101"
+    /// );
+    /// // Also, we can explicitly display with `Debug`:
+    /// assert_eq!(
+    ///     format!("{:?}", secret.display_secret()),
+    ///     format!("DisplaySecret(\"{}\")", secret.display_secret())
+    /// );
+    /// ```
+    #[inline]
+    pub fn display_secret(&self) -> DisplaySecret {
+        DisplaySecret { secret: self.to_secret_bytes() }
+    }
 }

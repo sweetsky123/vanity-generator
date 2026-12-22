@@ -1,4 +1,168 @@
-# 0.27.0 - 2023-13-15
+# 0.33.1 - 2026-08-28
+
+Metadata-only release; no code changes.
+
+* Point the crates.io `repository`/`homepage` metadata of both crates at
+  https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1 instead of GitHub
+  (`secp256k1-sys` released as `0.14.1`).
+* Link to the changelog on `master` from `README.md` so it is prominent on
+  crates.io.
+
+# 0.33.0 - 2026-08-27
+
+We released `0.32.0-beta.0`, `0.32.0-beta.1`, `0.32.0-beta.2` before
+working out that this number scheme does not play nicely with `cargo`;
+this release supersedes those betas and `0.32.0` will never be released.
+
+### Remove `Secp256k1` from public API functions
+
+This one is massive, we came up with an solution to the global context
+that works in both std and no-std environments. With this release you
+don't have to create and pass in a context object in all the APIs - BOOM!
+
+* Introduce new global context API with rerandomization [#806](https://github.com/rust-bitcoin/rust-secp256k1/pull/806)
+* Remove context from the API [#844](https://github.com/rust-bitcoin/rust-secp256k1/pull/844)
+* Fix rerandomization seed usage [#855](https://github.com/rust-bitcoin/rust-secp256k1/pull/855)
+
+(Note, to help with the upgrade path we left the methods on the context in place but deprecated.)
+
+And we also did:
+
+* Remove the `bitcoin-hashes` feature (and dependency) [#837](https://github.com/rust-bitcoin/rust-secp256k1/pull/837)
+* Introduce `Arbitrary` crate and add `PublicKey` arbitrary impl [#826](https://github.com/rust-bitcoin/rust-secp256k1/pull/826)
+* Add arbitrary impl for types used in `PSBT`s [#828](https://github.com/rust-bitcoin/rust-secp256k1/pull/828)
+* Reorder `verify_ecdsa` args to match those of `verify_schnorr` (`sig` now comes before `msg`) [#751](https://github.com/rust-bitcoin/rust-secp256k1/pull/751)
+* `secp256k1-sys`: Fix lowmemory feature [#799](https://github.com/rust-bitcoin/rust-secp256k1/pull/799)
+* Improve `RecoveryId` conversion functions [#800](https://github.com/rust-bitcoin/rust-secp256k1/pull/800)
+* Explicitly set `RecoveryId` value [#801](https://github.com/rust-bitcoin/rust-secp256k1/pull/801)
+* Add `from_secret_bytes`, `to_secret_bytes`, and `as_secret_bytes` to `SecretKey`; deprecate `from_slice` and `secret_bytes` [#842](https://github.com/rust-bitcoin/rust-secp256k1/pull/842)
+* Delete code deprecated since v0.30.0 (`ThirtyTwoByteHash`, `ElligatorSwiftParty`, `Message::from_slice`, and FFI `as_ptr`/`as_mut_ptr` methods) [#854](https://github.com/rust-bitcoin/rust-secp256k1/pull/854)
+* Rename `secret_bytes` to `to_secret_bytes` (in `Keypair` and `ecdh::SharedSecret`) [#863](https://github.com/rust-bitcoin/rust-secp256k1/pull/863)
+* Add `non_secure_erase` to `musig::SessionSecretRand`, `musig::SecretNonce`, and `ElligatorSwiftSharedSecret` [#883](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/883)
+* Add `ElligatorSwift::from_byte_array` and `ElligatorSwift::to_byte_array` [#888](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/888)
+* Implement `AsRef<[u8]>` for `ElligatorSwiftSharedSecret` [#890](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/890)
+* Introduce randomness in ElligatorSwift encoding and deprecate `ElligatorSwift::from_pubkey` in favor of `from_pubkey_with_rnd` [#895](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/895)
+* Remove `Verification` generic from `XOnlyPublicKey::verify` [#916](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/916)
+* Implement `str::FromStr` and `serde::{Serialize, Deserialize}` for `Scalar` [#931](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/931)
+* Add `Keypair::from_key_parts` to cheaply construct `Keypair` [#940](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/940)
+* Update libsecp256k1 to v0.8.0 (`secp256k1-sys` v0.14.0) [#943](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/943)
+* Remove `AsRef` and `Borrow` impls from `SecretKey` and `ecdh::SharedSecret` [#944](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/944)
+* Implement `Hash` for `SecretKey` [#944](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/944)
+* Add `XOnlyPublicKey::to_byte_array`, `Keypair::from_secret_bytes`, and `ecdh::SharedSecret::as_secret_bytes`/`from_secret_bytes`; deprecate `XOnlyPublicKey::serialize`, `Keypair::from_seckey_byte_array`, and `ecdh::SharedSecret::from_bytes` [#944](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/944)
+* Redact `musig::SessionSecretRand` `Debug` output and rename its byte accessors to `to_secret_bytes`/`as_secret_bytes` [#944](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/944)
+
+## Add support for MuSig2
+
+Done as an initial PR [#716](https://github.com/rust-bitcoin/rust-secp256k1/pull/716) then a bunch of follow up PRs:
+
+* [#811](https://github.com/rust-bitcoin/rust-secp256k1/pull/811)
+* [#794](https://github.com/rust-bitcoin/rust-secp256k1/pull/794)
+* [#797](https://github.com/rust-bitcoin/rust-secp256k1/pull/797)
+* [#798](https://github.com/rust-bitcoin/rust-secp256k1/pull/798)
+* [#802](https://github.com/rust-bitcoin/rust-secp256k1/pull/802)
+* [#803](https://github.com/rust-bitcoin/rust-secp256k1/pull/803)
+* [#805](https://github.com/rust-bitcoin/rust-secp256k1/pull/805)
+* [#941](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/941)
+* [#944](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/944)
+
+## Migrating from beta for MuSig2 users
+
+If you used the MuSig2 API in the `0.32.0` betas, note the following changes:
+
+* Bugfix: the beta docs for `SessionSecretRand::assume_unique_per_nonce_gen`
+  recommended using the output of a stable monotonic counter as the session
+  randomness. This is only safe when secret key material is mixed into the
+  nonce derivation; otherwise a co-signer who can predict these bytes can
+  recompute your secret nonce and extract your secret key from your partial
+  signature. The constructor now takes a `&SecretKey` and mixes it in
+  (matching BIP-327's NonceGen), and `KeyAggCache::nonce_gen` now takes the
+  signer's `Keypair` along with a non-repeating counter [#941](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/941).
+  The old unkeyed behavior remains available as
+  `SessionSecretRand::assume_uniformly_random` and
+  `KeyAggCache::nonce_gen_with_uniform_randomness` for callers who genuinely
+  have uniformly random, secret bytes.
+* The `SessionSecretRand` API was changed to better match the `SecretKey`
+  API: the byte accessors are now `to_secret_bytes`/`as_secret_bytes`, the
+  `Debug` output is redacted, and the `AsRef`/`Borrow` impls were removed
+  [#944](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/944).
+* We did significant cleanups overall to the `musig` module docs; users may
+  find it worthwhile rereading them [#933](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/933),
+  [#934](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/934),
+  [#936](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/pulls/936).
+
+# 0.31.1 - 2025-06-23
+
+* Update deprecation notes with `since` instead of `TBD`.
+
+# 0.31.0 - 2025-04-21
+
+* Update `rand` to 0.9 [#788](https://github.com/rust-bitcoin/rust-secp256k1/pull/788)
+* Create keys from owned array values instead of from references [#781](https://github.com/rust-bitcoin/rust-secp256k1/pull/781)
+* Add `from_u8_masked` `RecoveryId` constructor [#778](https://github.com/rust-bitcoin/rust-secp256k1/pull/778)
+* Update upstream to `0cdc758a56360bf58a851fe91085a327ec97685a` (secp256k1-sys 0.6) [#764](https://github.com/rust-bitcoin/rust-secp256k1/pull/764)
+* Add `Keypair::sign_schnorr_no_aux_rand` [#762](https://github.com/rust-bitcoin/rust-secp256k1/pull/762)
+* Replace `Message` with `Into<Message>` in ECDSA signing API [#755](https://github.com/rust-bitcoin/rust-secp256k1/pull/755)
+* Deprecate `ElligatorSwiftParty` in favor of `Party` [#752](https://github.com/rust-bitcoin/rust-secp256k1/pull/752)
+
+# 0.30.0 - 2024-10-08
+
+* Allow signing variable-length messages [#706](https://github.com/rust-bitcoin/rust-secp256k1/pull/706)
+* Bump MSRV to 1.63 [#709](https://github.com/rust-bitcoin/rust-secp256k1/pull/709)
+* Deprecate `Message::from_digest_slice` in favor of `Message::from_digest` [#712](https://github.com/rust-bitcoin/rust-secp256k1/pull/712)
+* Truncate debug output of `SecretKey`; tighten `bitcoin_hashes` dependency version [#722](https://github.com/rust-bitcoin/rust-secp256k1/pull/722)
+* Simplify and improve consistency of secret key types' debug output [#726](https://github.com/rust-bitcoin/rust-secp256k1/pull/726)
+* Simplify and improve consistency of public key types' debug output [#745](https://github.com/rust-bitcoin/rust-secp256k1/pull/745)
+* Feature-gate `KeyPair::from_str` on `global-context` or `alloc` [#728](https://github.com/rust-bitcoin/rust-secp256k1/pull/728)
+* Add infallible constructors for `schnorr::Signature` from byteslices [#730](https://github.com/rust-bitcoin/rust-secp256k1/pull/730)
+* Deprecate slice-parsing methods in favor of array-parsing ones [#737](https://github.com/rust-bitcoin/rust-secp256k1/pull/737)
+* Make `RecoveryId` an enum rather than integer [#743](https://github.com/rust-bitcoin/rust-secp256k1/pull/743)
+
+# 0.29.1 - 2024-09-06
+
+* Deprecate `hashes` reexport
+
+  Because the reexport can have any of the *incompatible* versions using it is prone to breakage.
+  The `bitcoin_hashes` crate is not used in our API anyway, so you should just depend on it yourself
+  using a version range that's appropriate for your crate.
+* Fix version range of the `bitcoin_hashes` crate.
+
+# 0.29.0 - 2024-04-02
+
+* Deprecate `ThirtyTwoByteHash` [#686](https://github.com/rust-bitcoin/rust-secp256k1/pull/686)
+
+  This trait turned out to be problematic during upgrade because we support a ranged dependency for
+  `bitcoin_hashes`. Consider implementing `From<T> for Message` for your type iff your type is a 32
+  byte hash (ie, output from a hash algorithm that produces a 32 byte digest like sha256). When
+  using the impl, consider using `Message::from` instead of `hash.into()` because we will be
+  introducing generics in a future version and the compiler will not be able to work out the target
+  type.
+
+* Bump MSRV to Rust `v1.56.1` [#693](https://github.com/rust-bitcoin/rust-secp256k1/pull/693)
+* Upgrade `hashes` using range dependency `version = ">= 0.12, <= 0.14"` [#690](https://github.com/rust-bitcoin/rust-secp256k1/pull/690)
+* Depend on latest `secp256k1-sys` (vendors `secp256k1 v0.4.1`) [#688](https://github.com/rust-bitcoin/rust-secp256k1/pull/688)
+
+# 0.28.2 - 2024-01-30
+
+* Implement `Hash` for `Scalar` [#674](https://github.com/rust-bitcoin/rust-secp256k1/pull/674)
+* Implement `Ord` and `PartialOrd` for `RecoverableSignature` [#611](https://github.com/rust-bitcoin/rust-secp256k1/pull/611)
+* Add byte accessors to `ElligatorSwiftSharedSecret` [#676](https://github.com/rust-bitcoin/rust-secp256k1/pull/676)
+
+# 0.28.1 - 2024-01-03
+
+* Update secp265k1-sys to 0.9.2 (contains some fixes for WASM and [a FFI binding fix](https://github.com/rust-bitcoin/rust-secp256k1/pull/6700))
+* Various improvements to the `SerializedSignature` type [#658](https://github.com/rust-bitcoin/rust-secp256k1/pull/658) [#659](https://github.com/rust-bitcoin/rust-secp256k1/pull/659)
+
+# 0.28.0 - 2023-10-23
+
+* Add bindings to the ElligatorSwift implementation [#627](https://github.com/rust-bitcoin/rust-secp256k1/pull/627)
+* Depend on recent release of `bitcoin_hashes` v0.13.0 [#621](https://github.com/rust-bitcoin/rust-secp256k1/pull/621)
+* Add a verify function to `PublicKey` [#618](https://github.com/rust-bitcoin/rust-secp256k1/pull/618)
+* Add serialize function for schnorr::Signature [#607](https://github.com/rust-bitcoin/rust-secp256k1/pull/607)
+* Bump MSRV to 1.48 [#595](https://github.com/rust-bitcoin/rust-secp256k1/pull/595)
+* Remove implementations of `PartialEq`, `Eq`, `PartialOrd`, `Ord`, and `Hash` from the
+  `impl_array_newtype` macro. Users will now need to derive these traits if they are wanted.
+
+# 0.27.0 - 2023-03-15
 
 * [Depend on newly release `bitcoin_hashes` v0.12](https://github.com/rust-bitcoin/rust-secp256k1/pull/588).
 * [Implement `Debug` trait for `Scalar` type](https://github.com/rust-bitcoin/rust-secp256k1/pull/578).
@@ -17,6 +181,7 @@
 * [Introduce `rustfmt`](https://github.com/rust-bitcoin/rust-secp256k1/pull/499) to the codebase.
 * [Make all raw pointer methods go through the CPtr trait](https://github.com/rust-bitcoin/rust-secp256k1/pull/507).
 * [Make comparison functions stable](https://github.com/rust-bitcoin/rust-secp256k1/pull/518).
+* [Remove](https://github.com/rust-bitcoin/rust-secp256k1/pull/512) public constant `ONE_KEY` (consider using `FromStr` as a replacement).
 
 # 0.24.1 - 2022-10-25
 
@@ -70,7 +235,7 @@ The major change in this version is the increase of the Minimum Supported Rust V
 
 ## Other improvements
 
-* `global-context` feature now activates `global-context-less-secure`.
+* `global-context-less-secure` feature now activates `global-context`.
 * `githooks/` directory added for contributors
 * [Clippy is now used in CI](https://github.com/rust-bitcoin/rust-secp256k1/pull/448) and the code is clippy-compliant
 * Various documentation improvements

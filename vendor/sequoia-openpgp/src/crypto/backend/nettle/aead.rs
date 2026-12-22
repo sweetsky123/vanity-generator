@@ -12,8 +12,8 @@ use nettle::{
 
 use crate::{Error, Result};
 
-use crate::crypto::aead::{Aead, CipherOp};
-use crate::crypto::mem::secure_cmp;
+use crate::crypto::aead::{Context, CipherOp};
+use crate::crypto::mem::{Protected, secure_cmp};
 use crate::seal;
 use crate::types::{AEADAlgorithm, SymmetricAlgorithm};
 
@@ -24,7 +24,7 @@ use crate::types::{AEADAlgorithm, SymmetricAlgorithm};
 const DANGER_DISABLE_AUTHENTICATION: bool = false;
 
 impl<T: nettle::aead::Aead> seal::Sealed for T {}
-impl<T: nettle::aead::Aead> Aead for T {
+impl<T: nettle::aead::Aead> Context for T {
     fn encrypt_seal(&mut self, dst: &mut [u8], src: &[u8]) -> Result<()> {
         debug_assert_eq!(dst.len(), src.len() + self.digest_size());
         self.encrypt(dst, src);
@@ -62,16 +62,79 @@ impl<T: nettle::aead::Aead> Aead for T {
     }
 }
 
-impl AEADAlgorithm {
-    pub(crate) fn context(
-        &self,
+impl crate::crypto::backend::interface::Aead for super::Backend {
+    fn supports_algo(algo: AEADAlgorithm) -> bool {
+        use AEADAlgorithm::*;
+        match algo {
+            EAX
+                => true,
+            OCB
+                => nettle::aead::OCB_IS_SUPPORTED,
+            GCM
+                => true,
+            Private(_) | Unknown(_)
+                => false,
+        }
+    }
+
+    fn supports_algo_with_symmetric(algo: AEADAlgorithm,
+                                    symm: SymmetricAlgorithm)
+                                    -> bool
+    {
+        match algo {
+            AEADAlgorithm::EAX => match symm {
+                SymmetricAlgorithm::AES128 |
+                SymmetricAlgorithm::AES192 |
+                SymmetricAlgorithm::AES256 |
+                SymmetricAlgorithm::Twofish |
+                SymmetricAlgorithm::Camellia128 |
+                SymmetricAlgorithm::Camellia192 |
+                SymmetricAlgorithm::Camellia256 => true,
+                _ => false,
+            },
+
+            AEADAlgorithm::OCB => {
+                if nettle::aead::OCB_IS_SUPPORTED {
+                    match symm {
+                        SymmetricAlgorithm::AES128 |
+                        SymmetricAlgorithm::AES192 |
+                        SymmetricAlgorithm::AES256 |
+                        SymmetricAlgorithm::Twofish |
+                        SymmetricAlgorithm::Camellia128 |
+                        SymmetricAlgorithm::Camellia192 |
+                        SymmetricAlgorithm::Camellia256 => true,
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            },
+
+            AEADAlgorithm::GCM => match symm {
+                SymmetricAlgorithm::AES128 |
+                SymmetricAlgorithm::AES192 |
+                SymmetricAlgorithm::AES256 |
+                SymmetricAlgorithm::Twofish |
+                SymmetricAlgorithm::Camellia128 |
+                SymmetricAlgorithm::Camellia192 |
+                SymmetricAlgorithm::Camellia256 => true,
+                _ => false,
+            },
+
+            AEADAlgorithm::Private(_) |
+            AEADAlgorithm::Unknown(_) => false,
+        }
+    }
+
+    fn context(
+        algo: AEADAlgorithm,
         sym_algo: SymmetricAlgorithm,
-        key: &[u8],
+        key: &Protected,
         aad: &[u8],
         nonce: &[u8],
         _op: CipherOp,
-    ) -> Result<Box<dyn Aead>> {
-        match self {
+    ) -> Result<Box<dyn Context>> {
+        match algo {
             AEADAlgorithm::EAX => match sym_algo {
                 SymmetricAlgorithm::AES128 => {
                     let mut ctx =
@@ -210,7 +273,7 @@ impl AEADAlgorithm {
                 _ => Err(Error::UnsupportedSymmetricAlgorithm(sym_algo).into()),
             },
 
-            _ => Err(Error::UnsupportedAEADAlgorithm(*self).into()),
+            _ => Err(Error::UnsupportedAEADAlgorithm(algo).into()),
         }
     }
 }
